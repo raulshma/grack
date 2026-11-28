@@ -66,10 +66,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.backhandler.BackHandler
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -125,7 +130,27 @@ private enum class TopTab(
     SETTINGS("Vault", Icons.Rounded.Settings),
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+// NavDisplay uses route equality as its entry key, so revisit a destination without duplicating it.
+internal fun MutableList<GlassrackRoute>.navigateTo(route: GlassrackRoute) {
+    val existingIndex = indexOfLast(route::equals)
+    if (existingIndex == lastIndex) return
+    if (existingIndex >= 0) removeAt(existingIndex)
+    add(route)
+}
+
+internal fun MutableList<GlassrackRoute>.selectServer(serverId: String?) {
+    val current = lastOrNull()
+    val route = GlassrackRoute.Servers(selectedServerId = serverId)
+    when {
+        current == route -> Unit
+        serverId == null && current is GlassrackRoute.Servers &&
+            current.selectedServerId != null && size > 1 -> removeAt(lastIndex)
+        current is GlassrackRoute.Servers && current.selectedServerId != null -> this[lastIndex] = route
+        else -> navigateTo(route)
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun GlassrackApp(
     deepLinkServerId: String? = null,
@@ -189,13 +214,14 @@ fun GlassrackApp(
         when (deepLinkDestination) {
             "terminal" -> {
                 pendingTermServerId = deepLinkServerId ?: servers.firstOrNull()?.id
-                backStack.clear()
-                backStack.add(GlassrackRoute.Terminal(pendingTermServerId, null))
+                backStack.navigateTo(GlassrackRoute.Terminal(pendingTermServerId, null))
                 onConsumeDeepLink()
             }
             "server" -> {
-                backStack.clear()
-                backStack.add(GlassrackRoute.Servers(deepLinkServerId))
+                if (deepLinkServerId != null && backStack.singleOrNull() == GlassrackRoute.Overview) {
+                    backStack[0] = GlassrackRoute.Servers()
+                }
+                backStack.navigateTo(GlassrackRoute.Servers(deepLinkServerId))
                 // Phase 8: a destructive widget tap arrives with the container action to
                 // stage; the node detail surfaces the confirmation dialog for it.
                 if (deepLinkServerId != null && deepLinkPendingContainer != null && deepLinkPendingAction != null) {
@@ -206,8 +232,7 @@ fun GlassrackApp(
                 onConsumeDeepLink()
             }
             "audit" -> {
-                backStack.clear()
-                backStack.add(GlassrackRoute.Audit(searchQuery = deepLinkQuery))
+                backStack.navigateTo(GlassrackRoute.Audit(searchQuery = deepLinkQuery))
                 onConsumeDeepLink()
             }
         }
@@ -222,17 +247,20 @@ fun GlassrackApp(
             TopTab.AUDIT -> GlassrackRoute.Audit(null)
             TopTab.SETTINGS -> GlassrackRoute.Settings
         }
-        backStack.clear()
-        backStack.add(route)
+        backStack.navigateTo(route)
+    }
+
+    fun openTerminal(serverId: String?, command: String?) {
+        fabMenuOpen = false
+        pendingTermServerId = serverId
+        pendingTermCmd = command
+        backStack.navigateTo(GlassrackRoute.Terminal(serverId, command))
     }
 
     fun openAddNodeSheet() {
         fabMenuOpen = false
         pendingAddNode = true
-        if (backStack.lastOrNull() !is GlassrackRoute.Servers) {
-            backStack.clear()
-            backStack.add(GlassrackRoute.Servers())
-        }
+        backStack.navigateTo(GlassrackRoute.Servers())
     }
 
     GlassrackTheme(
@@ -328,12 +356,10 @@ fun GlassrackApp(
                             ) {
                                 GlassrackNavDisplay(
                                     backStack = backStack,
-                                    onNavigateTop = ::navigateTop,
+                                    quickActionsOpen = fabMenuOpen,
+                                    onDismissQuickActions = { fabMenuOpen = false },
+                                    onOpenTerminal = ::openTerminal,
                                     onAddNode = ::openAddNodeSheet,
-                                    onSetPendingTerminal = { srvId, cmd ->
-                                        pendingTermServerId = srvId
-                                        pendingTermCmd = cmd
-                                    },
                                     onConsumedPendingTerminal = {
                                         pendingTermServerId = null
                                         pendingTermCmd = null
@@ -371,12 +397,7 @@ fun GlassrackApp(
                                             fabMenuOpen = false
                                             scope.launch { controller.sendWakeOnLan(target) }
                                         },
-                                        onQuickSsh = { serverId ->
-                                            fabMenuOpen = false
-                                            pendingTermServerId = serverId
-                                            pendingTermCmd = null
-                                            navigateTop(TopTab.TERMINAL)
-                                        },
+                                        onQuickSsh = { serverId -> openTerminal(serverId, null) },
                                         onAddNode = ::openAddNodeSheet,
                                         horizontalAlignment = Alignment.Start,
                                     )
@@ -384,6 +405,23 @@ fun GlassrackApp(
                             }
                         }
                     } else {
+                        val textMeasurer = rememberTextMeasurer()
+                        val density = LocalDensity.current
+                        val labelStyle = MaterialTheme.typography.labelLarge
+                        val widestSelectedTabWidth = TopTab.entries.maxOf { tab ->
+                            val labelWidth = with(density) {
+                                textMeasurer.measure(
+                                    text = AnnotatedString(tab.label),
+                                    style = labelStyle,
+                                    softWrap = false,
+                                    maxLines = 1,
+                                ).size.width.toDp()
+                            }
+                            20.dp + 6.dp + labelWidth + 24.dp
+                        }
+                        // Clickable Surface keeps unselected pills at the 48dp minimum touch target.
+                        val toolbarContentWidth = 48.dp * (TopTab.entries.size - 1) + widestSelectedTabWidth
+
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -391,12 +429,10 @@ fun GlassrackApp(
                         ) {
                             GlassrackNavDisplay(
                                 backStack = backStack,
-                                onNavigateTop = ::navigateTop,
+                                quickActionsOpen = fabMenuOpen,
+                                onDismissQuickActions = { fabMenuOpen = false },
+                                onOpenTerminal = ::openTerminal,
                                 onAddNode = ::openAddNodeSheet,
-                                onSetPendingTerminal = { srvId, cmd ->
-                                    pendingTermServerId = srvId
-                                    pendingTermCmd = cmd
-                                },
                                 onConsumedPendingTerminal = {
                                     pendingTermServerId = null
                                     pendingTermCmd = null
@@ -422,7 +458,7 @@ fun GlassrackApp(
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
                                     .navigationBarsPadding()
-                                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                                    .padding(horizontal = 16.dp)
                                     .fillMaxWidth(),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                             ) {
@@ -440,12 +476,7 @@ fun GlassrackApp(
                                             fabMenuOpen = false
                                             scope.launch { controller.sendWakeOnLan(target) }
                                         },
-                                        onQuickSsh = { serverId ->
-                                            fabMenuOpen = false
-                                            pendingTermServerId = serverId
-                                            pendingTermCmd = null
-                                            navigateTop(TopTab.TERMINAL)
-                                        },
+                                        onQuickSsh = { serverId -> openTerminal(serverId, null) },
                                         onAddNode = ::openAddNodeSheet,
                                         horizontalAlignment = Alignment.End,
                                         modifier = Modifier.padding(bottom = 12.dp),
@@ -468,12 +499,18 @@ fun GlassrackApp(
                                         }
                                     },
                                 ) {
-                                    TopTab.entries.forEach { tab ->
-                                        FloatingToolbarTabPill(
-                                            tab = tab,
-                                            selected = tab == activeTab,
-                                            onClick = { navigateTop(tab) },
-                                        )
+                                    Row(
+                                        modifier = Modifier.width(toolbarContentWidth),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        TopTab.entries.forEach { tab ->
+                                            FloatingToolbarTabPill(
+                                                tab = tab,
+                                                selected = tab == activeTab,
+                                                onClick = { navigateTop(tab) },
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -485,13 +522,14 @@ fun GlassrackApp(
     }
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalComposeUiApi::class)
 @Composable
 private fun GlassrackNavDisplay(
     backStack: MutableList<GlassrackRoute>,
-    onNavigateTop: (TopTab) -> Unit,
+    quickActionsOpen: Boolean,
+    onDismissQuickActions: () -> Unit,
+    onOpenTerminal: (String?, String?) -> Unit,
     onAddNode: () -> Unit,
-    onSetPendingTerminal: (String?, String?) -> Unit,
     onConsumedPendingTerminal: () -> Unit,
     pendingTermServerId: String?,
     pendingTermCmd: String?,
@@ -531,25 +569,17 @@ private fun GlassrackNavDisplay(
             entry<GlassrackRoute.Overview> {
                 OverviewScreen(
                     onOpenServerDetail = { srvId ->
-                        backStack.add(GlassrackRoute.Servers(selectedServerId = srvId))
+                        backStack.navigateTo(GlassrackRoute.Servers(selectedServerId = srvId))
                     },
-                    onOpenTerminal = { srvId ->
-                        onSetPendingTerminal(srvId, null)
-                        onNavigateTop(TopTab.TERMINAL)
-                    },
+                    onOpenTerminal = { srvId -> onOpenTerminal(srvId, null) },
                     onAddNode = onAddNode,
                 )
             }
             entry<GlassrackRoute.Servers> { route ->
                 ServersScreen(
                     selectedServerId = route.selectedServerId,
-                    onSelectServer = { id ->
-                        backStack[backStack.lastIndex] = GlassrackRoute.Servers(selectedServerId = id)
-                    },
-                    onOpenTerminal = { srvId, cmd ->
-                        onSetPendingTerminal(srvId, cmd)
-                        onNavigateTop(TopTab.TERMINAL)
-                    },
+                    onSelectServer = backStack::selectServer,
+                    onOpenTerminal = onOpenTerminal,
                     initialOpenAddSheet = pendingAddNode,
                     onConsumedOpenAddSheet = onConsumedOpenAddSheet,
                     pendingWidgetContainerAction = pendingWidgetAction,
@@ -569,13 +599,16 @@ private fun GlassrackNavDisplay(
             entry<GlassrackRoute.Settings> {
                 SettingsScreen(
                     onOpenAudit = { query ->
-                        backStack.add(GlassrackRoute.Audit(searchQuery = query))
+                        backStack.navigateTo(GlassrackRoute.Audit(searchQuery = query))
                     },
                 )
             }
         },
         modifier = Modifier.fillMaxSize(),
     )
+    BackHandler(enabled = quickActionsOpen) {
+        onDismissQuickActions()
+    }
 }
 
 @Composable
@@ -673,7 +706,6 @@ private fun FloatingToolbarTabPill(
         Row(
             modifier = Modifier.padding(horizontal = if (selected) 12.dp else 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Icon(
                 imageVector = tab.icon,
@@ -690,6 +722,7 @@ private fun FloatingToolbarTabPill(
                 Text(
                     text = tab.label,
                     style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.padding(start = 6.dp),
                     maxLines = 1,
                     softWrap = false,
                 )

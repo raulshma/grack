@@ -73,7 +73,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.backhandler.BackHandler
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -118,7 +120,7 @@ import org.koin.compose.viewmodel.koinViewModel
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyGridState
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun OverviewScreen(
     onOpenServerDetail: (String) -> Unit,
@@ -144,6 +146,9 @@ fun OverviewScreen(
     }
 
     var showAlertsSheet by remember { mutableStateOf(false) }
+    BackHandler(enabled = state.isEditMode) {
+        viewModel.toggleEditMode()
+    }
 
     val runningJobsCount = state.activeJobs.count {
         it.phase == JobPhase.RUNNING || it.phase == JobPhase.CONNECTING
