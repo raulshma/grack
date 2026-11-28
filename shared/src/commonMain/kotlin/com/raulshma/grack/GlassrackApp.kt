@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -421,11 +422,13 @@ fun GlassrackApp(
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
                                     .navigationBarsPadding()
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                horizontalAlignment = Alignment.End,
+                                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                                    .fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
                             ) {
                                 AnimatedVisibility(
                                     visible = fabMenuOpen,
+                                    modifier = Modifier.align(Alignment.End),
                                     enter = fadeIn(animationSpec = effectsSpec) +
                                         slideInVertically(animationSpec = spatialSpec) { it / 3 },
                                     exit = fadeOut(animationSpec = fastEffectsSpec) +
