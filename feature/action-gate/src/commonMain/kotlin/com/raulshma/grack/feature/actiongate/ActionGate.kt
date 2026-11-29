@@ -13,7 +13,8 @@ import kotlinx.coroutines.withContext
 
 /**
  * The single gated-action implementation. Every **Destructive action** — Containers, Processes,
- * widget taps — crosses this interface, so a refusal is decided and audited in one place.
+ * update applies, widget taps — crosses this interface, so a refusal is decided and audited
+ * in one place.
  *
  * The gate owns the pending action, the cancellable biometric job and refusal bookkeeping.
  * Callers are thin adapters: they render [GateEffect]s into their own UI state and supply the

@@ -62,7 +62,6 @@ import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
-import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -228,6 +227,12 @@ class UpdatesViewModelTest {
         override suspend fun disconnectIdle(maxIdleMs: Long) = Unit
     }
 
+    private class BiometricControl {
+        var available = false
+        var approved = false
+        var calls = 0
+    }
+
     private class Harness(
         val repository: GlassrackRepository,
         val controller: HomelabController,
@@ -236,6 +241,7 @@ class UpdatesViewModelTest {
         val viewModel: UpdatesViewModel,
         val store: ViewModelStore,
         val dataStoreScope: CoroutineScope,
+        val biometrics: BiometricControl,
     )
 
     private suspend fun TestScope.withHarness(servers: List<Server> = listOf(piNode), block: suspend (Harness) -> Unit) {
@@ -261,19 +267,29 @@ class UpdatesViewModelTest {
         val ssh = ScriptedSshClient()
         val controller = HomelabController(repository, ssh, coroutineContext + SupervisorJob())
         val store = ViewModelStore()
+        val biometrics = BiometricControl()
         val viewModel = ViewModelProvider(
             store,
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T =
-                    UpdatesViewModel(repository = repository, controller = controller, vault = vault) as T
+                    UpdatesViewModel(
+                        repository = repository,
+                        controller = controller,
+                        vault = vault,
+                        canAuthenticate = { biometrics.available },
+                        authenticate = { _, _ ->
+                            biometrics.calls += 1
+                            biometrics.approved
+                        },
+                    ) as T
             },
         )[UpdatesViewModel::class.java]
         // Subscribe so the combines run and uiState.value carries fresh state.
         val collector = launch { viewModel.uiState.collect { } }
         launch { servers.forEach { repository.upsertServer(it) } }
         testScheduler.runCurrent()
-        val harness = Harness(repository, controller, vault, ssh, viewModel, store, dataStoreScope)
+        val harness = Harness(repository, controller, vault, ssh, viewModel, store, dataStoreScope, biometrics)
         try {
             block(harness)
         } finally {
@@ -548,6 +564,12 @@ class UpdatesViewModelTest {
         testScheduler.runCurrent()
     }
 
+    /** The gate's BIOMETRIC decision really invokes the adapter instead of showing a plain dialog. */
+    private suspend fun TestScope.useBiometricConfirmation(h: Harness) {
+        h.repository.updatePreferences { it.copy(destructiveConfirmation = ConfirmationLevel.BIOMETRIC) }
+        testScheduler.runCurrent()
+    }
+
     @Test
     fun aRejectedSudoPasswordIsExplainedInTheBanner() = runTest {
         val server = piNode.copy(sudoAuth = SudoAuth.SEPARATE_PASSWORD)
@@ -672,7 +694,7 @@ class UpdatesViewModelTest {
             assertEquals("cd '/opt/webstack' && docker compose pull && docker compose up -d", blocked("Compose update: webstack").commandSanitized)
             assertEquals(AuditOutcome.BLOCKED, blocked("Container pull: web").outcome)
             assertEquals("docker pull 'nginx:1.27'", blocked("Container pull: web").commandSanitized)
-            assertTrue(audits.all { it.outputSnippet == "Blocked: Safe Read-Only Mode is active" })
+            assertTrue(audits.all { it.outputSnippet == "Safe Read-Only Mode is active" })
         }
     }
 
@@ -684,31 +706,63 @@ class UpdatesViewModelTest {
             capabilities = probedCapabilities(hasDocker = true),
         )
         withHarness(listOf(server)) { h ->
-            h.viewModel.requestOsApply(server)
-            h.viewModel.requestStackUpdate(server, ComposeStack(projectName = "webstack", workingDir = null))
-            h.viewModel.requestPull(server, ContainerInfo(id = "abc", shortId = "abc", name = "web", image = "nginx:1.27"))
-            testScheduler.runCurrent()
+            val cases: List<Pair<String, () -> Unit>> = listOf(
+                "Apply OS updates" to { h.viewModel.requestOsApply(server) },
+                "Compose update: webstack" to {
+                    h.viewModel.requestStackUpdate(
+                        server,
+                        ComposeStack(projectName = "webstack", workingDir = "/opt/webstack"),
+                    )
+                },
+                "Container pull: web" to {
+                    h.viewModel.requestPull(
+                        server,
+                        ContainerInfo(id = "abc", shortId = "abc", name = "web", image = "nginx:1.27"),
+                    )
+                },
+            )
+            cases.forEach { (title, request) ->
+                request()
+                testScheduler.runCurrent()
+                assertEquals(title, h.state().pendingConfirmation?.actionTitle)
+                assertTrue(h.applyCommands().isEmpty(), "a pending confirmation runs nothing")
 
-            assertNotNull(h.state().pendingOsApply)
-            assertNotNull(h.state().pendingStackUpdate)
-            assertNotNull(h.state().pendingPull)
-            assertTrue(h.applyCommands().isEmpty(), "a pending confirmation runs nothing")
-
-            h.viewModel.dismissOsApply()
-            h.viewModel.dismissStackUpdate()
-            h.viewModel.dismissPull()
-            testScheduler.runCurrent()
-
-            assertNull(h.state().pendingOsApply)
-            assertNull(h.state().pendingStackUpdate)
-            assertNull(h.state().pendingPull)
+                h.viewModel.dismissPendingConfirmation()
+                testScheduler.runCurrent()
+                assertNull(h.state().pendingConfirmation)
+            }
             assertTrue(h.applyCommands().isEmpty(), "a dismissed confirmation runs nothing")
             val audits = h.audits()
-            assertEquals(
-                listOf("Apply OS updates", "Compose update: webstack", "Container pull: web").toSet(),
-                audits.map { it.actionTitle }.toSet(),
+            assertEquals(cases.map { it.first }.toSet(), audits.map { it.actionTitle }.toSet())
+            assertTrue(
+                audits.all { it.outcome == AuditOutcome.BLOCKED && it.outputSnippet == "Destructive confirmation dismissed" },
+                audits.toString(),
             )
-            assertTrue(audits.all { it.outcome == AuditOutcome.BLOCKED && it.outputSnippet == "Dismissed the confirmation" }, audits.toString())
+        }
+    }
+
+    @Test
+    fun aSecondIntentWhileOneIsPendingIsIgnored() = runTest {
+        val server = piNode.copy(
+            id = "srv-docker",
+            name = "docker-node",
+            capabilities = probedCapabilities(hasDocker = true),
+        )
+        withHarness(listOf(server)) { h ->
+            h.viewModel.requestOsApply(server)
+            h.viewModel.requestPull(
+                server,
+                ContainerInfo(id = "abc", shortId = "abc", name = "web", image = "nginx:1.27"),
+            )
+            testScheduler.runCurrent()
+
+            assertEquals("Apply OS updates", h.state().pendingConfirmation?.actionTitle)
+            assertTrue(h.repository.auditEntries.first().isEmpty(), "an ignored request must not write a refusal")
+            h.viewModel.cancelPendingActions()
+            testScheduler.runCurrent()
+            val audits = h.repository.auditEntries.first()
+            assertEquals(1, audits.size)
+            assertEquals("Confirmation screen closed before approval", audits.single().outputSnippet)
         }
     }
 
@@ -728,15 +782,82 @@ class UpdatesViewModelTest {
 
             h.viewModel.requestOsApply(piNode)
             testScheduler.runCurrent()
-            assertNotNull(h.state().pendingOsApply)
+            assertEquals("Apply OS updates", h.state().pendingConfirmation?.actionTitle)
             assertTrue(h.applyCommands().isEmpty())
 
-            h.viewModel.confirmOsApply()
+            h.viewModel.confirmPendingConfirmation()
             testScheduler.runCurrent()
 
-            assertNull(h.state().pendingOsApply)
+            assertNull(h.state().pendingConfirmation)
             assertTrue(h.ssh.sent.any { it.first.contains("sudo -n bash -c 'DEBIAN_FRONTEND=noninteractive apt-get -y") })
             assertTrue(h.audits().none { it.outcome == AuditOutcome.BLOCKED })
+            assertEquals("OS updates on pi-node: completed", h.state().statusBanner)
+        }
+    }
+
+    @Test
+    fun unavailableBiometricsBlockAnUpdateWithoutStagingADialog() = runTest {
+        withHarness { h ->
+            useBiometricConfirmation(h)
+            h.biometrics.available = false
+
+            h.viewModel.requestOsApply(piNode)
+            testScheduler.runCurrent()
+
+            assertNull(h.state().pendingConfirmation)
+            assertEquals(0, h.biometrics.calls)
+            assertTrue(h.applyCommands().isEmpty())
+            val audit = h.audits().single()
+            assertEquals(AuditOutcome.BLOCKED, audit.outcome)
+            assertEquals("Biometric confirmation is unavailable on this device", audit.outputSnippet)
+            assertEquals("Blocked: Biometric confirmation is unavailable on this device", h.state().statusBanner)
+        }
+    }
+
+    @Test
+    fun rejectedBiometricsWriteOneBlockedEntryAndRunNothing() = runTest {
+        withHarness { h ->
+            useBiometricConfirmation(h)
+            h.biometrics.available = true
+            h.biometrics.approved = false
+
+            h.viewModel.requestOsApply(piNode)
+            testScheduler.runCurrent()
+
+            assertNull(h.state().pendingConfirmation)
+            assertEquals(1, h.biometrics.calls)
+            assertTrue(h.applyCommands().isEmpty())
+            assertEquals(1, h.audits().size)
+            val audit = h.audits().single()
+            assertEquals(AuditOutcome.BLOCKED, audit.outcome)
+            assertEquals("Biometric confirmation cancelled", audit.outputSnippet)
+        }
+    }
+
+    @Test
+    fun approvedBiometricsRunTheApplyWithoutStagingADialog() = runTest {
+        withHarness { h ->
+            useBiometricConfirmation(h)
+            h.biometrics.available = true
+            h.biometrics.approved = true
+            h.osListing(nothingListed, probeExit = 0)
+            val os = h.ssh.handler
+            h.ssh.handler = { node, command ->
+                when {
+                    // SYNTHETIC: apply stdout (see [aSuccessfulApplyKeepsItsBannerThroughTheRescan]).
+                    command.contains("apt-get -y") -> SshExecResult(0, "upgraded", "", 900L)
+                    command.contains("===REBOOTCHK===") -> SshExecResult(0, rebootNotRequired, "", 1L)
+                    else -> os(node, command)
+                }
+            }
+
+            h.viewModel.requestOsApply(piNode)
+            testScheduler.runCurrent()
+
+            assertNull(h.state().pendingConfirmation)
+            assertEquals(1, h.biometrics.calls)
+            assertTrue(h.audits().none { it.outcome == AuditOutcome.BLOCKED })
+            assertEquals(1, h.audits().count { it.actionTitle == "Apply OS updates" && it.outcome == AuditOutcome.SUCCESS })
             assertEquals("OS updates on pi-node: completed", h.state().statusBanner)
         }
     }

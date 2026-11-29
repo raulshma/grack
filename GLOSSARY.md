@@ -20,6 +20,10 @@ _Avoid_: action request, pending action, mutation request
 An **Operation intent** that changes a **Node** and therefore requires confirmation and an **Audit ledger** entry.
 _Avoid_: mutation, write, unsafe action
 
+**Confirmation level**:
+The strength of confirmation a **Destructive action** requires before it may run: none, dialog, hold-to-confirm or biometric.
+_Avoid_: gate mode, auth level, prompt type
+
 **Resolved command**:
 The exact command an **Operation intent** would run, shared by its confirmation, its **Audit ledger** entry and its execution.
 _Avoid_: command preview, preview string, command builder

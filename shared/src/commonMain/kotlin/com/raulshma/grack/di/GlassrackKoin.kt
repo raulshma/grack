@@ -54,7 +54,7 @@ val glassrackCommonModule = module {
     }
 
     viewModel { OverviewViewModel(get(), get()) }
-    viewModel { UpdatesViewModel(get(), get(), get()) }
+    viewModel { UpdatesViewModel(get(), get(), get(), get()) }
     // TransferStreams (ContentResolver-backed) and ContainerStateCache (file-backed) are
     // Android-only: getOrNull keeps the VM and this module KMP-clean; transfers report as
     // unsupported and the widget-pending action cannot resolve its target where missing.

@@ -77,6 +77,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -155,6 +156,9 @@ fun OverviewScreen(
     val design = LocalGlassrackDesign.current
     val updatesViewModel: UpdatesViewModel = koinViewModel()
     val updatesState by updatesViewModel.uiState.collectAsState()
+    DisposableEffect(updatesViewModel) {
+        onDispose { updatesViewModel.cancelPendingActions() }
+    }
     val gridState = rememberLazyGridState()
     val hasHeroCard by rememberUpdatedState(state.servers.isNotEmpty())
     val reorderableState = rememberReorderableLazyGridState(gridState) { from, to ->
@@ -636,37 +640,14 @@ fun OverviewScreen(
         )
     }
 
-    updatesState.pendingOsApply?.let { server ->
+    // One staged destructive intent, with its confirmation copy behind the same interface.
+    updatesState.pendingConfirmation?.let { pending ->
         ActionSafetyDialog(
-            title = "Apply OS updates on ${server.name}?",
-            description = "Runs the node's package manager upgrade over privileged SSH " +
-                "(up to 30 minutes, streamed). Services may restart; GRack never reboots " +
-                "from this action.",
+            title = pending.dialogTitle,
+            description = pending.dialogDescription,
             confirmationLevel = state.preferences.destructiveConfirmation,
-            onConfirm = updatesViewModel::confirmOsApply,
-            onDismiss = updatesViewModel::dismissOsApply,
-        )
-    }
-
-    updatesState.pendingStackUpdate?.let { (server, stack) ->
-        ActionSafetyDialog(
-            title = "Update stack ${stack.projectName}?",
-            description = "Pulls new images and recreates the services of stack " +
-                "'${stack.projectName}' on ${server.name}.",
-            confirmationLevel = state.preferences.destructiveConfirmation,
-            onConfirm = updatesViewModel::confirmStackUpdate,
-            onDismiss = updatesViewModel::dismissStackUpdate,
-        )
-    }
-
-    updatesState.pendingPull?.let { (server, container) ->
-        ActionSafetyDialog(
-            title = "Pull ${container.name}?",
-            description = "Pulls the newest image for '${container.name}' and recreates the " +
-                "container on ${server.name}.",
-            confirmationLevel = state.preferences.destructiveConfirmation,
-            onConfirm = updatesViewModel::confirmPull,
-            onDismiss = updatesViewModel::dismissPull,
+            onConfirm = updatesViewModel::confirmPendingConfirmation,
+            onDismiss = updatesViewModel::dismissPendingConfirmation,
         )
     }
 }

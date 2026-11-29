@@ -14,14 +14,16 @@ import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.model.ServerHealth
 import com.raulshma.grack.core.model.TriggerSource
 import com.raulshma.grack.core.model.UserPreferences
-import com.raulshma.grack.core.model.updateApplyRequiresConfirmation
 import com.raulshma.grack.core.ssh.UpdateParsers
+import com.raulshma.grack.core.security.BiometricGate
 import com.raulshma.grack.core.security.SecureVault
 import com.raulshma.grack.core.ssh.CommandResolver
 import com.raulshma.grack.core.ssh.HomelabController
 import com.raulshma.grack.core.ssh.OperationIntent
+import com.raulshma.grack.feature.actiongate.ActionGate
+import com.raulshma.grack.feature.actiongate.GateEffect
+import com.raulshma.grack.feature.actiongate.PendingActionConfirmation
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -30,7 +32,6 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /** Ephemeral, session-local state of the Updates card (persisted reports live on the server rows). */
 private data class UpdatesEphemeral(
@@ -42,9 +43,8 @@ private data class UpdatesEphemeral(
     val scanning: Boolean = false,
     val busyServerIds: Set<String> = emptySet(),
     val rebootRecommended: Map<String, Boolean> = emptyMap(),
-    val pendingOsApply: Server? = null,
-    val pendingStackUpdate: Pair<Server, ComposeStack>? = null,
-    val pendingPull: Pair<Server, ContainerInfo>? = null,
+    val pendingConfirmation: PendingActionConfirmation? = null,
+    val isAuthenticating: Boolean = false,
 )
 
 /** One node's line in the banner a finished scan wave composes; a problem line needs the user's attention. */
@@ -121,9 +121,8 @@ data class UpdatesUiState(
     val statusBanner: String? = null,
     val statusKind: OperationFeedbackKind = OperationFeedbackKind.INFO,
     val statusRetryLabel: String? = "Retry scan",
-    val pendingOsApply: Server? = null,
-    val pendingStackUpdate: Pair<Server, ComposeStack>? = null,
-    val pendingPull: Pair<Server, ContainerInfo>? = null,
+    val pendingConfirmation: PendingActionConfirmation? = null,
+    val isAuthenticating: Boolean = false,
 ) {
     val totalOsUpdates: Int get() = reports.values.sumOf { it.osUpdateCount }
     val totalContainerUpdates: Int get() = reports.values.sumOf { it.containerUpdateCount }
@@ -143,11 +142,35 @@ data class UpdatesUiState(
  * [HomelabController.applyOsUpdates], stack update and standalone pull under the same
  * per-server apply mutex).
  */
-class UpdatesViewModel(
+class UpdatesViewModel private constructor(
     private val repository: GlassrackRepository,
     private val controller: HomelabController,
     private val vault: SecureVault,
+    private val biometrics: ActionGate.BiometricAdapter,
 ) : ViewModel() {
+
+    constructor(
+        repository: GlassrackRepository,
+        controller: HomelabController,
+        vault: SecureVault,
+        biometricGate: BiometricGate,
+    ) : this(repository, controller, vault, object : ActionGate.BiometricAdapter {
+        override fun canAuthenticate(): Boolean = biometricGate.canAuthenticate()
+        override suspend fun authenticate(title: String, subtitle: String): Boolean =
+            biometricGate.authenticate(title, subtitle)
+    })
+
+    internal constructor(
+        repository: GlassrackRepository,
+        controller: HomelabController,
+        vault: SecureVault,
+        canAuthenticate: () -> Boolean,
+        authenticate: suspend (String, String) -> Boolean,
+    ) : this(repository, controller, vault, object : ActionGate.BiometricAdapter {
+        override fun canAuthenticate(): Boolean = canAuthenticate()
+        override suspend fun authenticate(title: String, subtitle: String): Boolean =
+            authenticate(title, subtitle)
+    })
 
     /** Reports scanned during this session; they override the persisted ones. */
     private val scannedReports = MutableStateFlow<Map<String, NodeUpdateReport>>(emptyMap())
@@ -160,9 +183,32 @@ class UpdatesViewModel(
     private val serversState = repository.servers
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    private val preferences = repository.preferences
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
+
+    /**
+     * One gated-action implementation for every update intent: safe mode, confirmation level,
+     * cancellable authentication and a single BLOCKED entry per refusal live behind this seam.
+     */
+    private val gate = ActionGate(
+        scope = viewModelScope,
+        preferences = { preferences.value },
+        biometrics = biometrics,
+        onEffect = ::applyGateEffect,
+        recordRefusal = { request, reason ->
+            controller.recordBlockedAction(
+                server = request.server,
+                category = request.category,
+                actionTitle = request.actionTitle,
+                command = request.command,
+                reason = reason,
+            )
+        },
+    )
+
     val uiState: StateFlow<UpdatesUiState> = combine(
         serversState,
-        repository.preferences,
+        preferences,
         controller.runtimeStates,
         scannedReports,
         _ephemeral,
@@ -181,9 +227,8 @@ class UpdatesViewModel(
             statusBanner = eph.statusBanner,
             statusKind = eph.statusKind,
             statusRetryLabel = eph.statusRetryLabel,
-            pendingOsApply = eph.pendingOsApply,
-            pendingStackUpdate = eph.pendingStackUpdate,
-            pendingPull = eph.pendingPull,
+            pendingConfirmation = eph.pendingConfirmation,
+            isAuthenticating = eph.isAuthenticating,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UpdatesUiState())
 
@@ -289,66 +334,105 @@ class UpdatesViewModel(
     // Gated applies
     // ------------------------------------------------------------------
     //
-    // Every refusal reaches the ledger as BLOCKED: Safe Read-Only Mode, and a confirmation the
-    // user dismisses, are decisions not to run an action the user asked for — never silence.
-
-    /**
-     * Records a refused action. The command is the text that would have run, so the entry
-     * reads like the execution it prevented.
-     */
-    private fun recordBlocked(
-        server: Server,
-        category: AuditCategory,
-        actionTitle: String,
-        command: String,
-        reason: String,
-    ) {
-        viewModelScope.launch {
-            // The refusal is already a fact; a screen closed right after must not take its entry along.
-            withContext(NonCancellable) {
-                controller.recordBlockedAction(server, category, actionTitle, command, reason)
-            }
-        }
-    }
+    // Every refusal reaches the ledger as BLOCKED. ActionGate owns the decision, the
+    // cancellable biometric job and the refusal bookkeeping; these are thin adapters.
 
     private fun osApplyCommand(server: Server): String =
         CommandResolver.resolve(server, OperationIntent.ApplyOsUpdates).command
 
-    private fun blockedBySafeReadOnly() {
-        _ephemeral.update {
-            it.copy(statusBanner = "Blocked: Safe Read-Only Mode is active", statusKind = OperationFeedbackKind.BLOCKED)
-        }
-    }
+    private fun stackUpdateCommand(server: Server, stack: ComposeStack): String =
+        CommandResolver.resolve(
+            server,
+            OperationIntent.Compose(stack.projectName, stack.workingDir, stack.configFiles, "update"),
+        ).command
+
+    private fun pullCommand(server: Server, container: ContainerInfo): String =
+        CommandResolver.resolve(server, OperationIntent.PullImage(container)).command
 
     fun requestOsApply(server: Server) {
-        if (uiState.value.preferences.safeReadOnlyMode) {
-            blockedBySafeReadOnly()
-            recordBlocked(server, AuditCategory.SYSTEM, "Apply OS updates", osApplyCommand(server), "Blocked: Safe Read-Only Mode is active")
-            return
-        }
-        if (updateApplyRequiresConfirmation(uiState.value.preferences)) {
-            _ephemeral.update { it.copy(pendingOsApply = server) }
-            return
-        }
-        executeOsApply(server)
+        gate.submit(
+            PendingActionConfirmation(
+                server = server,
+                category = AuditCategory.SYSTEM,
+                actionTitle = "Apply OS updates",
+                command = osApplyCommand(server),
+                dialogTitle = "Apply OS updates on ${server.name}?",
+                dialogDescription = "Runs the node's package manager upgrade over privileged SSH " +
+                    "(up to 30 minutes, streamed). Services may restart; GRack never reboots " +
+                    "from this action.",
+                execute = { executeOsApply(server) },
+            ),
+            destructive = true,
+        )
     }
 
-    fun confirmOsApply() {
-        val pending = _ephemeral.value.pendingOsApply ?: return
-        _ephemeral.update { it.copy(pendingOsApply = null) }
-        // Re-check at the point of no return: Safe Mode may have been enabled while the dialog was open.
-        if (uiState.value.preferences.safeReadOnlyMode) {
-            blockedBySafeReadOnly()
-            recordBlocked(pending, AuditCategory.SYSTEM, "Apply OS updates", osApplyCommand(pending), "Blocked: Safe Read-Only Mode is active")
-            return
-        }
-        executeOsApply(pending)
+    fun requestStackUpdate(server: Server, stack: ComposeStack) {
+        // `update` recreates services (pull && up -d); it is gated like the destructive gate.
+        gate.submit(
+            PendingActionConfirmation(
+                server = server,
+                category = AuditCategory.CONTAINER,
+                actionTitle = "Compose update: ${stack.projectName}",
+                command = stackUpdateCommand(server, stack),
+                dialogTitle = "Update stack ${stack.projectName}?",
+                dialogDescription = "Pulls new images and recreates the services of stack " +
+                    "'${stack.projectName}' on ${server.name}.",
+                execute = { executeStackUpdate(server, stack) },
+            ),
+            destructive = true,
+        )
     }
 
-    fun dismissOsApply() {
-        val pending = _ephemeral.value.pendingOsApply ?: return
-        _ephemeral.update { it.copy(pendingOsApply = null) }
-        recordBlocked(pending, AuditCategory.SYSTEM, "Apply OS updates", osApplyCommand(pending), "Dismissed the confirmation")
+    fun requestPull(server: Server, container: ContainerInfo) {
+        gate.submit(
+            PendingActionConfirmation(
+                server = server,
+                category = AuditCategory.CONTAINER,
+                actionTitle = "Container pull: ${container.name}",
+                command = pullCommand(server, container),
+                dialogTitle = "Pull ${container.name}?",
+                dialogDescription = "Pulls the newest image for '${container.name}' and recreates the " +
+                    "container on ${server.name}.",
+                execute = { executePull(server, container) },
+            ),
+            destructive = true,
+        )
+    }
+
+    fun confirmPendingConfirmation() = gate.confirm()
+
+    fun dismissPendingConfirmation() = gate.dismiss()
+
+    /** Called when the Updates card leaves composition; a staged apply never stays silently pending. */
+    fun cancelPendingActions() = gate.cancel()
+
+    private fun applyGateEffect(effect: GateEffect) {
+        when (effect) {
+            is GateEffect.Stage -> _ephemeral.update {
+                it.copy(pendingConfirmation = effect.request)
+            }
+            is GateEffect.Execute -> {
+                _ephemeral.update { it.copy(pendingConfirmation = null) }
+                viewModelScope.launch { effect.request.execute() }
+            }
+            is GateEffect.Blocked -> _ephemeral.update {
+                it.copy(
+                    pendingConfirmation = null,
+                    statusBanner = "Blocked: ${effect.reason}",
+                    statusKind = OperationFeedbackKind.BLOCKED,
+                )
+            }
+            is GateEffect.Cancelled -> _ephemeral.update {
+                it.copy(
+                    pendingConfirmation = null,
+                    statusBanner = "Cancelled: ${effect.reason}",
+                    statusKind = OperationFeedbackKind.INFO,
+                )
+            }
+            is GateEffect.Authenticating -> _ephemeral.update {
+                it.copy(isAuthenticating = effect.active)
+            }
+        }
     }
 
     private fun executeOsApply(server: Server) {
@@ -404,49 +488,6 @@ class UpdatesViewModel(
         }
     }
 
-    private fun stackUpdateCommand(server: Server, stack: ComposeStack): String =
-        CommandResolver.resolve(
-            server,
-            OperationIntent.Compose(stack.projectName, stack.workingDir, stack.configFiles, "update"),
-        ).command
-
-    fun requestStackUpdate(server: Server, stack: ComposeStack) {
-        if (uiState.value.preferences.safeReadOnlyMode) {
-            blockedBySafeReadOnly()
-            recordBlocked(server, AuditCategory.CONTAINER, "Compose update: ${stack.projectName}", stackUpdateCommand(server, stack), "Blocked: Safe Read-Only Mode is active")
-            return
-        }
-        // `update` recreates services (pull && up -d); it is gated like the destructive gate.
-        if (updateApplyRequiresConfirmation(uiState.value.preferences)) {
-            _ephemeral.update { it.copy(pendingStackUpdate = server to stack) }
-            return
-        }
-        executeStackUpdate(server, stack)
-    }
-
-    fun confirmStackUpdate() {
-        val pending = _ephemeral.value.pendingStackUpdate ?: return
-        _ephemeral.update { it.copy(pendingStackUpdate = null) }
-        if (uiState.value.preferences.safeReadOnlyMode) {
-            blockedBySafeReadOnly()
-            recordBlocked(pending.first, AuditCategory.CONTAINER, "Compose update: ${pending.second.projectName}", stackUpdateCommand(pending.first, pending.second), "Blocked: Safe Read-Only Mode is active")
-            return
-        }
-        executeStackUpdate(pending.first, pending.second)
-    }
-
-    fun dismissStackUpdate() {
-        val pending = _ephemeral.value.pendingStackUpdate ?: return
-        _ephemeral.update { it.copy(pendingStackUpdate = null) }
-        recordBlocked(
-            pending.first,
-            AuditCategory.CONTAINER,
-            "Compose update: ${pending.second.projectName}",
-            stackUpdateCommand(pending.first, pending.second),
-            "Dismissed the confirmation",
-        )
-    }
-
     private fun executeStackUpdate(server: Server, stack: ComposeStack) {
         viewModelScope.launch {
             _ephemeral.update { it.copy(busyServerIds = it.busyServerIds + server.id) }
@@ -498,45 +539,6 @@ class UpdatesViewModel(
         }
     }
 
-    private fun pullCommand(server: Server, container: ContainerInfo): String =
-        CommandResolver.resolve(server, OperationIntent.PullImage(container)).command
-
-    fun requestPull(server: Server, container: ContainerInfo) {
-        if (uiState.value.preferences.safeReadOnlyMode) {
-            blockedBySafeReadOnly()
-            recordBlocked(server, AuditCategory.CONTAINER, "Container pull: ${container.name}", pullCommand(server, container), "Blocked: Safe Read-Only Mode is active")
-            return
-        }
-        if (updateApplyRequiresConfirmation(uiState.value.preferences)) {
-            _ephemeral.update { it.copy(pendingPull = server to container) }
-            return
-        }
-        executePull(server, container)
-    }
-
-    fun confirmPull() {
-        val pending = _ephemeral.value.pendingPull ?: return
-        _ephemeral.update { it.copy(pendingPull = null) }
-        if (uiState.value.preferences.safeReadOnlyMode) {
-            blockedBySafeReadOnly()
-            recordBlocked(pending.first, AuditCategory.CONTAINER, "Container pull: ${pending.second.name}", pullCommand(pending.first, pending.second), "Blocked: Safe Read-Only Mode is active")
-            return
-        }
-        executePull(pending.first, pending.second)
-    }
-
-    fun dismissPull() {
-        val pending = _ephemeral.value.pendingPull ?: return
-        _ephemeral.update { it.copy(pendingPull = null) }
-        recordBlocked(
-            pending.first,
-            AuditCategory.CONTAINER,
-            "Container pull: ${pending.second.name}",
-            pullCommand(pending.first, pending.second),
-            "Dismissed the confirmation",
-        )
-    }
-
     private fun executePull(server: Server, container: ContainerInfo) {
         viewModelScope.launch {
             _ephemeral.update { it.copy(busyServerIds = it.busyServerIds + server.id) }
@@ -579,6 +581,11 @@ class UpdatesViewModel(
                 }
             }
         }
+    }
+
+    override fun onCleared() {
+        gate.dispose()
+        super.onCleared()
     }
 
     companion object {

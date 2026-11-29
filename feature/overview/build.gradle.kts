@@ -26,6 +26,7 @@ kotlin {
             implementation(projects.core.database)
             implementation(projects.core.ssh)
             implementation(projects.core.security)
+            implementation(projects.feature.actionGate)
             implementation(libs.compose.runtime)
             implementation(libs.compose.foundation)
             implementation(libs.compose.material3)
