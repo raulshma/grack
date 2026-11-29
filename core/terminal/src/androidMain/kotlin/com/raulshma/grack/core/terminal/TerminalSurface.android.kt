@@ -17,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.connectbot.terminal.Terminal
 import org.connectbot.terminal.TerminalEmulator
@@ -70,6 +71,13 @@ actual class TerminalController actual constructor(
     actual fun reattach(shellSession: SshShellSession) {
         this.shellSession = shellSession
         collectOutput(shellSession)
+    }
+
+    actual fun reconcileDimensions(cols: Int, rows: Int) {
+        if (cols <= 0 || rows <= 0) return
+        // A reconnect can race the emulator's queued, pre-detach measurement. Apply the
+        // retained size immediately; the next render measures the reattached surface.
+        emulator.resize(cols, rows)
     }
 
     actual fun sendExtraKey(key: ExtraKeyCode) {
@@ -148,6 +156,7 @@ actual class TerminalController actual constructor(
     actual fun close() {
         runCatching { emulator.close() }
         scope.launch { shellSession.close() }
+        scope.cancel()
     }
 }
 

@@ -75,6 +75,14 @@ kotlin {
         }
         commonTest.dependencies {
             implementation(libs.kotlin.test)
+            implementation(libs.kotlinx.coroutines.test)
+            implementation(libs.kotlinx.serialization.json)
+        }
+        getByName("androidHostTest").dependencies {
+            implementation(libs.junit)
+            implementation(libs.robolectric)
+            implementation(libs.androidx.testExt.junit)
+            implementation(libs.androidx.compose.ui.test.junit4)
         }
         getByName("androidDeviceTest").dependencies {
             implementation(libs.androidx.testRunner)

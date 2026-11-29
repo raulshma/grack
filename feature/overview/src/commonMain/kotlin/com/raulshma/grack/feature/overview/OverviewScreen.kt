@@ -1,9 +1,11 @@
 package com.raulshma.grack.feature.overview
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -13,9 +15,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -23,18 +29,20 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.Cancel
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.DragIndicator
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.HourglassTop
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -60,6 +68,10 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarData
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarVisuals
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -76,7 +88,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.backhandler.BackHandler
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -98,12 +115,13 @@ import com.raulshma.grack.core.designsystem.StatusBeacon
 import com.raulshma.grack.core.designsystem.VicoSparkline
 import com.raulshma.grack.core.designsystem.WavyHeroGauge
 import com.raulshma.grack.core.designsystem.WavyMetricBar
+import com.raulshma.grack.core.designsystem.WindowWidths
 import com.raulshma.grack.core.designsystem.expressiveHorizontalGroupShape
 import com.raulshma.grack.core.designsystem.monoNumericStyle
 import com.raulshma.grack.core.model.ActiveJob
 import com.raulshma.grack.core.model.AppAlert
+import com.raulshma.grack.core.model.AuditEntry
 import com.raulshma.grack.core.model.ContainerAction
-import com.raulshma.grack.core.model.ContainerInfo
 import com.raulshma.grack.core.model.ContainerState
 import com.raulshma.grack.core.model.ComposeStack
 import com.raulshma.grack.core.model.DashboardTile
@@ -115,6 +133,7 @@ import com.raulshma.grack.core.model.ServerHealth
 import com.raulshma.grack.core.model.ServerRuntimeState
 import com.raulshma.grack.core.model.TileType
 import com.raulshma.grack.core.model.UserPreferences
+import com.raulshma.grack.core.model.currentTimeEpochMs
 import com.raulshma.grack.core.designsystem.ActionSafetyDialog
 import org.koin.compose.viewmodel.koinViewModel
 import sh.calvin.reorderable.ReorderableItem
@@ -125,7 +144,10 @@ import sh.calvin.reorderable.rememberReorderableLazyGridState
 fun OverviewScreen(
     onOpenServerDetail: (String) -> Unit,
     onOpenTerminal: (String) -> Unit,
+    // Quick SSH targets an explicit node chooser, never the first node in the map.
+    onQuickSsh: () -> Unit = {},
     onAddNode: () -> Unit = {},
+    onOpenAudit: (String) -> Unit = {},
     modifier: Modifier = Modifier,
     viewModel: OverviewViewModel = koinViewModel(),
 ) {
@@ -161,7 +183,8 @@ fun OverviewScreen(
         it.health == ServerHealth.OFFLINE || it.health == ServerHealth.WARNING
     }
 
-    Column(modifier = modifier.fillMaxSize()) {
+    Box(modifier = modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize()) {
         // Editorial Header
         Row(
             modifier = Modifier
@@ -236,6 +259,7 @@ fun OverviewScreen(
                 shape = RoundedCornerShape(999.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 contentColor = MaterialTheme.colorScheme.onSurface,
+                enabled = !state.pollProgress.isRunning,
                 onClick = viewModel::refreshAll,
             ) {
                 Row(
@@ -243,13 +267,21 @@ fun OverviewScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp),
-                    )
+                    if (state.pollProgress.isRunning) {
+                        LoadingIndicator(modifier = Modifier.size(15.dp))
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
                     Text(
-                        text = "Poll Now",
+                        text = if (state.pollProgress.isRunning) {
+                            "Polling ${state.pollProgress.completed}/${state.pollProgress.total}"
+                        } else {
+                            "Poll Now"
+                        },
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -287,6 +319,8 @@ fun OverviewScreen(
             }
         }
 
+        PollProgressStrip(progress = state.pollProgress)
+
         Spacer(Modifier.height(10.dp))
 
         // Dashboard Profile Switcher
@@ -312,6 +346,21 @@ fun OverviewScreen(
                 onClick = { viewModel.setShowNewDashboardDialog(true) },
             )
             if (state.isEditMode) {
+                FilledTonalIconButton(
+                    onClick = { viewModel.deleteDashboard(state.selectedDashboardId) },
+                    enabled = state.dashboards.size > 1,
+                    modifier = Modifier.size(36.dp),
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    ),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Delete,
+                        contentDescription = "Delete dashboard profile",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
                 Surface(
                     onClick = { viewModel.setShowTilePicker(true) },
                     shape = RoundedCornerShape(999.dp),
@@ -366,85 +415,120 @@ fun OverviewScreen(
             }
         }
 
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(2),
-            state = gridState,
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 104.dp),
-            horizontalArrangement = Arrangement.spacedBy(design.cardSpacing),
-            verticalArrangement = Arrangement.spacedBy(design.cardSpacing),
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            if (state.servers.isEmpty()) {
-                item(key = "empty-rack", span = { GridItemSpan(2) }) {
-                    ExpressiveEmptyState(
-                        icon = Icons.Rounded.Dns,
-                        title = "Your Rack is Empty",
-                        description = "Connect a Linux host, Raspberry Pi, or Docker server over SSH to inspect live telemetry and workloads.",
-                        actionLabel = "Add Your First Node",
-                        onAction = onAddNode,
-                    )
-                }
-            } else {
-                item(key = "cluster-hero", span = { GridItemSpan(2) }) {
-                    ClusterHeroCard(
-                        servers = state.servers,
-                        onlineCount = onlineCount,
-                        offlineCount = offlineCount,
-                        attentionCount = attentionCount,
-                        alertCount = state.alerts.size,
-                        onPollCluster = viewModel::refreshAll,
-                        onQuickSsh = state.servers.values.firstOrNull()?.server?.let { srv ->
-                            { onOpenTerminal(srv.id) }
-                        },
-                    )
-                }
-
-                item(key = "updates-card", span = { GridItemSpan(2) }) {
-                    UpdatesCard(
-                        state = updatesState,
-                        onScanNow = updatesViewModel::scanNow,
-                        onOpenSheet = { updatesViewModel.setShowSheet(true) },
-                    )
-                }
-
-                if (state.tiles.isEmpty()) {
-                    item(key = "empty-dashboard", span = { GridItemSpan(2) }) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val columnCount = when {
+                maxWidth >= WindowWidths.navigationRail -> 4
+                maxWidth >= WindowWidths.twoPaneSplit -> 3
+                else -> 2
+            }
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(columnCount),
+                state = gridState,
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 104.dp),
+                horizontalArrangement = Arrangement.spacedBy(design.cardSpacing),
+                verticalArrangement = Arrangement.spacedBy(design.cardSpacing),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                if (state.servers.isEmpty()) {
+                    item(key = "empty-rack", span = { GridItemSpan(maxLineSpan) }) {
                         ExpressiveEmptyState(
-                            icon = Icons.Rounded.Dashboard,
-                            title = "Build This Dashboard",
-                            description = "Pin live gauges, Raspberry Pi health tiles, or container controls to this view.",
-                            actionLabel = "Add Dashboard Tile",
-                            onAction = { viewModel.setShowTilePicker(true) },
+                            icon = Icons.Rounded.Dns,
+                            title = "Your Rack is Empty",
+                            description = "Connect a Linux host, Raspberry Pi, or Docker server over SSH to inspect live telemetry and workloads.",
+                            actionLabel = "Add Your First Node",
+                            onAction = onAddNode,
                         )
                     }
                 } else {
-                    items(
-                        items = state.tiles,
-                        key = { it.id },
-                        span = { GridItemSpan(it.spanX.coerceIn(1, 2)) },
-                    ) { tile ->
-                        ReorderableItem(reorderableState, key = tile.id) { _ ->
-                            Box {
-                                DashboardTileCard(
-                                    tile = tile,
-                                    servers = state.servers,
-                                    pinnedContainers = state.pinnedContainerStates,
-                                    alerts = state.alerts,
-                                    prefs = state.preferences,
-                                    isEditMode = state.isEditMode,
-                                    onOpenServer = onOpenServerDetail,
-                                    onOpenTerminal = onOpenTerminal,
-                                    onContainerAction = viewModel::triggerPinnedContainer,
-                                    onToggleSpan = { viewModel.toggleTileSpan(tile) },
-                                    onDelete = { viewModel.deleteTile(tile.id) },
-                                    dragHandleModifier = if (state.isEditMode) Modifier.draggableHandle() else Modifier,
-                                )
+                    item(key = "cluster-hero", span = { GridItemSpan(maxLineSpan) }) {
+                        ClusterHeroCard(
+                            servers = state.servers,
+                            onlineCount = onlineCount,
+                            offlineCount = offlineCount,
+                            attentionCount = attentionCount,
+                            alertCount = state.alerts.size,
+                            isPolling = state.pollProgress.isRunning,
+                            onPollCluster = viewModel::refreshAll,
+                            onQuickSsh = onQuickSsh,
+                        )
+                    }
+
+                    item(key = "updates-card", span = { GridItemSpan(maxLineSpan) }) {
+                        UpdatesCard(
+                            state = updatesState,
+                            onScanNow = updatesViewModel::scanNow,
+                            onOpenSheet = { updatesViewModel.setShowSheet(true) },
+                        )
+                    }
+
+                    if (state.tiles.isEmpty()) {
+                        item(key = "empty-dashboard", span = { GridItemSpan(maxLineSpan) }) {
+                            ExpressiveEmptyState(
+                                icon = Icons.Rounded.Dashboard,
+                                title = "Build This Dashboard",
+                                description = "Pin live gauges, Raspberry Pi health tiles, or container controls to this view.",
+                                actionLabel = "Add Dashboard Tile",
+                                onAction = { viewModel.setShowTilePicker(true) },
+                            )
+                        }
+                    } else {
+                        items(
+                            items = state.tiles,
+                            key = { it.id },
+                            span = { GridItemSpan(it.spanX.coerceIn(1, minOf(2, columnCount))) },
+                        ) { tile ->
+                            ReorderableItem(reorderableState, key = tile.id) { _ ->
+                                Box {
+                                    DashboardTileCard(
+                                        tile = tile,
+                                        servers = state.servers,
+                                        pinnedContainers = state.pinnedContainerStates,
+                                        refreshingPinnedServerIds = state.refreshingPinnedServerIds,
+                                        alerts = state.alerts,
+                                        prefs = state.preferences,
+                                        isEditMode = state.isEditMode,
+                                        onOpenServer = onOpenServerDetail,
+                                        onOpenTerminal = onOpenTerminal,
+                                        onContainerAction = viewModel::triggerPinnedContainer,
+                                        onRetryPinned = viewModel::retryPinnedContainers,
+                                        onToggleSpan = { viewModel.toggleTileSpan(tile) },
+                                        onDelete = { viewModel.deleteTile(tile.id) },
+                                        dragHandleModifier = if (state.isEditMode) Modifier.draggableHandle() else Modifier,
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    state.pendingDeletion?.let { deletion ->
+        val snackbarData = remember(deletion) {
+            object : SnackbarData {
+                override val visuals = object : SnackbarVisuals {
+                    override val message = if (deletion.isProfileDeletion) {
+                        "${deletion.dashboard.title} deleted"
+                    } else {
+                        "Tile deleted"
+                    }
+                    override val actionLabel = "Undo"
+                    override val withDismissAction = true
+                    override val duration = SnackbarDuration.Indefinite
+                }
+                override fun performAction() = viewModel.undoDeletion()
+                override fun dismiss() = Unit
+            }
+        }
+        Snackbar(
+            snackbarData = snackbarData,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 96.dp),
+        )
+    }
     }
 
     if (state.showNewDashboardDialog) {
@@ -494,6 +578,10 @@ fun OverviewScreen(
     if (state.showActiveJobsSheet) {
         ActiveJobsModalSheet(
             jobs = state.activeJobs,
+            audits = state.auditEntries,
+            retryingJobIds = state.retryingJobIds,
+            onOpenAudit = onOpenAudit,
+            onRetryJob = viewModel::retryJob,
             onClearFinished = viewModel::clearCompletedJobs,
             onDismiss = { viewModel.setShowActiveJobsSheet(false) },
         )
@@ -528,6 +616,11 @@ fun OverviewScreen(
             state = updatesState,
             onDismiss = { updatesViewModel.setShowSheet(false) },
             onScanNow = updatesViewModel::scanNow,
+            onRetryScan = updatesViewModel::retryScan,
+            onViewAudit = { server ->
+                updatesViewModel.setShowSheet(false)
+                onOpenAudit(server.name)
+            },
             onApplyOs = updatesViewModel::requestOsApply,
             onUpdateStack = { server, project, dir, files ->
                 updatesViewModel.requestStackUpdate(
@@ -664,6 +757,83 @@ private fun DashboardPillChip(
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun PollProgressStrip(progress: ClusterPollProgress) {
+    if (progress.total == 0) return
+    val design = LocalGlassrackDesign.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 2.dp)
+            .semantics {
+                liveRegion = LiveRegionMode.Polite
+                contentDescription = pollResultSummary(progress)
+            },
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = pollResultSummary(progress),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            progress.nodes.values.forEach { node ->
+                val (containerColor, contentColor) = when (node.stage) {
+                    PollStage.SUCCEEDED -> design.statusOkContainer to design.onStatusOkContainer
+                    PollStage.PARTIAL -> design.statusWarnContainer to design.onStatusWarnContainer
+                    PollStage.FAILED -> design.statusFaultContainer to design.onStatusFaultContainer
+                    PollStage.WAITING -> MaterialTheme.colorScheme.surfaceContainerHigh to MaterialTheme.colorScheme.onSurfaceVariant
+                    else -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
+                }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = containerColor,
+                    contentColor = contentColor,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        when {
+                            progress.isRunning && node.stage !in setOf(PollStage.SUCCEEDED, PollStage.PARTIAL, PollStage.FAILED) ->
+                                LoadingIndicator(modifier = Modifier.size(13.dp))
+                            node.stage == PollStage.SUCCEEDED ->
+                                Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(13.dp))
+                            node.stage == PollStage.PARTIAL ->
+                                Icon(Icons.Rounded.Warning, contentDescription = null, modifier = Modifier.size(13.dp))
+                            node.stage == PollStage.FAILED ->
+                                Icon(Icons.Rounded.ErrorOutline, contentDescription = null, modifier = Modifier.size(13.dp))
+                        }
+                        Column {
+                            Text(
+                                text = "${node.serverName}: ${node.stage.label}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            node.error?.let {
+                                Text(
+                                    text = it,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun ClusterHeroCard(
     servers: Map<String, ServerRuntimeState>,
@@ -671,11 +841,18 @@ private fun ClusterHeroCard(
     offlineCount: Int,
     attentionCount: Int,
     alertCount: Int,
+    isPolling: Boolean,
     onPollCluster: () -> Unit,
     onQuickSsh: (() -> Unit)?,
 ) {
     val design = LocalGlassrackDesign.current
+    val unknownCount = servers.values.count { it.latestMetric == null }
     val (containerColor, contentColor, badgeIcon) = when {
+        unknownCount == servers.size -> Triple(
+            MaterialTheme.colorScheme.surfaceContainerHigh,
+            MaterialTheme.colorScheme.onSurfaceVariant,
+            Icons.Rounded.Dns,
+        )
         offlineCount > 0 -> Triple(
             MaterialTheme.colorScheme.errorContainer,
             MaterialTheme.colorScheme.onErrorContainer,
@@ -694,11 +871,14 @@ private fun ClusterHeroCard(
     }
 
     val headline = when {
+        unknownCount == servers.size -> "Telemetry Unknown"
+        unknownCount > 0 -> "$unknownCount ${if (unknownCount == 1) "Node" else "Nodes"} Reporting Unknown"
         attentionCount == 0 && alertCount == 0 -> "Cluster Healthy"
         attentionCount > 0 -> "$attentionCount ${if (attentionCount == 1) "Node Needs" else "Nodes Need"} Attention"
         else -> "$alertCount Active ${if (alertCount == 1) "Alert" else "Alerts"}"
     }
-    val summary = "$onlineCount/${servers.size} online · $alertCount ${if (alertCount == 1) "alert" else "alerts"}"
+    val reportingCount = servers.values.count { it.latestMetric != null }
+    val summary = "$onlineCount/${servers.size} online · $reportingCount/${servers.size} reporting · $alertCount ${if (alertCount == 1) "alert" else "alerts"}"
 
     val actionCount = if (onQuickSsh != null) 2 else 1
     ExpressiveHeroCard(
@@ -712,6 +892,7 @@ private fun ClusterHeroCard(
         actions = {
             Button(
                 onClick = onPollCluster,
+                enabled = !isPolling,
                 shape = expressiveHorizontalGroupShape(index = 0, count = actionCount),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = contentColor,
@@ -719,9 +900,13 @@ private fun ClusterHeroCard(
                 ),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
             ) {
-                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                if (isPolling) {
+                    LoadingIndicator(modifier = Modifier.size(16.dp))
+                } else {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                }
                 Spacer(Modifier.width(6.dp))
-                Text("Poll Cluster", style = MaterialTheme.typography.labelLarge)
+                Text(if (isPolling) "Polling…" else "Poll Cluster", style = MaterialTheme.typography.labelLarge)
             }
             if (onQuickSsh != null) {
                 FilledTonalButton(
@@ -742,17 +927,20 @@ private fun ClusterHeroCard(
     )
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun DashboardTileCard(
     tile: DashboardTile,
     servers: Map<String, ServerRuntimeState>,
-    pinnedContainers: Map<String, ContainerInfo>,
+    pinnedContainers: Map<String, PinnedContainerSnapshot>,
+    refreshingPinnedServerIds: Set<String>,
     alerts: List<AppAlert>,
     prefs: UserPreferences,
     isEditMode: Boolean,
     onOpenServer: (String) -> Unit,
     onOpenTerminal: (String) -> Unit,
     onContainerAction: (Server, String, ContainerAction) -> Unit,
+    onRetryPinned: (String) -> Unit,
     onToggleSpan: () -> Unit,
     onDelete: () -> Unit,
     dragHandleModifier: Modifier,
@@ -760,10 +948,12 @@ private fun DashboardTileCard(
     val design = LocalGlassrackDesign.current
     val runtime = tile.serverId?.let { servers[it] }
     val metric = runtime?.latestMetric
+    val nowEpochMs = currentTimeEpochMs()
+    val freshnessLabel = telemetryStatusLabel(runtime, nowEpochMs)
 
     val isRpiFault = tile.tileType == TileType.RPI_HEALTH &&
         (metric?.rpiStats?.underVoltageDetected == true || metric?.rpiStats?.currentlyThrottled == true)
-    val isRpiWarn = tile.tileType == TileType.RPI_HEALTH && (metric?.tempC ?: 0f) > 75f
+    val isRpiWarn = tile.tileType == TileType.RPI_HEALTH && (metric?.tempC?.let { it > 75f } == true)
 
     val (tonalContainer, explicitContentColor) = when (tile.tileType) {
         TileType.CLUSTER_AGGREGATE -> {
@@ -779,11 +969,12 @@ private fun DashboardTileCard(
             else -> MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer
         }
         TileType.PINNED_CONTAINER -> {
-            val ctr = tile.serverId?.let { pinnedContainers["$it:${tile.containerName ?: "container"}"] }
-            if (ctr?.state == ContainerState.RUNNING) {
-                MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
-            } else {
-                MaterialTheme.colorScheme.surfaceContainerHigh to MaterialTheme.colorScheme.onSurface
+            val snapshot = tile.serverId?.let { pinnedContainers["$it:${tile.containerName ?: "container"}"] }
+            when {
+                snapshot?.isStale == true -> design.statusWarnContainer to design.onStatusWarnContainer
+                snapshot?.container?.state == ContainerState.RUNNING ->
+                    MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
+                else -> MaterialTheme.colorScheme.surfaceContainerHigh to MaterialTheme.colorScheme.onSurface
             }
         }
         TileType.COMPOSITE_NODE -> when (runtime?.health) {
@@ -868,10 +1059,17 @@ private fun DashboardTileCard(
             when (tile.tileType) {
                 TileType.CLUSTER_AGGREGATE -> {
                     val allMetrics = servers.values.mapNotNull { it.latestMetric }
-                    val avgCpu = if (allMetrics.isEmpty()) 0f else allMetrics.map { it.cpuPct }.average().toFloat()
+                    val avgCpu = allMetrics.takeIf { it.isNotEmpty() }
+                        ?.map { it.cpuPct }?.average()?.toFloat()
                     val online = servers.values.count { it.health == ServerHealth.ONLINE || it.health == ServerHealth.WARNING }
-                    val runningCtrs = allMetrics.sumOf { it.runningContainers }
-                    val totalCtrs = allMetrics.sumOf { it.totalContainers }
+                    val containerServers = servers.values.filter {
+                        it.server.capabilities.hasDocker || it.server.capabilities.hasPodman
+                    }
+                    val containerMetrics = containerServers.mapNotNull { it.latestMetric }
+                    val containersKnown = containerServers.isNotEmpty() && containerMetrics.size == containerServers.size
+                    val runningCtrs = containerMetrics.sumOf { it.runningContainers }
+                    val totalCtrs = containerMetrics.sumOf { it.totalContainers }
+                    val memoryKnown = allMetrics.size == servers.size && allMetrics.all { it.memTotalBytes > 0L }
                     val usedMem = allMetrics.sumOf { it.memUsedBytes }
                     val totalMem = allMetrics.sumOf { it.memTotalBytes }
 
@@ -881,9 +1079,9 @@ private fun DashboardTileCard(
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
                         WavyHeroGauge(
-                            progress = avgCpu / 100f,
-                            centerPrimary = Formatters.formatPercent(avgCpu),
-                            centerSecondary = "CLUSTER CPU",
+                            progress = (avgCpu ?: 0f) / 100f,
+                            centerPrimary = avgCpu?.let(Formatters::formatPercent) ?: "Unknown",
+                            centerSecondary = "CPU · ${allMetrics.size}/${servers.size} REPORTING",
                             size = 94.dp,
                             color = accentColor,
                         )
@@ -905,7 +1103,11 @@ private fun DashboardTileCard(
                                     containerColor = explicitContentColor.copy(alpha = 0.14f),
                                     contentColor = explicitContentColor,
                                     size = 28.dp,
-                                    icon = if (alerts.isNotEmpty()) Icons.Rounded.Warning else Icons.Rounded.Verified,
+                                    icon = when {
+                                        allMetrics.isEmpty() -> Icons.Rounded.Dns
+                                        alerts.isNotEmpty() -> Icons.Rounded.Warning
+                                        else -> Icons.Rounded.Verified
+                                    },
                                 )
                             }
                             Text(
@@ -914,11 +1116,15 @@ private fun DashboardTileCard(
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text(
-                                text = "$runningCtrs/$totalCtrs Containers Up",
+                                text = if (containersKnown) "$runningCtrs/$totalCtrs Containers Up" else "Containers Unknown",
                                 style = MaterialTheme.typography.labelMedium.merge(design.monoNumericStyle),
                             )
                             Text(
-                                text = "RAM ${Formatters.formatBytes(usedMem, prefs.storageUnit)} / ${Formatters.formatBytes(totalMem, prefs.storageUnit)}",
+                                text = if (memoryKnown) {
+                                    "RAM ${Formatters.formatBytes(usedMem, prefs.storageUnit)} / ${Formatters.formatBytes(totalMem, prefs.storageUnit)}"
+                                } else {
+                                    "RAM Unknown"
+                                },
                                 style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
                                 color = explicitContentColor.copy(alpha = 0.78f),
                             )
@@ -949,11 +1155,16 @@ private fun DashboardTileCard(
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        text = "${runtime.server.primaryHost} · ${metric?.latencyMs ?: 0}ms",
+                                        text = "${runtime.server.primaryHost} · ${metric?.latencyMs?.let { "$it ms" } ?: "Unknown"}",
                                         style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
                                         color = explicitContentColor.copy(alpha = 0.74f),
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = freshnessLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = explicitContentColor.copy(alpha = 0.74f),
                                     )
                                 }
                             }
@@ -965,19 +1176,27 @@ private fun DashboardTileCard(
                             }
                         }
                         Spacer(Modifier.height(10.dp))
-                        WavyMetricBar(
-                            label = "CPU",
-                            valueText = Formatters.formatPercent(metric?.cpuPct ?: 0f),
-                            fraction = (metric?.cpuPct ?: 0f) / 100f,
-                            accentColor = MaterialTheme.colorScheme.primary,
-                        )
+                        if (metric == null) {
+                            Text("CPU Unknown", style = MaterialTheme.typography.labelMedium)
+                        } else {
+                            WavyMetricBar(
+                                label = "CPU",
+                                valueText = Formatters.formatPercent(metric.cpuPct),
+                                fraction = metric.cpuPct / 100f,
+                                accentColor = MaterialTheme.colorScheme.primary,
+                            )
+                        }
                         Spacer(Modifier.height(8.dp))
-                        WavyMetricBar(
-                            label = "RAM",
-                            valueText = "${Formatters.formatBytes(metric?.memUsedBytes ?: 0L, prefs.storageUnit)} / ${Formatters.formatBytes(metric?.memTotalBytes ?: 0L, prefs.storageUnit)}",
-                            fraction = (metric?.memPct ?: 0f) / 100f,
-                            accentColor = design.statusActive,
-                        )
+                        if (metric == null || metric.memTotalBytes <= 0L) {
+                            Text("RAM Unknown", style = MaterialTheme.typography.labelMedium)
+                        } else {
+                            WavyMetricBar(
+                                label = "RAM",
+                                valueText = "${Formatters.formatBytes(metric.memUsedBytes, prefs.storageUnit)} / ${Formatters.formatBytes(metric.memTotalBytes, prefs.storageUnit)}",
+                                fraction = metric.memPct / 100f,
+                                accentColor = design.statusActive,
+                            )
+                        }
                         if (runtime.history.size >= 2) {
                             Spacer(Modifier.height(10.dp))
                             VicoSparkline(
@@ -1015,13 +1234,15 @@ private fun DashboardTileCard(
                     }
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = Formatters.formatTemperature(metric?.tempC, prefs.temperatureUnit),
+                        text = metric?.tempC?.let {
+                            Formatters.formatTemperature(it, prefs.temperatureUnit)
+                        } ?: "Unknown",
                         style = MaterialTheme.typography.displaySmall.merge(design.monoNumericStyle),
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
                         text = buildString {
-                            append(rpi?.cpuFreqMhz?.let { "$it MHz" } ?: "ARM SoC")
+                            append(rpi?.cpuFreqMhz?.let { "$it MHz" } ?: "Unknown")
                             rpi?.fanRpm?.let { append(" · $it RPM") }
                         },
                         style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
@@ -1031,7 +1252,7 @@ private fun DashboardTileCard(
                     val throttleLabel = when {
                         rpi?.underVoltageDetected == true -> "UNDER-VOLT"
                         rpi?.currentlyThrottled == true -> "THROTTLED"
-                        else -> rpi?.throttledRaw?.let { "POWER OK ($it)" } ?: "POWER OK"
+                        else -> rpi?.throttledRaw?.let { "POWER OK ($it)" } ?: "POWER Unknown"
                     }
                     Surface(
                         shape = RoundedCornerShape(999.dp),
@@ -1045,6 +1266,12 @@ private fun DashboardTileCard(
                             modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
                         )
                     }
+                    Spacer(Modifier.height(5.dp))
+                    Text(
+                        text = freshnessLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = explicitContentColor.copy(alpha = 0.78f),
+                    )
                 }
 
                 TileType.SINGLE_METRIC -> {
@@ -1069,28 +1296,33 @@ private fun DashboardTileCard(
                         )
                     }
                     Spacer(Modifier.height(10.dp))
-                    val valueStr = when (tile.metricKind) {
-                        MetricKind.CPU_PCT -> Formatters.formatPercent(metric?.cpuPct ?: 0f)
-                        MetricKind.RAM_PCT -> Formatters.formatPercent(metric?.memPct ?: 0f)
-                        MetricKind.DISK_PCT -> "${metric?.disks?.firstOrNull()?.usedPercent ?: 0}%"
-                        MetricKind.TEMP_C -> Formatters.formatTemperature(metric?.tempC, prefs.temperatureUnit)
-                        MetricKind.UPTIME -> Formatters.formatUptime(metric?.uptimeSec ?: 0L)
-                        MetricKind.LOAD_AVG -> "${metric?.load1m ?: 0f}"
-                        MetricKind.CONTAINER_COUNT -> "${metric?.runningContainers ?: 0}/${metric?.totalContainers ?: 0}"
-                        MetricKind.NET_THROUGHPUT -> Formatters.formatBitrate(metric?.netRxBps ?: 0L)
-                    }
+                    val valueStr = formatMetricValue(tile.metricKind, metric, runtime?.server, prefs)
                     Text(
                         text = valueStr,
                         style = MaterialTheme.typography.displaySmall.merge(design.monoNumericStyle),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = freshnessLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = explicitContentColor.copy(alpha = 0.74f),
+                    )
                 }
 
                 TileType.PINNED_CONTAINER -> {
                     val ctrName = tile.containerName ?: "container"
-                    val ctr = tile.serverId?.let { pinnedContainers["$it:$ctrName"] }
+                    val snapshot = tile.serverId?.let { pinnedContainers["$it:$ctrName"] }
+                    val ctr = snapshot?.container
                     val running = ctr?.state == ContainerState.RUNNING
+                    val refreshing = tile.serverId in refreshingPinnedServerIds
+                    val beaconHealth = when {
+                        snapshot?.isStale == true -> ServerHealth.WARNING
+                        ctr == null -> ServerHealth.UNKNOWN
+                        running -> ServerHealth.ONLINE
+                        else -> ServerHealth.OFFLINE
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1114,7 +1346,7 @@ private fun DashboardTileCard(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     StatusBeacon(
-                                        health = if (running) ServerHealth.ONLINE else ServerHealth.OFFLINE,
+                                        health = beaconHealth,
                                         size = 9.dp,
                                     )
                                     Text(
@@ -1125,7 +1357,10 @@ private fun DashboardTileCard(
                                     )
                                 }
                                 Text(
-                                    text = "${runtime?.server?.name ?: ""} · ${ctr?.statusText ?: "Checking..."}",
+                                    text = listOfNotNull(
+                                        runtime?.server?.name,
+                                        pinnedContainerStatus(snapshot, nowEpochMs),
+                                    ).joinToString(" · "),
                                     style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
                                     color = explicitContentColor.copy(alpha = 0.78f),
                                     maxLines = 1,
@@ -1135,8 +1370,24 @@ private fun DashboardTileCard(
                         }
                         if (runtime != null) {
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (snapshot?.container == null || snapshot.isStale || refreshing) {
+                                    FilledTonalIconButton(
+                                        enabled = !refreshing && runtime != null,
+                                        onClick = { runtime?.let { onRetryPinned(it.server.id) } },
+                                        modifier = Modifier.size(36.dp),
+                                    ) {
+                                        if (refreshing) {
+                                            LoadingIndicator(modifier = Modifier.size(18.dp))
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Refresh,
+                                                contentDescription = "Retry pinned container refresh",
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    }
+                                }
                                 FilledTonalIconButton(
-                                    enabled = !prefs.safeReadOnlyMode,
                                     onClick = {
                                         onContainerAction(
                                             runtime.server,
@@ -1153,7 +1404,6 @@ private fun DashboardTileCard(
                                     )
                                 }
                                 FilledTonalIconButton(
-                                    enabled = !prefs.safeReadOnlyMode,
                                     onClick = { onContainerAction(runtime.server, ctrName, ContainerAction.RESTART) },
                                     modifier = Modifier.size(36.dp),
                                 ) {
@@ -1197,13 +1447,23 @@ private fun DashboardTileCard(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
-                            text = probe?.output?.ifBlank { "(pending poll)" } ?: "$ ${tile.customCommand.orEmpty()}",
+                            text = when {
+                                probe != null -> probe.output.ifBlank { "(pending poll)" }
+                                metric == null -> "Unknown · no telemetry yet"
+                                else -> "$ ${tile.customCommand.orEmpty()}"
+                            },
                             style = MaterialTheme.typography.bodySmall.merge(design.monoNumericStyle),
                             maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(10.dp),
                         )
                     }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = freshnessLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = explicitContentColor.copy(alpha = 0.74f),
+                    )
                 }
             }
         }
@@ -1224,6 +1484,14 @@ private fun TileBuilderModalSheet(
     var containerName by remember { mutableStateOf("") }
     var customCmd by remember { mutableStateOf("") }
     var spanX by remember { mutableIntStateOf(2) }
+    val availableServerIds = remember(servers) { servers.mapTo(mutableSetOf()) { it.id } }
+    val validationError = tileValidationError(
+        tileType = selectedType,
+        serverId = selectedServerId,
+        availableServerIds = availableServerIds,
+        containerName = containerName,
+        customCommand = customCmd,
+    )
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1258,18 +1526,26 @@ private fun TileBuilderModalSheet(
                 }
             }
 
-            if (selectedType != TileType.CLUSTER_AGGREGATE && servers.isNotEmpty()) {
+            if (selectedType != TileType.CLUSTER_AGGREGATE) {
                 ExpressiveSectionHeader("Target Server")
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    servers.forEach { srv ->
-                        DashboardPillChip(
-                            label = srv.name,
-                            selected = selectedServerId == srv.id,
-                            onClick = { selectedServerId = srv.id },
-                        )
+                if (servers.isEmpty()) {
+                    Text(
+                        text = "Add a node before creating this tile.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                } else {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        servers.forEach { srv ->
+                            DashboardPillChip(
+                                label = srv.name,
+                                selected = selectedServerId == srv.id,
+                                onClick = { selectedServerId = srv.id },
+                            )
+                        }
                     }
                 }
             }
@@ -1311,6 +1587,12 @@ private fun TileBuilderModalSheet(
                             value = containerName,
                             onValueChange = { containerName = it },
                             label = { Text("Container Name (e.g. jellyfin)") },
+                            isError = containerName.isBlank(),
+                            supportingText = if (containerName.isBlank()) {
+                                { Text("Required") }
+                            } else {
+                                null
+                            },
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth(),
@@ -1323,6 +1605,12 @@ private fun TileBuilderModalSheet(
                             value = customCmd,
                             onValueChange = { customCmd = it },
                             label = { Text("Shell Command (e.g. pihole -c -e)") },
+                            isError = customCmd.isBlank(),
+                            supportingText = if (customCmd.isBlank()) {
+                                { Text("Required") }
+                            } else {
+                                null
+                            },
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth(),
@@ -1336,13 +1624,22 @@ private fun TileBuilderModalSheet(
                 options = listOf(1, 2),
                 selected = spanX,
                 onSelected = { spanX = it },
-                label = { if (it == 1) "Half Width (1×1)" else "Full Width (2×1)" },
+                label = { if (it == 1) "1 Column" else "2 Columns" },
             )
+
+            validationError?.let {
+                Text(
+                    text = it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
 
             Button(
                 onClick = {
                     onAddTile(selectedType, selectedServerId, selectedMetric, titleOverride, containerName, customCmd, spanX)
                 },
+                enabled = validationError == null,
                 shape = RoundedCornerShape(999.dp),
                 contentPadding = PaddingValues(vertical = 14.dp),
                 modifier = Modifier.fillMaxWidth(),
@@ -1360,10 +1657,15 @@ private fun TileBuilderModalSheet(
 @Composable
 private fun ActiveJobsModalSheet(
     jobs: List<ActiveJob>,
+    audits: List<AuditEntry>,
+    retryingJobIds: Set<String>,
+    onOpenAudit: (String) -> Unit,
+    onRetryJob: (String) -> Unit,
     onClearFinished: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val design = LocalGlassrackDesign.current
+    val clipboard = LocalClipboardManager.current
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
@@ -1394,15 +1696,38 @@ private fun ActiveJobsModalSheet(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(340.dp),
+                        .height(440.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     itemsIndexed(jobs, key = { _, job -> job.id }) { idx, job ->
                         val badgeColor = when (job.phase) {
                             JobPhase.SUCCEEDED -> design.statusOkContainer to design.onStatusOkContainer
                             JobPhase.FAILED -> design.statusFaultContainer to design.onStatusFaultContainer
-                            else -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
+                            JobPhase.CANCELLED -> MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurfaceVariant
+                            JobPhase.QUEUED -> MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
+                            JobPhase.CONNECTING -> design.statusWarnContainer to design.onStatusWarnContainer
+                            JobPhase.RUNNING -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
                         }
+                        val phaseLabel = when (job.phase) {
+                            JobPhase.QUEUED -> "Queued"
+                            JobPhase.CONNECTING -> "Connecting"
+                            JobPhase.RUNNING -> "Running"
+                            JobPhase.SUCCEEDED -> "Succeeded"
+                            JobPhase.FAILED -> "Failed"
+                            JobPhase.CANCELLED -> "Cancelled"
+                        }
+                        val phaseIcon = when (job.phase) {
+                            JobPhase.SUCCEEDED -> Icons.Rounded.CheckCircle
+                            JobPhase.FAILED -> Icons.Rounded.ErrorOutline
+                            JobPhase.CANCELLED -> Icons.Rounded.Cancel
+                            JobPhase.QUEUED -> Icons.Rounded.HourglassTop
+                            else -> Icons.Rounded.Terminal
+                        }
+                        val audit = remember(job.id, job.title, job.commandPreview, audits) {
+                            findAuditEntryForJob(job, audits)
+                        }
+                        val retryAction = retryContainerAction(job)
+                        var expanded by remember(job.id) { mutableStateOf(false) }
                         ExpressiveGroupedItem(
                             index = idx,
                             count = jobs.size,
@@ -1410,73 +1735,124 @@ private fun ActiveJobsModalSheet(
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Row(
-                                    modifier = Modifier.weight(1f),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    if (job.phase == JobPhase.RUNNING || job.phase == JobPhase.CONNECTING) {
-                                        LoadingIndicator(
-                                            modifier = Modifier.size(24.dp),
-                                            color = MaterialTheme.colorScheme.primary,
-                                        )
-                                    } else {
-                                        ExpressiveShapeBadge(
-                                            shape = ExpressiveBadgeShape.Cookie9Sided,
-                                            containerColor = badgeColor.first,
-                                            contentColor = badgeColor.second,
-                                            size = 32.dp,
-                                            icon = Icons.Rounded.Terminal,
-                                        )
-                                    }
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "${job.title} · ${job.serverName}",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Text(
-                                            text = "$ ${job.commandPreview}",
-                                            style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
-                                            color = MaterialTheme.colorScheme.primary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                                if (job.phase != JobPhase.RUNNING && job.phase != JobPhase.CONNECTING) {
-                                    Surface(
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = badgeColor.first,
+                                if (job.phase == JobPhase.RUNNING || job.phase == JobPhase.CONNECTING) {
+                                    LoadingIndicator(
+                                        modifier = Modifier.size(28.dp),
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                } else {
+                                    ExpressiveShapeBadge(
+                                        shape = ExpressiveBadgeShape.Cookie9Sided,
+                                        containerColor = badgeColor.first,
                                         contentColor = badgeColor.second,
-                                    ) {
-                                        Text(
-                                            text = "Exit ${job.exitCode ?: "—"} · ${Formatters.formatDuration(job.elapsedMs)}",
-                                            style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                        )
-                                    }
+                                        size = 32.dp,
+                                        icon = phaseIcon,
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${job.title} · ${job.serverName}",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = "$ ${job.commandPreview}",
+                                        style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = badgeColor.first,
+                                    contentColor = badgeColor.second,
+                                ) {
+                                    Text(
+                                        text = "$phaseLabel · ${Formatters.formatDuration(job.elapsedMs)}" +
+                                            if (job.exitCode != null) " · exit ${job.exitCode}" else "",
+                                        style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    )
                                 }
                             }
                             if (job.liveOutput.isNotBlank()) {
                                 Spacer(Modifier.height(8.dp))
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                SelectionContainer {
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            text = job.liveOutput,
+                                            fontFamily = FontFamily.Monospace,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = if (expanded) Int.MAX_VALUE else 4,
+                                            overflow = if (expanded) TextOverflow.Clip else TextOverflow.Ellipsis,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable { expanded = !expanded }
+                                                .padding(10.dp),
+                                        )
+                                    }
+                                }
+                                Row(
                                     modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
-                                    Text(
-                                        text = job.liveOutput.takeLast(320),
-                                        fontFamily = FontFamily.Monospace,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 6,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(10.dp),
-                                    )
+                                    TextButton(onClick = { expanded = !expanded }) {
+                                        Text(if (expanded) "Show less" else "Show all retained output")
+                                    }
+                                    TextButton(
+                                        onClick = { clipboard.setText(AnnotatedString(job.liveOutput)) },
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ContentCopy,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(5.dp))
+                                        Text("Copy")
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                TextButton(
+                                    enabled = audit != null,
+                                    onClick = { audit?.let { onOpenAudit(it.actionTitle) } },
+                                ) {
+                                    Text(if (audit == null && job.phase in setOf(JobPhase.RUNNING, JobPhase.CONNECTING, JobPhase.QUEUED)) {
+                                        "Audit pending"
+                                    } else {
+                                        "View audit"
+                                    })
+                                }
+                                if (retryAction != null) {
+                                    val retrying = job.id in retryingJobIds
+                                    FilledTonalButton(
+                                        enabled = !retrying,
+                                        onClick = { onRetryJob(job.id) },
+                                    ) {
+                                        if (retrying) {
+                                            LoadingIndicator(modifier = Modifier.size(16.dp))
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Refresh,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                        Spacer(Modifier.width(5.dp))
+                                        Text(if (retrying) "Retrying…" else "Retry ${retryAction.label}")
+                                    }
                                 }
                             }
                         }

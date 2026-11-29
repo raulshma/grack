@@ -52,6 +52,12 @@ actual class PlatformSshClient actual constructor(
     private val vault: SecureVault,
     private val repository: GlassrackRepository,
 ) : SshSessionClient {
+    override val capabilities = SshPlatformCapabilities(
+        liveSsh = true,
+        interactiveShell = true,
+        sftp = true,
+        portForwarding = true,
+    )
 
     private data class PooledSession(
         val session: Session,

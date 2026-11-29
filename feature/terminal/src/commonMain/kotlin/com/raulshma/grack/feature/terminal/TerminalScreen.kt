@@ -84,6 +84,8 @@ fun TerminalScreen(
 
     LaunchedEffect(pendingOpenServerId, pendingInitialCommand) {
         if (pendingOpenServerId != null) {
+            // Route restoration only restores this UI route. It does not open a new live
+            // session or reconnect an app-scoped tab; only an explicit pending intent does.
             viewModel.openSessionForServer(pendingOpenServerId, pendingInitialCommand)
             onConsumedPendingLaunch()
         }
@@ -239,11 +241,11 @@ fun TerminalScreen(
                             contentDescription = null,
                             modifier = Modifier.size(15.dp),
                         )
-                        Text(
-                            text = "Broadcast",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
+                    Text(
+                        text = "Broadcast${if (state.tabs.isEmpty()) "" else " · ${state.tabs.size}"}",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                     }
                 }
             }
@@ -316,6 +318,14 @@ fun TerminalScreen(
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.weight(1f),
                     )
+                    activeTab?.failureReason?.takeIf { it.isNotBlank() }?.let { reason ->
+                        Text(
+                            text = "Last failure: $reason",
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                     if (!reconnecting) {
                         FilledTonalButton(
                             onClick = viewModel::reconnectActive,
@@ -389,6 +399,42 @@ fun TerminalScreen(
             }
 
             else -> {
+                ExpressiveCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    tonalContainerColor = if (state.broadcastEnabled) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerLow
+                    },
+                    shape = RoundedCornerShape(18.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = if (state.broadcastEnabled) {
+                                "Broadcast ready: ${state.tabs.size} tabs — ${state.tabs.joinToString { it.title }}"
+                            } else {
+                                "Broadcast input and keys will ask for confirmation."
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                        Text(
+                            text = "Command recording: ${if (state.preferences.recordTerminalCommands) "ON" else "OFF"} · " +
+                                "This session's commands only",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = "History is memory-only. It covers commands submitted through GRack, " +
+                                "not everything typed in the emulator. The live terminal transcript is not " +
+                                "a persistent history and may be lost when a session closes.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
                 Surface(
                     shape = RoundedCornerShape(24.dp),
                     color = Color(state.preferences.terminalAppearance.themePreset.backgroundArgb),
@@ -403,7 +449,53 @@ fun TerminalScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .clip(RoundedCornerShape(24.dp)),
+                        onResize = { cols, rows -> viewModel.resizeTerminal(cols, rows) },
                     )
+                }
+
+                // Explicit review surface for external intents, history taps, and snippets.
+                // Nothing in this field is sent until the user presses Run.
+                ExpressiveCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    shape = RoundedCornerShape(18.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Review command · ${activeTab.title}",
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        OutlinedTextField(
+                            value = activeTab.reviewCommand,
+                            onValueChange = viewModel::updateReviewCommand,
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("Command to review") },
+                            placeholder = { Text("Type or choose a history command") },
+                            minLines = 1,
+                            maxLines = 4,
+                            shape = RoundedCornerShape(14.dp),
+                        )
+                        Text(
+                            text = "Not sent yet. Reconnect never replays it; closing this tab clears it.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = viewModel::submitReviewCommand,
+                                enabled = activeTab.reviewCommand.isNotBlank() &&
+                                    activeTab.state == TerminalConnectionState.CONNECTED,
+                                shape = RoundedCornerShape(999.dp),
+                            ) { Text("Run") }
+                            TextButton(
+                                onClick = viewModel::clearReviewCommand,
+                                enabled = activeTab.reviewCommand.isNotEmpty(),
+                            ) { Text("Clear") }
+                        }
+                    }
                 }
 
                 // Tactile Extra-Keys Dock
@@ -587,6 +679,13 @@ fun TerminalScreen(
                     title = "Command History",
                     count = state.commandHistory.size,
                 )
+                Text(
+                    text = "Recording ${if (state.preferences.recordTerminalCommands) "ON" else "OFF"}. " +
+                        "Taps load the review field without running. Session-memory only; " +
+                        "commands typed directly in the emulator may not be included.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 if (state.commandHistory.isEmpty()) {
                     ExpressiveEmptyState(
                         icon = Icons.Rounded.History,
@@ -611,7 +710,7 @@ fun TerminalScreen(
                                 containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                                 onClick = {
                                     viewModel.setShowHistory(false)
-                                    viewModel.sendText("$command\n")
+                                    viewModel.stageHistoryCommand(command)
                                 },
                             ) {
                                 Row(
@@ -708,6 +807,56 @@ fun TerminalScreen(
                 Spacer(Modifier.height(12.dp))
             }
         }
+    }
+
+    state.pendingConfirmation?.let { pending ->
+        val title = when (pending.kind) {
+            TerminalConfirmationKind.SNIPPET -> "Confirm snippet · ${pending.snippetName.orEmpty()}"
+            TerminalConfirmationKind.BROADCAST_INPUT,
+            TerminalConfirmationKind.BROADCAST_KEY,
+            -> "Confirm broadcast to ${pending.targetTabIds.size} tabs"
+        }
+        AlertDialog(
+            onDismissRequest = viewModel::dismissPendingConfirmation,
+            shape = RoundedCornerShape(28.dp),
+            title = { Text(title) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    pending.command?.takeIf { it.isNotBlank() }?.let { command ->
+                        Text(
+                            text = command,
+                            style = MaterialTheme.typography.bodyMedium.merge(design.monoNumericStyle),
+                        )
+                    }
+                    pending.key?.let { key ->
+                        Text(
+                            text = "Key: $key",
+                            style = MaterialTheme.typography.bodyMedium.merge(design.monoNumericStyle),
+                        )
+                    }
+                    Text(
+                        text = "Targets (${pending.targetTabIds.size}): ${pending.targetNames.joinToString()}",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    if (pending.kind != TerminalConfirmationKind.SNIPPET) {
+                        Text(
+                            text = "This sends the exact input to every listed tab.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = viewModel::confirmPendingExecution,
+                    shape = RoundedCornerShape(999.dp),
+                ) { Text("Confirm & send") }
+            },
+            dismissButton = {
+                TextButton(onClick = viewModel::dismissPendingConfirmation) { Text("Cancel") }
+            },
+        )
     }
 
     state.pendingSnippetVariables?.let { (snippet, vars) ->

@@ -14,6 +14,7 @@ class FileTransferPolicyTest {
 
     private fun transfer(bytes: Long, total: Long) = ActiveFileTransfer(
         id = "xfer-1",
+        serverId = "srv-1",
         direction = FileTransferDirection.DOWNLOAD,
         remotePath = "/srv/file.bin",
         localFileName = "file.bin",

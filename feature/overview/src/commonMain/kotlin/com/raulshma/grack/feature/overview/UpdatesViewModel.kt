@@ -3,6 +3,7 @@ package com.raulshma.grack.feature.overview
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import co.touchlab.kermit.Logger
+import com.raulshma.grack.core.designsystem.OperationFeedbackKind
 import com.raulshma.grack.core.database.GlassrackRepository
 import com.raulshma.grack.core.model.AuditCategory
 import com.raulshma.grack.core.model.ComposeStack
@@ -36,6 +37,9 @@ import kotlinx.coroutines.withContext
 private data class UpdatesEphemeral(
     val showSheet: Boolean = false,
     val statusBanner: String? = null,
+    val statusKind: OperationFeedbackKind = OperationFeedbackKind.INFO,
+    /** A failed apply has no safe automatic retry here; scanning again would misrepresent it. */
+    val statusRetryLabel: String? = "Retry scan",
     val scanning: Boolean = false,
     val busyServerIds: Set<String> = emptySet(),
     val rebootRecommended: Map<String, Boolean> = emptyMap(),
@@ -45,18 +49,29 @@ private data class UpdatesEphemeral(
 )
 
 /** One node's line in the banner a finished scan wave composes; a problem line needs the user's attention. */
-internal data class ScanNote(val text: String, val isProblem: Boolean)
+internal data class ScanNote(
+    val text: String,
+    val isProblem: Boolean,
+    val kind: OperationFeedbackKind = if (isProblem) OperationFeedbackKind.RETRYABLE_FAILURE else OperationFeedbackKind.SUCCESS,
+)
 
 /** A scan's one-line verdict for [server]. Unreliable results (a stale index, an unanswered registry) count as problems. */
 internal fun scanNote(server: Server, report: NodeUpdateReport): ScanNote {
     val name = server.name
     val os = report.os
-    fun line(text: String, problem: Boolean = false) = ScanNote("$name: $text", isProblem = problem)
+    fun line(
+        text: String,
+        problem: Boolean = false,
+        kind: OperationFeedbackKind = if (problem) OperationFeedbackKind.RETRYABLE_FAILURE else OperationFeedbackKind.SUCCESS,
+    ) = ScanNote("$name: $text", isProblem = problem, kind = kind)
     return when (os?.status) {
         OsScanStatus.FAILED -> line("OS scan failed (${os.detail})", problem = true)
         // The detail already names the reason and says the count is a lower bound.
-        OsScanStatus.STALE -> line(os.detail, problem = true)
-        OsScanStatus.UNSUPPORTED -> line("OS updates unsupported (${os.detail})" + foundText(report).let { if (it.isEmpty()) "" else " · $it" })
+        OsScanStatus.STALE -> line(os.detail, problem = true, kind = OperationFeedbackKind.STALE)
+        OsScanStatus.UNSUPPORTED -> line(
+            "OS updates unsupported (${os.detail})" + foundText(report).let { if (it.isEmpty()) "" else " · $it" },
+            kind = OperationFeedbackKind.UNAVAILABLE,
+        )
         null -> line("no OS result", problem = true)
         OsScanStatus.OK -> {
             val found = foundText(report)
@@ -64,7 +79,9 @@ internal fun scanNote(server: Server, report: NodeUpdateReport): ScanNote {
                 line(found + unfinishedContainerText(report)?.let { " — $it" }.orEmpty())
             } else {
                 // "Up to date" only when every container was actually determined.
-                unfinishedContainerText(report)?.let { line("no updates found — $it", problem = true) } ?: line("up to date")
+                unfinishedContainerText(report)?.let {
+                    line("no updates found — $it", problem = true, kind = OperationFeedbackKind.STALE)
+                } ?: line("up to date")
             }
         }
     }
@@ -103,6 +120,8 @@ data class UpdatesUiState(
     val rebootRecommended: Map<String, Boolean> = emptyMap(),
     val showSheet: Boolean = false,
     val statusBanner: String? = null,
+    val statusKind: OperationFeedbackKind = OperationFeedbackKind.INFO,
+    val statusRetryLabel: String? = "Retry scan",
     val pendingOsApply: Server? = null,
     val pendingStackUpdate: Pair<Server, ComposeStack>? = null,
     val pendingPull: Pair<Server, ContainerInfo>? = null,
@@ -161,6 +180,8 @@ class UpdatesViewModel(
             rebootRecommended = eph.rebootRecommended,
             showSheet = eph.showSheet,
             statusBanner = eph.statusBanner,
+            statusKind = eph.statusKind,
+            statusRetryLabel = eph.statusRetryLabel,
             pendingOsApply = eph.pendingOsApply,
             pendingStackUpdate = eph.pendingStackUpdate,
             pendingPull = eph.pendingPull,
@@ -168,18 +189,27 @@ class UpdatesViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UpdatesUiState())
 
     fun scanNow() {
+        scanServers(serversState.value)
+    }
+
+    fun retryScan(server: Server) {
+        if (server.id in _ephemeral.value.busyServerIds) return
+        scanServers(listOf(server))
+    }
+
+    private fun scanServers(servers: List<Server>) {
+        val targets = servers.distinctBy { it.id }.filterNot { it.id in _ephemeral.value.busyServerIds }
+        if (targets.isEmpty()) {
+            val message = if (servers.isEmpty()) "No nodes to scan yet" else "The selected nodes are already being checked"
+            _ephemeral.update {
+                it.copy(scanning = it.busyServerIds.isNotEmpty(), statusBanner = message, statusKind = OperationFeedbackKind.INFO)
+            }
+            return
+        }
         scanNotes.value = emptyMap()
         _ephemeral.update { it.copy(scanning = true) }
-        viewModelScope.launch {
-            val servers = serversState.value
-            if (servers.isEmpty()) {
-                // No node to scan is a finished scan with nothing to report, not one that never ends.
-                _ephemeral.update { it.copy(scanning = false, statusBanner = "No nodes to scan yet") }
-                return@launch
-            }
-            servers.forEach { server ->
-                launch { scanServer(server, composeWaveBanner = true) }
-            }
+        targets.forEach { server ->
+            viewModelScope.launch { scanServer(server, composeWaveBanner = true) }
         }
     }
 
@@ -213,26 +243,35 @@ class UpdatesViewModel(
             note?.let { verdict -> scanNotes.update { it + (server.id to verdict) } }
             _ephemeral.update { state ->
                 val busy = state.busyServerIds - server.id
+                val wave = if (composeWaveBanner && busy.isEmpty()) {
+                    waveNotes().takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
                 state.copy(
                     busyServerIds = busy,
                     // The cluster-wide scanning flag clears with the last node's scan, which is
                     // also when a wave's per-node verdicts become the banner.
                     scanning = busy.isNotEmpty(),
-                    statusBanner = if (composeWaveBanner && busy.isEmpty()) {
-                        waveBanner() ?: state.statusBanner
-                    } else {
-                        state.statusBanner
-                    },
+                    statusBanner = wave?.let { composeScanBanner(it) } ?: state.statusBanner,
+                    statusKind = wave?.let { composeScanKind(it) } ?: state.statusKind,
                 )
             }
         }
     }
 
-    /** The wave's lines in node order, problems first, so the banner reads the same whatever node finished first. */
-    private fun waveBanner(): String? {
+    private fun waveNotes(): List<ScanNote> {
         val notes = scanNotes.value
         val listed = serversState.value.map { it.id }.toSet()
-        return composeScanBanner(serversState.value.mapNotNull { notes[it.id] } + notes.filterKeys { it !in listed }.values)
+        return serversState.value.mapNotNull { notes[it.id] } + notes.filterKeys { it !in listed }.values
+    }
+
+    internal fun composeScanKind(notes: Collection<ScanNote>): OperationFeedbackKind = when {
+        notes.any { it.kind == OperationFeedbackKind.RETRYABLE_FAILURE } -> OperationFeedbackKind.RETRYABLE_FAILURE
+        notes.any { it.kind == OperationFeedbackKind.STALE } -> OperationFeedbackKind.STALE
+        notes.any { it.kind == OperationFeedbackKind.UNAVAILABLE } -> OperationFeedbackKind.UNAVAILABLE
+        notes.isNotEmpty() -> OperationFeedbackKind.SUCCESS
+        else -> OperationFeedbackKind.INFO
     }
 
     /** [headline] followed by the rescan's verdict, when that verdict needs the user's attention. */
@@ -244,7 +283,7 @@ class UpdatesViewModel(
     }
 
     fun clearStatusBanner() {
-        _ephemeral.update { it.copy(statusBanner = null) }
+        _ephemeral.update { it.copy(statusBanner = null, statusKind = OperationFeedbackKind.INFO) }
     }
 
     // ------------------------------------------------------------------
@@ -277,7 +316,9 @@ class UpdatesViewModel(
         UpdateProbes.osUpdateApplyCommand(distroFamilyForDistroId(server.capabilities.distroId))
 
     private fun blockedBySafeReadOnly() {
-        _ephemeral.update { it.copy(statusBanner = "Blocked: Safe Read-Only Mode is active") }
+        _ephemeral.update {
+            it.copy(statusBanner = "Blocked: Safe Read-Only Mode is active", statusKind = OperationFeedbackKind.BLOCKED)
+        }
     }
 
     fun requestOsApply(server: Server) {
@@ -296,6 +337,12 @@ class UpdatesViewModel(
     fun confirmOsApply() {
         val pending = _ephemeral.value.pendingOsApply ?: return
         _ephemeral.update { it.copy(pendingOsApply = null) }
+        // Re-check at the point of no return: Safe Mode may have been enabled while the dialog was open.
+        if (uiState.value.preferences.safeReadOnlyMode) {
+            blockedBySafeReadOnly()
+            recordBlocked(pending, AuditCategory.SYSTEM, "Apply OS updates", osApplyCommand(pending), "Blocked: Safe Read-Only Mode is active")
+            return
+        }
         executeOsApply(pending)
     }
 
@@ -331,13 +378,25 @@ class UpdatesViewModel(
                     state.copy(
                         rebootRecommended = state.rebootRecommended + (server.id to result.rebootRecommended),
                         statusBanner = note?.let { withScanWarning(banner, it) } ?: banner,
+                        statusKind = if (succeeded) {
+                            note?.takeIf { it.isProblem }?.kind ?: OperationFeedbackKind.SUCCESS
+                        } else {
+                            OperationFeedbackKind.RETRYABLE_FAILURE
+                        },
+                        statusRetryLabel = if (succeeded) "Retry scan" else null,
                     )
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (t: Throwable) {
                 Logger.w(t) { "OS apply failed for ${server.name}" }
-                _ephemeral.update { it.copy(statusBanner = "OS apply failed on ${server.name}: ${t.message}") }
+                _ephemeral.update {
+                    it.copy(
+                        statusBanner = "OS apply failed on ${server.name}: ${t.message}",
+                        statusKind = OperationFeedbackKind.RETRYABLE_FAILURE,
+                        statusRetryLabel = null,
+                    )
+                }
             } finally {
                 _ephemeral.update { state ->
                     state.copy(busyServerIds = state.busyServerIds - server.id)
@@ -367,6 +426,11 @@ class UpdatesViewModel(
     fun confirmStackUpdate() {
         val pending = _ephemeral.value.pendingStackUpdate ?: return
         _ephemeral.update { it.copy(pendingStackUpdate = null) }
+        if (uiState.value.preferences.safeReadOnlyMode) {
+            blockedBySafeReadOnly()
+            recordBlocked(pending.first, AuditCategory.CONTAINER, "Compose update: ${pending.second.projectName}", stackUpdateCommand(pending.first, pending.second), "Blocked: Safe Read-Only Mode is active")
+            return
+        }
         executeStackUpdate(pending.first, pending.second)
     }
 
@@ -395,16 +459,36 @@ class UpdatesViewModel(
                         configFiles = stack.configFiles,
                     )
                 }.await()
-                val banner = "Stack ${stack.projectName} update: exit ${res.exitCode}"
+                val succeeded = res.exitCode == 0
+                val banner = if (succeeded) {
+                    "Stack ${stack.projectName} update on ${server.name}: completed"
+                } else {
+                    "Stack ${stack.projectName} update on ${server.name} failed: " +
+                        UpdateParsers.explainPrivilegedFailure(res, server.username)
+                }
                 val note = scanServer(server, composeWaveBanner = false)
                 _ephemeral.update { state ->
-                    state.copy(statusBanner = withScanWarning(banner, note))
+                    state.copy(
+                        statusBanner = withScanWarning(banner, note),
+                        statusKind = if (succeeded) {
+                            note.takeIf { it.isProblem }?.kind ?: OperationFeedbackKind.SUCCESS
+                        } else {
+                            OperationFeedbackKind.RETRYABLE_FAILURE
+                        },
+                        statusRetryLabel = if (succeeded) "Retry scan" else null,
+                    )
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (t: Throwable) {
                 Logger.w(t) { "Stack update failed for ${server.name}" }
-                _ephemeral.update { it.copy(statusBanner = "Stack update failed: ${t.message}") }
+                _ephemeral.update {
+                    it.copy(
+                        statusBanner = "Stack update failed on ${server.name}: ${t.message}",
+                        statusKind = OperationFeedbackKind.RETRYABLE_FAILURE,
+                        statusRetryLabel = null,
+                    )
+                }
             } finally {
                 _ephemeral.update { state ->
                     state.copy(busyServerIds = state.busyServerIds - server.id)
@@ -432,6 +516,11 @@ class UpdatesViewModel(
     fun confirmPull() {
         val pending = _ephemeral.value.pendingPull ?: return
         _ephemeral.update { it.copy(pendingPull = null) }
+        if (uiState.value.preferences.safeReadOnlyMode) {
+            blockedBySafeReadOnly()
+            recordBlocked(pending.first, AuditCategory.CONTAINER, "Container pull: ${pending.second.name}", pullCommand(pending.first, pending.second), "Blocked: Safe Read-Only Mode is active")
+            return
+        }
         executePull(pending.first, pending.second)
     }
 
@@ -453,16 +542,36 @@ class UpdatesViewModel(
             try {
                 // Detached (see [executeOsApply]).
                 val res = controller.launchDetached { controller.applyContainerPull(server, container) }.await()
-                val banner = "Pull ${container.name}: exit ${res.exitCode}"
+                val succeeded = res.exitCode == 0
+                val banner = if (succeeded) {
+                    "Pull ${container.name} on ${server.name}: completed"
+                } else {
+                    "Pull ${container.name} on ${server.name} failed: " +
+                        UpdateParsers.explainPrivilegedFailure(res, server.username)
+                }
                 val note = scanServer(server, composeWaveBanner = false)
                 _ephemeral.update { state ->
-                    state.copy(statusBanner = withScanWarning(banner, note))
+                    state.copy(
+                        statusBanner = withScanWarning(banner, note),
+                        statusKind = if (succeeded) {
+                            note.takeIf { it.isProblem }?.kind ?: OperationFeedbackKind.SUCCESS
+                        } else {
+                            OperationFeedbackKind.RETRYABLE_FAILURE
+                        },
+                        statusRetryLabel = if (succeeded) "Retry scan" else null,
+                    )
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (t: Throwable) {
                 Logger.w(t) { "Container pull failed for ${server.name}" }
-                _ephemeral.update { it.copy(statusBanner = "Pull failed: ${t.message}") }
+                _ephemeral.update {
+                    it.copy(
+                        statusBanner = "Container pull failed on ${server.name}: ${t.message}",
+                        statusKind = OperationFeedbackKind.RETRYABLE_FAILURE,
+                        statusRetryLabel = null,
+                    )
+                }
             } finally {
                 _ephemeral.update { state ->
                     state.copy(busyServerIds = state.busyServerIds - server.id)

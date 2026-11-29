@@ -33,7 +33,7 @@ class PollingPauseCoordinator(
     private val controller: HomelabController,
     private val preferences: Flow<UserPreferences>,
     private val scope: CoroutineScope,
-    private val onMeteredPrefChanged: (pauseOnMetered: Boolean) -> Unit,
+    private val onBackgroundPolicyChanged: (pauseOnMetered: Boolean, globalPollIntervalSec: Int) -> Unit,
 ) {
     private val connectivityManager: ConnectivityManager? =
         context.getSystemService(ConnectivityManager::class.java)
@@ -100,12 +100,12 @@ class PollingPauseCoordinator(
     private fun observePreferences() {
         scope.launch {
             preferences
-                .map { it.pausePollingOnMetered }
+                .map { it.pausePollingOnMetered to it.globalPollIntervalSec }
                 .distinctUntilChanged()
-                .collect { pref ->
-                    pauseOnMetered = pref
+                .collect { (pausePref, pollIntervalSec) ->
+                    pauseOnMetered = pausePref
                     reevaluateMetered()
-                    onMeteredPrefChanged(pref)
+                    onBackgroundPolicyChanged(pausePref, pollIntervalSec)
                 }
         }
     }

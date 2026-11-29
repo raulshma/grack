@@ -82,6 +82,8 @@ class HomelabController(
     /** Records successful container fetches so widgets never need SSH to render. */
     private val containerStateCache: ContainerStateCache? = null,
 ) {
+    val platformCapabilities get() = sshClient.capabilities
+
     private val scope = CoroutineScope(SupervisorJob() + backgroundDispatcher)
     private val sampleCache = TelemetrySampleCache()
 
@@ -644,13 +646,10 @@ class HomelabController(
         val usePodman = !server.capabilities.hasDocker && server.capabilities.hasPodman
         val runtime = if (usePodman) ContainerRuntime.PODMAN else ContainerRuntime.DOCKER
         val res = sshClient.execute(server, latestServers, TelemetryProbes.dockerContainersScript(usePodman), 15_000L)
+        if (res.exitCode != 0) throw SshCommandException(res)
         val containers = TelemetryParsers.parseContainers(res.stdout, runtime)
-        // Successful fetches refresh the widget cache; a failed run must not wipe the
-        // last-known state widgets render from.
-        if (res.exitCode == 0) {
-            runCatching { containerStateCache?.recordContainers(server.id, containers, currentTimeEpochMs()) }
-                .onFailure { Logger.w(it) { "Widget container cache update failed" } }
-        }
+        runCatching { containerStateCache?.recordContainers(server.id, containers, currentTimeEpochMs()) }
+            .onFailure { Logger.w(it) { "Widget container cache update failed" } }
         return containers
     }
 
@@ -762,6 +761,7 @@ class HomelabController(
     suspend fun fetchContainerLogs(server: Server, container: ContainerInfo, tail: Int = 200): String {
         val cmd = "${container.runtime.binaryName} logs --tail $tail '${container.name}' 2>&1"
         val res = sshClient.execute(server, latestServers, cmd, 15_000L)
+        if (res.exitCode != 0) throw SshCommandException(res)
         return res.stdout.ifBlank { res.stderr }
     }
 
@@ -793,6 +793,7 @@ class HomelabController(
     suspend fun fetchImages(server: Server): List<ContainerImageInfo> {
         val usePodman = !server.capabilities.hasDocker && server.capabilities.hasPodman
         val res = sshClient.execute(server, latestServers, TelemetryProbes.dockerImagesScript(usePodman), 15_000L)
+        if (res.exitCode != 0) throw SshCommandException(res)
         return TelemetryParsers.parseImages(res.stdout)
     }
 
@@ -1285,6 +1286,7 @@ class HomelabController(
     /** Full image ids for the update scan ([UpdateProbes.updateScanImagesScript]); parsed like the Images tab's listing. */
     private suspend fun fetchImagesForUpdateScan(server: Server): List<ContainerImageInfo> {
         val res = sshClient.execute(server, latestServers, UpdateProbes.updateScanImagesScript(ContainerRuntime.DOCKER.binaryName), 15_000L)
+        if (res.exitCode != 0) throw SshCommandException(res)
         return TelemetryParsers.parseImages(res.stdout)
     }
 
@@ -1503,6 +1505,7 @@ class HomelabController(
 
     suspend fun fetchSystemdAndCron(server: Server): Pair<List<SystemdUnit>, List<CronEntry>> {
         val res = sshClient.execute(server, latestServers, TelemetryProbes.systemdUnitsScript(), 15_000L)
+        if (res.exitCode != 0) throw SshCommandException(res)
         return TelemetryParsers.parseSystemdAndCron(res.stdout)
     }
 
@@ -1528,6 +1531,7 @@ class HomelabController(
 
     suspend fun fetchProcesses(server: Server): List<ProcessInfo> {
         val res = sshClient.execute(server, latestServers, TelemetryProbes.processesScript(), 10_000L)
+        if (res.exitCode != 0) throw SshCommandException(res)
         return TelemetryParsers.parseProcesses(res.stdout)
     }
 
@@ -1549,6 +1553,7 @@ class HomelabController(
 
     suspend fun fetchNetworkDetails(server: Server): Pair<List<NetworkInterfaceInfo>, List<NetworkPortInfo>> {
         val res = sshClient.execute(server, latestServers, TelemetryProbes.networkDetailScript(), 10_000L)
+        if (res.exitCode != 0) throw SshCommandException(res)
         return TelemetryParsers.parseNetworkDetails(res.stdout)
     }
 
@@ -1896,30 +1901,76 @@ class HomelabController(
 
     suspend fun sendWakeOnLan(server: Server, triggerSource: TriggerSource = TriggerSource.UI): Result<Unit> {
         if (server.macAddress.isBlank()) {
-            return Result.failure(IllegalStateException("No MAC address configured for ${server.name}"))
+            val reason = "No MAC address configured for ${server.name}"
+            recordBlockedAction(
+                server = server,
+                category = AuditCategory.POWER,
+                actionTitle = "Wake-on-LAN Magic Packet",
+                command = "wol",
+                reason = reason,
+                triggerSource = triggerSource,
+            )
+            return Result.failure(IllegalStateException(reason))
         }
-        return runCatching {
-            val relayId = server.wolRelayServerId
-            val relayServer = relayId?.let { id -> latestServers.firstOrNull { it.id == id } }
-            if (relayServer != null) {
-                val cmd = "wakeonlan ${server.macAddress} || etherwake ${server.macAddress} || python3 -c \"import socket; m=bytes.fromhex('${server.macAddress.replace(":", "").replace("-", "")}'); s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1); s.sendto(b'\\xff'*6+m*16,('255.255.255.255',9))\""
-                executeAuditedAction(relayServer, AuditCategory.POWER, "Relay WoL -> ${server.name}", cmd, triggerSource)
-            } else {
-                WakeOnLanSender.sendDirectMagicPacket(server.macAddress)
-                repository.recordAudit(
-                    timestampEpochMs = currentTimeEpochMs(),
-                    serverId = server.id,
-                    serverNameSnapshot = server.name,
-                    category = AuditCategory.POWER,
-                    actionTitle = "Wake-on-LAN Magic Packet",
-                    rawCommand = "wol ${server.macAddress}",
-                    triggerSource = triggerSource,
-                    outcome = AuditOutcome.SUCCESS,
-                    exitCode = 0,
-                    durationMs = 25L,
-                    outputSnippet = "Broadcast UDP magic packet to ${server.macAddress}",
-                )
-            }
+        val relayId = server.wolRelayServerId
+        val relayServer = relayId?.let { id -> latestServers.firstOrNull { it.id == id } }
+        if (relayServer != null) {
+            val mac = server.macAddress.replace(":", "").replace("-", "")
+            val cmd = "wakeonlan ${server.macAddress} || etherwake ${server.macAddress} || python3 -c \"import socket; m=bytes.fromhex('$mac'); s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1); s.sendto(b'\\xff'*6+m*16,('255.255.255.255',9))\""
+            val result = executeAuditedAction(relayServer, AuditCategory.POWER, "Relay WoL -> ${server.name}", cmd, triggerSource)
+            return if (result.exitCode == 0) Result.success(Unit) else Result.failure(SshCommandException(result))
+        }
+
+        val started = currentTimeEpochMs()
+        return try {
+            WakeOnLanSender.sendDirectMagicPacket(server.macAddress)
+            repository.recordAudit(
+                timestampEpochMs = currentTimeEpochMs(),
+                serverId = server.id,
+                serverNameSnapshot = server.name,
+                category = AuditCategory.POWER,
+                actionTitle = "Wake-on-LAN Magic Packet",
+                rawCommand = "wol ${server.macAddress}",
+                triggerSource = triggerSource,
+                outcome = AuditOutcome.SUCCESS,
+                exitCode = 0,
+                durationMs = currentTimeEpochMs() - started,
+                outputSnippet = "Broadcast UDP magic packet to ${server.macAddress}",
+            )
+            Result.success(Unit)
+        } catch (timeout: TimeoutCancellationException) {
+            recordDirectWakeOutcome(server, triggerSource, started, AuditOutcome.TIMEOUT, timeout.message)
+            throw timeout
+        } catch (cancelled: CancellationException) {
+            recordDirectWakeOutcome(server, triggerSource, started, AuditOutcome.CANCELLED, cancelled.message)
+            throw cancelled
+        } catch (t: Throwable) {
+            recordDirectWakeOutcome(server, triggerSource, started, AuditOutcome.FAILED, t.message)
+            Result.failure(t)
+        }
+    }
+
+    private suspend fun recordDirectWakeOutcome(
+        server: Server,
+        triggerSource: TriggerSource,
+        startedEpochMs: Long,
+        outcome: AuditOutcome,
+        reason: String?,
+    ) {
+        withContext(NonCancellable) {
+            repository.recordAudit(
+                timestampEpochMs = currentTimeEpochMs(),
+                serverId = server.id,
+                serverNameSnapshot = server.name,
+                category = AuditCategory.POWER,
+                actionTitle = "Wake-on-LAN Magic Packet",
+                rawCommand = "wol ${server.macAddress}",
+                triggerSource = triggerSource,
+                outcome = outcome,
+                exitCode = if (outcome == AuditOutcome.SUCCESS) 0 else -1,
+                durationMs = currentTimeEpochMs() - startedEpochMs,
+                outputSnippet = reason.orEmpty(),
+            )
         }
     }
 
@@ -2004,19 +2055,57 @@ class HomelabController(
     }
 
     suspend fun openInteractiveShell(server: Server, cols: Int = 80, rows: Int = 24): SshShellSession {
-        repository.recordAudit(
-            timestampEpochMs = currentTimeEpochMs(),
-            serverId = server.id,
-            serverNameSnapshot = server.name,
-            category = AuditCategory.SSH,
-            actionTitle = "Opened Interactive SSH Session",
-            rawCommand = "ssh ${server.username}@${server.primaryHost} -p ${server.port}",
-            triggerSource = TriggerSource.TERMINAL,
-            outcome = AuditOutcome.SUCCESS,
-            exitCode = 0,
-            durationMs = 0L,
-        )
-        return sshClient.openShell(server, latestServers, cols, rows)
+        val started = currentTimeEpochMs()
+        val command = "ssh ${server.username}@${server.primaryHost} -p ${server.port}"
+        return try {
+            sshClient.openShell(server, latestServers, cols, rows).also {
+                repository.recordAudit(
+                    timestampEpochMs = currentTimeEpochMs(),
+                    serverId = server.id,
+                    serverNameSnapshot = server.name,
+                    category = AuditCategory.SSH,
+                    actionTitle = "Opened Interactive SSH Session",
+                    rawCommand = command,
+                    triggerSource = TriggerSource.TERMINAL,
+                    outcome = AuditOutcome.SUCCESS,
+                    exitCode = 0,
+                    durationMs = currentTimeEpochMs() - started,
+                )
+            }
+        } catch (timeout: TimeoutCancellationException) {
+            recordShellOpenOutcome(server, command, started, AuditOutcome.TIMEOUT, timeout.message)
+            throw timeout
+        } catch (cancelled: CancellationException) {
+            recordShellOpenOutcome(server, command, started, AuditOutcome.CANCELLED, cancelled.message)
+            throw cancelled
+        } catch (t: Throwable) {
+            recordShellOpenOutcome(server, command, started, AuditOutcome.FAILED, t.message)
+            throw t
+        }
+    }
+
+    private suspend fun recordShellOpenOutcome(
+        server: Server,
+        command: String,
+        startedEpochMs: Long,
+        outcome: AuditOutcome,
+        reason: String?,
+    ) {
+        withContext(NonCancellable) {
+            repository.recordAudit(
+                timestampEpochMs = currentTimeEpochMs(),
+                serverId = server.id,
+                serverNameSnapshot = server.name,
+                category = AuditCategory.SSH,
+                actionTitle = "Opened Interactive SSH Session",
+                rawCommand = command,
+                triggerSource = TriggerSource.TERMINAL,
+                outcome = outcome,
+                exitCode = -1,
+                durationMs = currentTimeEpochMs() - startedEpochMs,
+                outputSnippet = reason.orEmpty(),
+            )
+        }
     }
 
     /** Reboot / shutdown, routed through [executePrivileged] so stored sudo credentials work. */
@@ -2043,6 +2132,7 @@ class HomelabController(
             actionTitle = "Inspect journalctl $unitName",
             vault = vault,
         )
+        if (res.exitCode != 0) throw SshCommandException(res)
         return res.stdout.ifBlank { res.stderr }
     }
 

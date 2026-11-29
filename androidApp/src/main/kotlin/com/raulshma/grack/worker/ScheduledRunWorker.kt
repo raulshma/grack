@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import co.touchlab.kermit.Logger
 import com.raulshma.grack.core.database.GlassrackRepository
 import com.raulshma.grack.core.model.DesiredSchedule
@@ -15,6 +16,8 @@ import com.raulshma.grack.core.model.scheduledSnippetWorkName
 import com.raulshma.grack.core.ssh.AutoUpdateOutcome
 import com.raulshma.grack.core.ssh.ScheduledRunCoordinator
 import com.raulshma.grack.notify.AutoUpdateNotifier
+import com.raulshma.grack.notify.ScheduledRunNotifier
+import kotlinx.coroutines.CancellationException
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 
@@ -45,13 +48,27 @@ class ScheduledRunWorker(
     }
 
     private suspend fun runSnippet(snippetId: String): Result {
-        val outcome = runCatching { coordinator.runScheduledSnippet(snippetId) }
-            .onFailure { Logger.w(it) { "Scheduled snippet run crashed" } }
-            .getOrNull()
-            ?: return retryOrFail()
+        publishWorkName(scheduledSnippetWorkName(snippetId))
+        val outcome = try {
+            coordinator.runScheduledSnippet(snippetId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            Logger.w(failure) { "Scheduled snippet run crashed" }
+            null
+        } ?: return retryOrFail(ScheduledWorks.KIND_SNIPPET, snippetId)
 
         if (outcome.stopSchedule) {
             ScheduledWorks.cancelSelf(applicationContext, scheduledSnippetWorkName(snippetId))
+            if (!outcome.scheduleRemoved) {
+                val label = repository.getSnippetById(snippetId)?.name ?: snippetId
+                ScheduledRunNotifier.postScheduleStopped(
+                    applicationContext,
+                    snippetId,
+                    label,
+                    if (outcome.blockedConfirmation) "it requires confirmation" else "scheduled runs failed repeatedly",
+                )
+            }
             return Result.success()
         }
         reArmDaily(snippetId, ScheduledWorkKind.SNIPPET)
@@ -59,10 +76,15 @@ class ScheduledRunWorker(
     }
 
     private suspend fun runAutoUpdate(serverId: String): Result {
-        val outcome = runCatching { coordinator.runScheduledAutoUpdate(serverId) }
-            .onFailure { Logger.w(it) { "Scheduled auto-update run crashed" } }
-            .getOrNull()
-            ?: return retryOrFail()
+        publishWorkName(scheduledAutoUpdateWorkName(serverId))
+        val outcome = try {
+            coordinator.runScheduledAutoUpdate(serverId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            Logger.w(failure) { "Scheduled auto-update run crashed" }
+            null
+        } ?: return retryOrFail(ScheduledWorks.KIND_AUTO_UPDATE, serverId)
 
         when (outcome) {
             AutoUpdateOutcome.NotApplicable -> {
@@ -85,7 +107,7 @@ class ScheduledRunWorker(
      * schedules re-arm themselves.
      */
     private suspend fun reArmDaily(refId: String, kind: ScheduledWorkKind) {
-        runCatching {
+        try {
             val spec = when (kind) {
                 ScheduledWorkKind.SNIPPET -> parseScheduleSpec(repository.getSnippetById(refId)?.scheduleSpec)
                 ScheduledWorkKind.AUTO_UPDATE -> ScheduleSpec.Daily
@@ -102,11 +124,34 @@ class ScheduledRunWorker(
                     initialDelayMs = ScheduledWorks.DAILY_REARM_DELAY_MS,
                 )
             }
-        }.onFailure { Logger.w(it) { "Daily schedule re-arm failed" } }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            Logger.w(failure) { "Daily schedule re-arm failed" }
+        }
     }
 
-    /** Three worker-level crashes in a row stop the retry loop; the reconciler re-arms on next app start. */
-    private fun retryOrFail(): Result = if (runAttemptCount < MAX_WORKER_ATTEMPTS) Result.retry() else Result.failure()
+    private suspend fun publishWorkName(workName: String) {
+        try {
+            setProgress(workDataOf(ScheduledWorks.KEY_WORK_NAME to workName))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            Logger.w(failure) { "Could not publish schedule work identity" }
+        }
+    }
+
+    /** Three worker-level crashes stop the retry loop; notification recovery re-arms desired work. */
+    private suspend fun retryOrFail(kind: String, refId: String): Result {
+        if (runAttemptCount < MAX_WORKER_ATTEMPTS) return Result.retry()
+        val label = when (kind) {
+            ScheduledWorks.KIND_SNIPPET -> repository.getSnippetById(refId)?.name ?: refId
+            ScheduledWorks.KIND_AUTO_UPDATE -> repository.getServerById(refId)?.name ?: refId
+            else -> refId
+        }
+        ScheduledRunNotifier.postWorkerExhausted(applicationContext, kind, refId, label)
+        return Result.failure()
+    }
 
     companion object {
         const val MAX_WORKER_ATTEMPTS: Int = 3

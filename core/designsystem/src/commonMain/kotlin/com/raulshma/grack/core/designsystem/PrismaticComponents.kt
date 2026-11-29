@@ -6,14 +6,19 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -21,6 +26,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.GenericShape
@@ -30,8 +36,15 @@ import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.Error
+import androidx.compose.material.icons.rounded.HourglassEmpty
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Warning
@@ -42,6 +55,7 @@ import androidx.compose.material3.CircularWavyProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialShapes
@@ -73,7 +87,21 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.invisibleToUser
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -97,6 +125,157 @@ import com.patrykandpatrick.vico.compose.common.Fill
 import com.patrykandpatrick.vico.compose.common.component.rememberLineComponent
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+enum class OperationFeedbackKind {
+    LOADING,
+    EMPTY,
+    STALE,
+    UNAVAILABLE,
+    BLOCKED,
+    RETRYABLE_FAILURE,
+    FAILURE,
+    SUCCESS,
+    INFO,
+}
+
+data class OperationAction(
+    val label: String,
+    val onClick: () -> Unit,
+)
+
+data class OperationFeedback(
+    val kind: OperationFeedbackKind,
+    val message: String,
+    val progress: Float? = null,
+    val retry: OperationAction? = null,
+    val audit: OperationAction? = null,
+)
+
+private val OperationFeedbackKind.label: String
+    get() = when (this) {
+        OperationFeedbackKind.LOADING -> "Loading"
+        OperationFeedbackKind.EMPTY -> "Empty"
+        OperationFeedbackKind.STALE -> "Stale"
+        OperationFeedbackKind.UNAVAILABLE -> "Unavailable"
+        OperationFeedbackKind.BLOCKED -> "Blocked"
+        OperationFeedbackKind.RETRYABLE_FAILURE -> "Retryable failure"
+        OperationFeedbackKind.FAILURE -> "Failure"
+        OperationFeedbackKind.SUCCESS -> "Success"
+        OperationFeedbackKind.INFO -> "Information"
+    }
+
+private val OperationFeedbackKind.icon: ImageVector
+    get() = when (this) {
+        OperationFeedbackKind.LOADING -> Icons.Rounded.HourglassEmpty
+        OperationFeedbackKind.EMPTY -> Icons.Rounded.Inbox
+        OperationFeedbackKind.STALE -> Icons.Rounded.Warning
+        OperationFeedbackKind.UNAVAILABLE -> Icons.Rounded.CloudOff
+        OperationFeedbackKind.BLOCKED -> Icons.Rounded.Lock
+        OperationFeedbackKind.RETRYABLE_FAILURE -> Icons.Rounded.Refresh
+        OperationFeedbackKind.FAILURE -> Icons.Rounded.Error
+        OperationFeedbackKind.SUCCESS -> Icons.Rounded.CheckCircle
+        OperationFeedbackKind.INFO -> Icons.Rounded.Info
+    }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun OperationFeedbackBanner(
+    feedback: OperationFeedback,
+    modifier: Modifier = Modifier,
+) {
+    val design = LocalGlassrackDesign.current
+    val containerColor = when (feedback.kind) {
+        OperationFeedbackKind.LOADING -> design.statusActiveContainer
+        OperationFeedbackKind.EMPTY -> MaterialTheme.colorScheme.secondaryContainer
+        OperationFeedbackKind.STALE, OperationFeedbackKind.BLOCKED -> design.statusWarnContainer
+        OperationFeedbackKind.UNAVAILABLE -> MaterialTheme.colorScheme.surfaceContainerHighest
+        OperationFeedbackKind.RETRYABLE_FAILURE, OperationFeedbackKind.FAILURE -> design.statusFaultContainer
+        OperationFeedbackKind.SUCCESS -> design.statusOkContainer
+        OperationFeedbackKind.INFO -> MaterialTheme.colorScheme.primaryContainer
+    }
+    val contentColor = when (feedback.kind) {
+        OperationFeedbackKind.LOADING -> design.onStatusActiveContainer
+        OperationFeedbackKind.EMPTY -> MaterialTheme.colorScheme.onSecondaryContainer
+        OperationFeedbackKind.STALE, OperationFeedbackKind.BLOCKED -> design.onStatusWarnContainer
+        OperationFeedbackKind.UNAVAILABLE -> MaterialTheme.colorScheme.onSurfaceVariant
+        OperationFeedbackKind.RETRYABLE_FAILURE, OperationFeedbackKind.FAILURE -> design.onStatusFaultContainer
+        OperationFeedbackKind.SUCCESS -> design.onStatusOkContainer
+        OperationFeedbackKind.INFO -> MaterialTheme.colorScheme.onPrimaryContainer
+    }
+    val progress = feedback.progress?.takeIf { it.isFinite() }?.coerceIn(0f, 1f)
+
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = containerColor,
+        contentColor = contentColor,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = feedback.kind.icon,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp),
+                    tint = contentColor,
+                )
+                Text(
+                    text = feedback.message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = contentColor,
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics {
+                            contentDescription = "${feedback.kind.label}: ${feedback.message}"
+                            liveRegion = LiveRegionMode.Polite
+                        },
+                )
+            }
+            if (feedback.kind == OperationFeedbackKind.LOADING) {
+                if (progress != null) {
+                    LinearProgressIndicator(
+                        progress = { progress },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = contentColor,
+                        trackColor = contentColor.copy(alpha = 0.24f),
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = contentColor,
+                        trackColor = contentColor.copy(alpha = 0.24f),
+                    )
+                }
+            }
+            if (feedback.retry != null || feedback.audit != null) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    feedback.retry?.let { action ->
+                        TextButton(onClick = action.onClick) {
+                            Text(action.label)
+                        }
+                    }
+                    feedback.audit?.let { action ->
+                        TextButton(onClick = action.onClick) {
+                            Text(action.label)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 /**
  * Geometric Material 3 Expressive shape presets backed by [MaterialShapes].
@@ -134,6 +313,13 @@ fun StatusBeacon(
     size: Dp = 14.dp,
 ) {
     val design = LocalGlassrackDesign.current
+    val healthDescription = when (health) {
+        ServerHealth.ONLINE -> "Online"
+        ServerHealth.WARNING -> "Warning"
+        ServerHealth.OFFLINE -> "Offline"
+        ServerHealth.CONNECTING -> "Connecting"
+        ServerHealth.UNKNOWN -> "Unknown"
+    }
     val targetColor = when (health) {
         ServerHealth.ONLINE -> design.statusOk
         ServerHealth.WARNING -> design.statusWarn
@@ -141,7 +327,10 @@ fun StatusBeacon(
         ServerHealth.CONNECTING -> design.statusActive
         ServerHealth.UNKNOWN -> MaterialTheme.colorScheme.outline
     }
-    val color by animateColorAsState(targetColor)
+    val color by animateColorAsState(
+        targetValue = targetColor,
+        animationSpec = if (design.reduceMotion) snap() else spring(),
+    )
     val shape: Shape = when (health) {
         ServerHealth.ONLINE -> MaterialShapes.Cookie9Sided.toShape()
         ServerHealth.WARNING -> MaterialShapes.Triangle.toShape()
@@ -149,7 +338,7 @@ fun StatusBeacon(
         ServerHealth.CONNECTING -> MaterialShapes.Sunny.toShape()
         ServerHealth.UNKNOWN -> MaterialShapes.Circle.toShape()
     }
-    val pulse = if (health == ServerHealth.CONNECTING || health == ServerHealth.WARNING) {
+    val pulse = if (!design.reduceMotion && (health == ServerHealth.CONNECTING || health == ServerHealth.WARNING)) {
         val inf = rememberInfiniteTransition()
         val s by inf.animateFloat(
             initialValue = 0.88f,
@@ -162,6 +351,7 @@ fun StatusBeacon(
     Box(
         modifier = modifier
             .size(size)
+            .semantics { contentDescription = healthDescription }
             .scale(pulse)
             .clip(shape)
             .background(color),
@@ -585,7 +775,9 @@ fun ExpressiveSearchField(
     placeholder: String = "Search...",
     modifier: Modifier = Modifier,
     onClear: (() -> Unit)? = { onQueryChange("") },
+    contentDescription: String = placeholder,
 ) {
+    val accessibleLabel = contentDescription
     val textFieldState = rememberTextFieldState(initialText = query)
     val latestQuery by rememberUpdatedState(query)
     val latestOnQueryChange by rememberUpdatedState(onQueryChange)
@@ -606,7 +798,7 @@ fun ExpressiveSearchField(
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .height(48.dp),
+            .heightIn(min = 48.dp),
         shape = RoundedCornerShape(999.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
@@ -614,7 +806,8 @@ fun ExpressiveSearchField(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp),
+                .heightIn(min = 48.dp)
+                .padding(horizontal = 16.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -635,6 +828,7 @@ fun ExpressiveSearchField(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.semantics { invisibleToUser() },
                     )
                 }
                 BasicTextField(
@@ -644,13 +838,15 @@ fun ExpressiveSearchField(
                         color = MaterialTheme.colorScheme.onSurface,
                     ),
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics { this.contentDescription = accessibleLabel },
                 )
             }
             if (textFieldState.text.isNotEmpty() && onClear != null) {
                 IconButton(
                     onClick = onClear,
-                    modifier = Modifier.size(28.dp),
+                    modifier = Modifier.size(48.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
@@ -1023,13 +1219,14 @@ fun HoldToConfirmPill(
     var progress by remember { mutableFloatStateOf(0f) }
     var holding by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val latestOnConfirmed by rememberUpdatedState(onConfirmed)
 
     Box(
         modifier = modifier
-            .height(44.dp)
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(999.dp))
             .background(containerColor)
-            .pointerInput(onConfirmed) {
+            .pointerInput(holdDurationMs) {
                 detectTapGestures(
                     onPress = {
                         holding = true
@@ -1042,7 +1239,7 @@ fun HoldToConfirmPill(
                                 progress = (elapsed.toFloat() / holdDurationMs).coerceIn(0f, 1f)
                             }
                             progress = 1f
-                            onConfirmed()
+                            latestOnConfirmed()
                         }
                         tryAwaitRelease()
                         holding = false
@@ -1050,6 +1247,26 @@ fun HoldToConfirmPill(
                         progress = 0f
                     },
                 )
+            }
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                stateDescription = if (holding) "Keep holding" else "Hold to confirm"
+                onClick(label = "Confirm $label") {
+                    latestOnConfirmed()
+                    true
+                }
+            }
+            .focusable()
+            .onKeyEvent { event ->
+                when (event.key) {
+                    Key.Enter, Key.Spacebar -> {
+                        if (event.type == KeyEventType.KeyUp) {
+                            latestOnConfirmed()
+                        }
+                        true
+                    }
+                    else -> false
+                }
             },
         contentAlignment = Alignment.Center,
     ) {
@@ -1064,7 +1281,7 @@ fun HoldToConfirmPill(
             text = if (holding) "Keep holding..." else "Hold: $label",
             style = MaterialTheme.typography.labelLarge,
             color = contentColor,
-            modifier = Modifier.padding(horizontal = 18.dp),
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
         )
     }
 }

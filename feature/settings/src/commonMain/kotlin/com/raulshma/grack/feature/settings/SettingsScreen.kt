@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Animation
@@ -31,6 +32,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Key
@@ -96,8 +98,14 @@ import com.raulshma.grack.core.designsystem.ActionSafetyDialog
 import com.raulshma.grack.core.designsystem.ExpressiveSeedSwatches
 import com.raulshma.grack.core.designsystem.ExpressiveSegmentedPillGroup
 import com.raulshma.grack.core.designsystem.LocalGlassrackDesign
+import com.raulshma.grack.core.designsystem.OperationAction
+import com.raulshma.grack.core.designsystem.OperationFeedback
+import com.raulshma.grack.core.designsystem.OperationFeedbackBanner
+import com.raulshma.grack.core.designsystem.OperationFeedbackKind
 import com.raulshma.grack.core.designsystem.monoNumericStyle
+import com.raulshma.grack.core.database.BackupRestorePreview
 import com.raulshma.grack.core.model.AlertMetric
+import com.raulshma.grack.core.model.AlertRule
 import com.raulshma.grack.core.model.ConfirmationLevel
 import com.raulshma.grack.core.model.DensityMode
 import com.raulshma.grack.core.model.Formatters
@@ -111,8 +119,10 @@ import com.raulshma.grack.core.model.TerminalCursorShape
 import com.raulshma.grack.core.model.TerminalThemePreset
 import com.raulshma.grack.core.model.ThemeVariant
 import com.raulshma.grack.core.model.currentTimeEpochMs
+import com.raulshma.grack.core.model.parseScheduleSpec
 import com.raulshma.grack.core.model.scheduleStatusLabel
 import com.raulshma.grack.core.model.snippetTargetServers
+import com.raulshma.grack.core.security.BiometricGate
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import io.github.vinceglb.filekit.dialogs.FileKitDialogSettings
 import io.github.vinceglb.filekit.dialogs.FileKitType
@@ -120,7 +130,9 @@ import io.github.vinceglb.filekit.dialogs.compose.rememberFilePickerLauncher
 import io.github.vinceglb.filekit.dialogs.compose.rememberFileSaverLauncher
 import io.github.vinceglb.filekit.readString
 import io.github.vinceglb.filekit.writeString
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import org.koin.compose.koinInject
 import org.koin.compose.viewmodel.koinViewModel
 import kotlin.math.roundToInt
 
@@ -150,6 +162,12 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
     onOpenAudit: (String) -> Unit = {},
     viewModel: SettingsViewModel = koinViewModel(),
+    biometricGate: BiometricGate = koinInject(),
+    // TerminalSessionManager currently exposes read-only history. The shared caller can wire
+    // its clear API here without Settings depending on terminal implementation details.
+    onClearTerminalHistory: (() -> Unit)? = null,
+    scheduleHealth: Map<String, SnippetScheduleHealth> = emptyMap(),
+    onResumeSchedule: (String) -> Unit = {},
 ) {
     val state by viewModel.uiState.collectAsState()
     val prefs = state.preferences
@@ -160,14 +178,22 @@ fun SettingsScreen(
 
     var showGenerateKeyDialog by remember { mutableStateOf(false) }
     var showNewSnippetDialog by remember { mutableStateOf(false) }
+    var editTargetSnippet by remember { mutableStateOf<Snippet?>(null) }
     var showNewAlertDialog by remember { mutableStateOf(false) }
     var deployTargetKey by remember { mutableStateOf<SshKeyRecord?>(null) }
+    var pendingDeleteKey by remember { mutableStateOf<SshKeyRecord?>(null) }
+    var pendingDeleteSnippet by remember { mutableStateOf<Snippet?>(null) }
+    var pendingDeleteRule by remember { mutableStateOf<AlertRule?>(null) }
+    var showClearHistoryDialog by remember { mutableStateOf(false) }
+    var showResetPreferencesDialog by remember { mutableStateOf(false) }
+    var authenticatorAvailable by remember { mutableStateOf<Boolean?>(null) }
     var backupPassphraseDialog by remember { mutableStateOf<Boolean?>(null) } // true=export, false=import
     var pendingPassphrase by remember { mutableStateOf("") }
     var scheduleTargetSnippet by remember { mutableStateOf<Snippet?>(null) }
 
-    // Re-check the OS notification permission when the user comes back from system settings.
+    // Re-check the OS notification permission and authenticator capability on return.
     LifecycleResumeEffect(Unit) {
+        authenticatorAvailable = runCatching { biometricGate.canAuthenticate() }.getOrDefault(false)
         viewModel.refreshNotificationState()
         onPauseOrDispose { }
     }
@@ -178,8 +204,14 @@ fun SettingsScreen(
     ) { file ->
         if (file != null) {
             scope.launch {
-                val pem = file.readString()
-                viewModel.importSshKey("imported-key", pem, null)
+                try {
+                    val pem = file.readString()
+                    viewModel.importSshKey("imported-key", pem, null)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    viewModel.setMessage("SSH key import failed: the selected file could not be read")
+                }
             }
         }
     }
@@ -189,10 +221,20 @@ fun SettingsScreen(
     ) { file ->
         if (file != null) {
             scope.launch {
-                val bundle = viewModel.exportEncryptedBackup(pendingPassphrase)
-                file.writeString(bundle)
-                viewModel.setMessage("Encrypted backup exported")
+                try {
+                    val bundle = viewModel.exportEncryptedBackup(pendingPassphrase)
+                    file.writeString(bundle)
+                    viewModel.setMessage("Encrypted backup exported successfully")
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (err: Exception) {
+                    viewModel.setMessage("Backup export failed: ${err.message ?: "could not encrypt or write the bundle"}")
+                } finally {
+                    pendingPassphrase = ""
+                }
             }
+        } else {
+            pendingPassphrase = ""
         }
     }
 
@@ -200,11 +242,23 @@ fun SettingsScreen(
         type = FileKitType.File(),
         dialogSettings = FileKitDialogSettings.createDefault(),
     ) { file ->
+        viewModel.clearBackupPreview()
         if (file != null) {
             scope.launch {
-                val bundleJson = file.readString()
-                viewModel.importEncryptedBackup(bundleJson, pendingPassphrase)
+                try {
+                    val bundleJson = file.readString()
+                    viewModel.previewBackupRestore(bundleJson, pendingPassphrase)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    viewModel.clearBackupPreview()
+                    viewModel.setMessage("Backup import failed: the selected file could not be read")
+                } finally {
+                    pendingPassphrase = ""
+                }
             }
+        } else {
+            pendingPassphrase = ""
         }
     }
 
@@ -577,14 +631,23 @@ fun SettingsScreen(
                                 Column {
                                     Text("Biometric App Lock", style = MaterialTheme.typography.bodyLarge)
                                     Text(
-                                        text = "Require authentication before opening vault",
+                                        text = when (authenticatorAvailable) {
+                                            true -> "Device authentication is available"
+                                            false -> "Unavailable on this device or OS"
+                                            null -> "Checking device authentication…"
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = if (authenticatorAvailable == false) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
                                     )
                                 }
                             }
                             Switch(
                                 checked = prefs.biometricAppLock,
+                                enabled = authenticatorAvailable == true,
                                 onCheckedChange = { v -> viewModel.updatePreferences { it.copy(biometricAppLock = v) } },
                             )
                         }
@@ -662,6 +725,20 @@ fun SettingsScreen(
                             }
                         }
                     }
+                }
+
+                state.preferencesReadIssue?.let { issue ->
+                    OperationFeedbackBanner(
+                        feedback = OperationFeedback(
+                            kind = OperationFeedbackKind.RETRYABLE_FAILURE,
+                            message = issue.message + "\n\n" +
+                                "Defaults are shown, but the damaged data has not been repaired. " +
+                                "Reset explicitly or restore a valid backup.",
+                            retry = OperationAction("Reset damaged settings") {
+                                showResetPreferencesDialog = true
+                            },
+                        ),
+                    )
                 }
 
                 // Notification permission was denied: alerts stay silent until it is granted.
@@ -778,7 +855,7 @@ fun SettingsScreen(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 ExpressiveSectionHeader("Telemetry & Polling")
                 ExpressiveGroupedCard(itemSpacing = 2.dp) {
-                    ExpressiveGroupedItem(index = 0, count = 6) {
+                    ExpressiveGroupedItem(index = 0, count = 9) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -810,7 +887,7 @@ fun SettingsScreen(
                         }
                     }
 
-                    ExpressiveGroupedItem(index = 1, count = 6) {
+                    ExpressiveGroupedItem(index = 1, count = 9) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -861,7 +938,7 @@ fun SettingsScreen(
                         }
                     }
 
-                    ExpressiveGroupedItem(index = 2, count = 6) {
+                    ExpressiveGroupedItem(index = 2, count = 9) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -904,7 +981,7 @@ fun SettingsScreen(
                         }
                     }
 
-                    ExpressiveGroupedItem(index = 3, count = 6) {
+                    ExpressiveGroupedItem(index = 3, count = 9) {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -932,7 +1009,7 @@ fun SettingsScreen(
                         }
                     }
 
-                    ExpressiveGroupedItem(index = 4, count = 6) {
+                    ExpressiveGroupedItem(index = 4, count = 9) {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -960,7 +1037,7 @@ fun SettingsScreen(
                         }
                     }
 
-                    ExpressiveGroupedItem(index = 5, count = 7) {
+                    ExpressiveGroupedItem(index = 5, count = 9) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1006,7 +1083,7 @@ fun SettingsScreen(
                         }
                     }
 
-                    ExpressiveGroupedItem(index = 6, count = 7) {
+                    ExpressiveGroupedItem(index = 6, count = 9) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1035,6 +1112,77 @@ fun SettingsScreen(
                                 checked = prefs.tmuxAutoAttach,
                                 onCheckedChange = { v -> viewModel.setTmuxAutoAttach(v) },
                             )
+                        }
+                    }
+
+                    ExpressiveGroupedItem(index = 7, count = 9) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                ExpressiveIconTile(
+                                    icon = Icons.Rounded.History,
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
+                                Column {
+                                    Text("Record Terminal Commands", style = MaterialTheme.typography.bodyLarge)
+                                    Text(
+                                        text = "Save recent commands in memory for recall; turning this off stops new entries",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Switch(
+                                checked = prefs.recordTerminalCommands,
+                                onCheckedChange = viewModel::setRecordTerminalCommands,
+                            )
+                        }
+                    }
+
+                    ExpressiveGroupedItem(index = 8, count = 9) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                ExpressiveIconTile(
+                                    icon = Icons.Rounded.ManageHistory,
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    contentColor = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Column {
+                                    Text("Clear Command History", style = MaterialTheme.typography.bodyLarge)
+                                    Text(
+                                        text = if (onClearTerminalHistory == null) {
+                                            "History clearing is not available from this screen yet"
+                                        } else {
+                                            "Remove recalled commands for every node; open terminal sessions stay connected"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            FilledTonalButton(
+                                onClick = { showClearHistoryDialog = true },
+                                enabled = onClearTerminalHistory != null,
+                                shape = RoundedCornerShape(999.dp),
+                            ) {
+                                Text("Clear History")
+                            }
                         }
                     }
                 }
@@ -1151,10 +1299,14 @@ fun SettingsScreen(
                                             Text("Deploy", style = MaterialTheme.typography.labelMedium)
                                         }
                                         IconButton(
-                                            onClick = { viewModel.deleteSshKey(key.id) },
+                                            onClick = { pendingDeleteKey = key },
                                             modifier = Modifier.size(34.dp),
                                         ) {
-                                            Icon(Icons.Rounded.Delete, contentDescription = "Delete", modifier = Modifier.size(17.dp))
+                                            Icon(
+                                                Icons.Rounded.Delete,
+                                                contentDescription = "Delete key ${key.alias}",
+                                                modifier = Modifier.size(17.dp),
+                                            )
                                         }
                                     }
                                 }
@@ -1236,6 +1388,15 @@ fun SettingsScreen(
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                             )
+                                            if (snip.requiresConfirmation) {
+                                                Text(
+                                                    text = "Manual runs require confirmation · not schedulable",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.tertiary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
                                             if (snip.scheduleSpec != null) {
                                                 Text(
                                                     text = "Schedule: ${snip.scheduleSpec} · " +
@@ -1264,6 +1425,25 @@ fun SettingsScreen(
                                                     ) { onOpenAudit(snip.name) },
                                                 )
                                             }
+                                            scheduleHealth[snip.id]?.let { health ->
+                                                Text(
+                                                    text = "${health.status}: ${health.reason}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (health.resumable) {
+                                                        MaterialTheme.colorScheme.error
+                                                    } else {
+                                                        MaterialTheme.colorScheme.tertiary
+                                                    },
+                                                )
+                                                if (health.resumable) {
+                                                    TextButton(
+                                                        onClick = { onResumeSchedule(snip.id) },
+                                                        enabled = !prefs.safeReadOnlyMode,
+                                                    ) {
+                                                        Text("Resume schedule")
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1273,6 +1453,16 @@ fun SettingsScreen(
                                             modifier = Modifier.size(36.dp),
                                         ) {
                                             Icon(Icons.Rounded.PlayArrow, contentDescription = "Broadcast", modifier = Modifier.size(18.dp))
+                                        }
+                                        FilledTonalIconButton(
+                                            onClick = { editTargetSnippet = snip },
+                                            modifier = Modifier.size(36.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Edit,
+                                                contentDescription = "Edit runbook ${snip.name}",
+                                                modifier = Modifier.size(18.dp),
+                                            )
                                         }
                                         FilledTonalIconButton(
                                             onClick = { scheduleTargetSnippet = snip },
@@ -1285,10 +1475,14 @@ fun SettingsScreen(
                                             )
                                         }
                                         IconButton(
-                                            onClick = { viewModel.deleteSnippet(snip.id) },
+                                            onClick = { pendingDeleteSnippet = snip },
                                             modifier = Modifier.size(36.dp),
                                         ) {
-                                            Icon(Icons.Rounded.Delete, contentDescription = "Delete", modifier = Modifier.size(18.dp))
+                                            Icon(
+                                                Icons.Rounded.Delete,
+                                                contentDescription = "Delete runbook ${snip.name}",
+                                                modifier = Modifier.size(18.dp),
+                                            )
                                         }
                                     }
                                 }
@@ -1357,7 +1551,12 @@ fun SettingsScreen(
                                                 overflow = TextOverflow.Ellipsis,
                                             )
                                             Text(
-                                                text = "${rule.metric.name.replace('_', ' ')} ≥ ${rule.threshold.toInt()}",
+                                                text = if (rule.metric == AlertMetric.SERVER_OFFLINE) {
+                                                    "Offline threshold ${rule.threshold} · current engine alerts after 3 failed polls"
+                                                } else {
+                                                    val unit = if (rule.metric == AlertMetric.TEMP_C) "°C" else "%"
+                                                    "${rule.metric.name.replace('_', ' ')} ≥ ${rule.threshold}$unit"
+                                                },
                                                 style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
@@ -1372,10 +1571,14 @@ fun SettingsScreen(
                                             onCheckedChange = { viewModel.toggleAlertRule(rule) },
                                         )
                                         IconButton(
-                                            onClick = { viewModel.deleteAlertRule(rule.id) },
+                                            onClick = { pendingDeleteRule = rule },
                                             modifier = Modifier.size(34.dp),
                                         ) {
-                                            Icon(Icons.Rounded.Delete, contentDescription = "Delete rule", modifier = Modifier.size(17.dp))
+                                            Icon(
+                                                Icons.Rounded.Delete,
+                                                contentDescription = "Delete alert rule ${rule.name}",
+                                                modifier = Modifier.size(17.dp),
+                                            )
                                         }
                                     }
                                 }
@@ -1419,6 +1622,7 @@ fun SettingsScreen(
                             Spacer(Modifier.width(8.dp))
                             Button(
                                 onClick = { backupPassphraseDialog = true },
+                                enabled = !state.backupBusy,
                                 shape = RoundedCornerShape(999.dp),
                             ) {
                                 Text("Export")
@@ -1444,7 +1648,7 @@ fun SettingsScreen(
                                 Column {
                                     Text("Restore from Bundle", style = MaterialTheme.typography.bodyLarge)
                                     Text(
-                                        text = "Decrypt servers, tiles, rules & preferences",
+                                        text = "Decrypt and preview before replacing anything",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -1453,6 +1657,7 @@ fun SettingsScreen(
                             Spacer(Modifier.width(8.dp))
                             FilledTonalButton(
                                 onClick = { backupPassphraseDialog = false },
+                                enabled = !state.backupBusy,
                                 shape = RoundedCornerShape(999.dp),
                             ) {
                                 Text("Restore")
@@ -1462,6 +1667,100 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    state.pendingBroadcastSnippet?.let { snippet ->
+        val targets = snippetTargetServers(state.servers, snippet.targetTags)
+        ActionSafetyDialog(
+            title = "Broadcast '${snippet.name}'?",
+            description = "This runbook requires confirmation. It will run on ${targets.size} node(s): " +
+                "${targets.joinToString { it.name }.ifBlank { "no matching nodes" }}.\n\n${snippet.commandTemplate}",
+            confirmationLevel = prefs.destructiveConfirmation,
+            onConfirm = viewModel::confirmBroadcastSnippet,
+            onDismiss = viewModel::dismissBroadcastConfirmation,
+        )
+    }
+
+    pendingDeleteKey?.let { key ->
+        ActionSafetyDialog(
+            title = "Delete SSH key '${key.alias}'?",
+            description = "Removes the key metadata and its private key/passphrase from this device's vault. " +
+                "Nodes that reference this key may stop connecting. Public keys already deployed to servers are not removed.",
+            confirmationLevel = prefs.destructiveConfirmation,
+            onConfirm = {
+                pendingDeleteKey = null
+                viewModel.deleteSshKey(key.id)
+            },
+            onDismiss = { pendingDeleteKey = null },
+        )
+    }
+
+    pendingDeleteSnippet?.let { snippet ->
+        ActionSafetyDialog(
+            title = "Delete runbook '${snippet.name}'?",
+            description = "Removes the saved command, targeting, confirmation requirement, and any schedule. " +
+                "Commands already running are not stopped.",
+            confirmationLevel = prefs.destructiveConfirmation,
+            onConfirm = {
+                pendingDeleteSnippet = null
+                viewModel.deleteSnippet(snippet.id)
+            },
+            onDismiss = { pendingDeleteSnippet = null },
+        )
+    }
+
+    pendingDeleteRule?.let { rule ->
+        ActionSafetyDialog(
+            title = "Delete alert '${rule.name}'?",
+            description = "Stops future alerts for this rule. Existing notifications and audit entries remain.",
+            confirmationLevel = prefs.destructiveConfirmation,
+            onConfirm = {
+                pendingDeleteRule = null
+                viewModel.deleteAlertRule(rule.id)
+            },
+            onDismiss = { pendingDeleteRule = null },
+        )
+    }
+
+    if (showClearHistoryDialog && onClearTerminalHistory != null) {
+        ActionSafetyDialog(
+            title = "Clear terminal command history?",
+            description = "Removes recalled commands for every node from memory. Open terminal sessions stay connected.",
+            confirmationLevel = prefs.destructiveConfirmation,
+            onConfirm = {
+                showClearHistoryDialog = false
+                try {
+                    onClearTerminalHistory()
+                    viewModel.setMessage("Terminal command history cleared")
+                } catch (err: Exception) {
+                    viewModel.setMessage("Could not clear command history: ${err.message ?: "unknown error"}")
+                }
+            },
+            onDismiss = { showClearHistoryDialog = false },
+        )
+    }
+
+    if (showResetPreferencesDialog) {
+        ActionSafetyDialog(
+            title = "Reset damaged settings?",
+            description = "Replaces the unreadable preferences JSON with defaults. This cannot be undone. " +
+                "SSH keys, runbooks, alerts, and backups are not deleted.",
+            confirmationLevel = prefs.destructiveConfirmation,
+            onConfirm = {
+                showResetPreferencesDialog = false
+                viewModel.recoverPreferencesWithDefaults()
+            },
+            onDismiss = { showResetPreferencesDialog = false },
+        )
+    }
+
+    state.backupPreview?.let { preview ->
+        BackupRestorePreviewDialog(
+            preview = preview,
+            busy = state.backupBusy,
+            onApply = viewModel::applyBackupRestore,
+            onDismiss = viewModel::clearBackupPreview,
+        )
     }
 
     if (showGenerateKeyDialog) {
@@ -1575,73 +1874,26 @@ fun SettingsScreen(
     }
 
     if (showNewSnippetDialog) {
-        var name by remember { mutableStateOf("") }
-        var cmd by remember { mutableStateOf("") }
-        var tags by remember { mutableStateOf("docker,raspberrypi") }
-        AlertDialog(
-            onDismissRequest = { showNewSnippetDialog = false },
-            shape = RoundedCornerShape(28.dp),
-            title = { Text("New Snippet / Runbook", style = MaterialTheme.typography.headlineSmall) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = name,
-                        onValueChange = { name = it },
-                        label = { Text("Name") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = cmd,
-                        onValueChange = { cmd = it },
-                        label = { Text("Command (supports {{var}})") },
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = tags,
-                        onValueChange = { tags = it },
-                        label = { Text("Target Tags (comma separated)") },
-                        supportingText = {
-                            // Live broadcast targeting: nodes match when they carry any tag.
-                            val targetTags = tags.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-                            val targetCount = snippetTargetServers(state.servers, targetTags).size
-                            Text(
-                                text = if (targetTags.isEmpty()) {
-                                    "No tags: broadcasts run on all ${state.servers.size} node(s)"
-                                } else {
-                                    "Targets $targetCount of ${state.servers.size} matching node(s) — assign tags on a node's edit sheet"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                            )
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
+        SnippetEditorDialog(
+            snippet = null,
+            servers = state.servers,
+            onSave = { name, command, tags, requiresConfirm ->
+                viewModel.saveSnippet(name, command, tags, requiresConfirm)
+                showNewSnippetDialog = false
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        viewModel.saveSnippet(name, cmd, tags, requiresConfirm = false)
-                        showNewSnippetDialog = false
-                    },
-                    enabled = name.isNotBlank() && cmd.isNotBlank(),
-                    shape = RoundedCornerShape(999.dp),
-                ) {
-                    Text("Save")
-                }
+            onDismiss = { showNewSnippetDialog = false },
+        )
+    }
+
+    editTargetSnippet?.let { snippet ->
+        SnippetEditorDialog(
+            snippet = snippet,
+            servers = state.servers,
+            onSave = { name, command, tags, requiresConfirm ->
+                viewModel.saveSnippet(name, command, tags, requiresConfirm, snippet.id)
+                editTargetSnippet = null
             },
-            dismissButton = {
-                TextButton(
-                    onClick = { showNewSnippetDialog = false },
-                    shape = RoundedCornerShape(999.dp),
-                ) {
-                    Text("Cancel")
-                }
-            },
+            onDismiss = { editTargetSnippet = null },
         )
     }
 
@@ -1651,6 +1903,8 @@ fun SettingsScreen(
             servers = state.servers,
             onSave = { specRaw, targets -> viewModel.saveSchedule(snippet, specRaw, targets) },
             onDismiss = { scheduleTargetSnippet = null },
+            health = scheduleHealth[snippet.id],
+            onResume = { onResumeSchedule(snippet.id) },
         )
     }
 
@@ -1658,6 +1912,7 @@ fun SettingsScreen(
         var name by remember { mutableStateOf("") }
         var metric by remember { mutableStateOf(AlertMetric.TEMP_C) }
         var threshold by remember { mutableStateOf("80") }
+        val thresholdError = alertThresholdError(metric, threshold)
         AlertDialog(
             onDismissRequest = { showNewAlertDialog = false },
             shape = RoundedCornerShape(28.dp),
@@ -1688,6 +1943,18 @@ fun SettingsScreen(
                         value = threshold,
                         onValueChange = { threshold = it },
                         label = { Text("Threshold") },
+                        supportingText = {
+                            Text(
+                                text = thresholdError ?: alertThresholdHint(metric),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (thresholdError != null) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        },
+                        isError = thresholdError != null,
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth(),
@@ -1697,9 +1964,10 @@ fun SettingsScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.addAlertRule(name, metric, threshold.toFloatOrNull() ?: 80f)
+                        viewModel.addAlertRule(name, metric, threshold)
                         showNewAlertDialog = false
                     },
+                    enabled = thresholdError == null,
                     shape = RoundedCornerShape(999.dp),
                 ) {
                     Text("Add")
@@ -1765,6 +2033,205 @@ fun SettingsScreen(
             },
         )
     }
+}
+
+@Composable
+private fun SnippetEditorDialog(
+    snippet: Snippet?,
+    servers: List<Server>,
+    onSave: (name: String, command: String, tagsCsv: String, requiresConfirm: Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var name by remember(snippet?.id) { mutableStateOf(snippet?.name.orEmpty()) }
+    var command by remember(snippet?.id) { mutableStateOf(snippet?.commandTemplate.orEmpty()) }
+    var tags by remember(snippet?.id) { mutableStateOf(snippet?.targetTags?.joinToString(",") ?: "docker,raspberrypi") }
+    var requiresConfirm by remember(snippet?.id) { mutableStateOf(snippet?.requiresConfirmation == true) }
+    val scheduled = parseScheduleSpec(snippet?.scheduleSpec) != null
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(28.dp),
+        title = {
+            Text(
+                text = if (snippet == null) "New Snippet / Runbook" else "Edit '${snippet.name}'",
+                style = MaterialTheme.typography.headlineSmall,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Name") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = command,
+                    onValueChange = { command = it },
+                    label = { Text("Command (supports {{var}})") },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = tags,
+                    onValueChange = { tags = it },
+                    label = { Text("Target Tags (comma separated)") },
+                    supportingText = {
+                        val targetTags = tags.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                        val targetCount = snippetTargetServers(servers, targetTags).size
+                        Text(
+                            text = if (targetTags.isEmpty()) {
+                                "No tags: broadcasts run on all ${servers.size} node(s)"
+                            } else {
+                                "Targets $targetCount of ${servers.size} matching node(s)"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Confirm before manual run", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            text = "Runbooks that require confirmation cannot run unattended on a schedule.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = requiresConfirm,
+                        enabled = !scheduled || requiresConfirm,
+                        onCheckedChange = { requiresConfirm = it },
+                        modifier = Modifier.semantics {
+                            contentDescription = "Require confirmation before manual run"
+                        },
+                    )
+                }
+                if (scheduled) {
+                    Text(
+                        text = "Remove the schedule before enabling confirmation.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(name, command, tags, requiresConfirm) },
+                enabled = name.isNotBlank() && command.isNotBlank(),
+                shape = RoundedCornerShape(999.dp),
+            ) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, shape = RoundedCornerShape(999.dp)) {
+                Text("Cancel")
+            }
+        },
+    )
+}
+
+/** Explicit second step after decrypt/validate. Mounting this dialog never applies anything. */
+@Composable
+internal fun BackupRestorePreviewDialog(
+    preview: BackupRestorePreview,
+    busy: Boolean,
+    onApply: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        shape = RoundedCornerShape(28.dp),
+        title = { Text("Review backup restore", style = MaterialTheme.typography.headlineSmall) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "Payload v${preview.payloadVersion} · exported ${Formatters.formatTimestamp(preview.exportedAtEpochMs)}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text("Records to merge/upsert: ${preview.counts.total}", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    text = "Servers ${preview.counts.servers} · dashboards ${preview.counts.dashboards} · " +
+                        "tiles ${preview.counts.tiles} · runbooks ${preview.counts.snippets} · " +
+                        "alert rules ${preview.counts.alertRules} · SSH key metadata ${preview.counts.sshKeyMetadata} · " +
+                        "tunnels ${preview.counts.tunnels}",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text("Matching IDs replaced: ${preview.conflicts.total}", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    text = "Servers ${preview.conflicts.servers} · dashboards ${preview.conflicts.dashboards} · " +
+                        "tiles ${preview.conflicts.tiles} · runbooks ${preview.conflicts.snippets} · " +
+                        "alert rules ${preview.conflicts.alertRules} · SSH key metadata ${preview.conflicts.sshKeyMetadata} · " +
+                        "tunnels ${preview.conflicts.tunnels}",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    text = "Merge/upsert replaces matching IDs. Existing local records not present in the bundle remain.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    text = if (preview.preferencesChanged) {
+                        "Preferences will be fully replaced with the backup's settings."
+                    } else {
+                        "Preferences will be replaced; they currently match the backup."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                if (preview.excludedMetricSamples || preview.excludedAuditHistory) {
+                    Text(
+                        text = buildString {
+                            append("Excluded from backup: ")
+                            if (preview.excludedMetricSamples) append("metric samples")
+                            if (preview.excludedMetricSamples && preview.excludedAuditHistory) append(" and ")
+                            if (preview.excludedAuditHistory) append("audit history")
+                            append(". Existing data remains unchanged.")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Text(
+                    text = "Private keys omitted: ${preview.omittedPrivateKeys}. Only metadata/references are restored; " +
+                        "import private keys again on this device before using affected nodes.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    text = "Nothing has been changed yet. Confirm below to apply this validated snapshot.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onApply,
+                enabled = !busy,
+                shape = RoundedCornerShape(999.dp),
+            ) {
+                Text(if (busy) "Restoring…" else "Restore backup")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !busy, shape = RoundedCornerShape(999.dp)) {
+                Text("Cancel")
+            }
+        },
+    )
 }
 
 @Composable

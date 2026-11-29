@@ -11,6 +11,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.raulshma.grack.core.database.GlassrackDatabase
 import com.raulshma.grack.core.database.GlassrackRepository
 import com.raulshma.grack.core.database.PreferencesStore
+import com.raulshma.grack.core.designsystem.OperationFeedbackKind
 import com.raulshma.grack.core.model.AuditCategory
 import com.raulshma.grack.core.model.AuditEntry
 import com.raulshma.grack.core.model.AuditOutcome
@@ -33,6 +34,7 @@ import com.raulshma.grack.core.security.SecureVault
 import com.raulshma.grack.core.ssh.FileTransferProgress
 import com.raulshma.grack.core.ssh.HomelabController
 import com.raulshma.grack.core.ssh.SshExecResult
+import com.raulshma.grack.core.ssh.SshPlatformCapabilities
 import com.raulshma.grack.core.ssh.SshSessionClient
 import com.raulshma.grack.core.ssh.SshShellSession
 import com.raulshma.grack.core.ssh.TransferSink
@@ -134,6 +136,13 @@ class UpdatesViewModelTest {
 
     /** Scriptable transport: one handler answers every command, streamed or not, and records what was sent. */
     private class ScriptedSshClient : SshSessionClient {
+        override val capabilities = SshPlatformCapabilities(
+            liveSsh = true,
+            interactiveShell = true,
+            sftp = true,
+            portForwarding = true,
+        )
+
         var handler: suspend (Server, String) -> SshExecResult = { _, _ -> SshExecResult(0, "ok", "", 1L) }
 
         /** Every command with the stdin it was given. */
@@ -772,6 +781,96 @@ class UpdatesViewModelTest {
             }
             awaitUntil { applyAudit?.outcome == AuditOutcome.SUCCESS }
             auditRows.cancel()
+        }
+    }
+
+    @Test
+    fun retryScanIsIsolatedAndDoesNotDuplicateAnInFlightScan() = runTest {
+        val mintNode = piNode.copy(id = "srv-mint", name = "mint-node")
+        withHarness(listOf(piNode, mintNode)) { h ->
+            h.osListing(nothingListed, probeExit = 0)
+            val os = h.ssh.handler
+            val piGate = CompletableDeferred<Unit>()
+            var piScans = 0
+            var mintScans = 0
+            h.ssh.handler = { server, command ->
+                if (command.contains("===OSUPD===")) {
+                    if (server.id == piNode.id) {
+                        piScans++
+                        piGate.await()
+                    } else {
+                        mintScans++
+                    }
+                }
+                os(server, command)
+            }
+
+            h.viewModel.scanNow()
+            testScheduler.runCurrent()
+            assertEquals(setOf(piNode.id), h.state().busyServerIds)
+
+            h.viewModel.retryScan(piNode)
+            testScheduler.runCurrent()
+            assertEquals(1, piScans, "a busy node must not start a duplicate scan")
+            assertEquals(1, mintScans)
+
+            piGate.complete(Unit)
+            testScheduler.runCurrent()
+            assertEquals(
+                h.state().servers.joinToString("\n") { "${it.name}: up to date" },
+                h.state().statusBanner,
+            )
+
+            h.viewModel.retryScan(piNode)
+            testScheduler.runCurrent()
+            assertEquals(2, piScans)
+            assertEquals(1, mintScans, "retry must not rescan unrelated nodes")
+            assertEquals("pi-node: up to date", h.state().statusBanner)
+            assertEquals(OperationFeedbackKind.SUCCESS, h.state().statusKind)
+        }
+    }
+
+    @Test
+    fun stackAndPullFailuresQuoteTheNodeInsteadOfAnExitCode() = runTest {
+        val server = piNode.copy(
+            id = "srv-docker",
+            name = "docker-node",
+            capabilities = probedCapabilities(hasDocker = true),
+        )
+        withHarness(listOf(server)) { h ->
+            disableConfirmations(h)
+            h.osListing(nothingListed, probeExit = 0)
+            val os = h.ssh.handler
+            // SYNTHETIC: only the banner's plain-language fallback is under test.
+            h.ssh.handler = { node, command ->
+                if (command.contains("compose pull") || command.contains("pull '")) {
+                    SshExecResult(1, "", "Error response from daemon: registry denied", 1L)
+                } else {
+                    os(node, command)
+                }
+            }
+
+            h.viewModel.requestStackUpdate(server, ComposeStack(projectName = "webstack", workingDir = "/opt/webstack"))
+            testScheduler.runCurrent()
+            assertEquals(
+                "Stack webstack update on docker-node failed: Error response from daemon: registry denied",
+                h.state().statusBanner,
+            )
+            assertEquals(OperationFeedbackKind.RETRYABLE_FAILURE, h.state().statusKind)
+
+            h.viewModel.requestPull(
+                server,
+                ContainerInfo(id = "abc", shortId = "abc", name = "web", image = "nginx:1.27"),
+            )
+            testScheduler.runCurrent()
+            assertEquals(
+                "Pull web on docker-node failed: Error response from daemon: registry denied",
+                h.state().statusBanner,
+            )
+            assertEquals(OperationFeedbackKind.RETRYABLE_FAILURE, h.state().statusKind)
+            val audits = h.audits()
+            assertEquals(1, audits.count { it.actionTitle == "Compose update: webstack" && it.outcome == AuditOutcome.FAILED })
+            assertEquals(1, audits.count { it.actionTitle == "Container Pull & Recreate: web" && it.outcome == AuditOutcome.FAILED })
         }
     }
 

@@ -11,7 +11,11 @@ import com.raulshma.grack.core.model.UpdatePolicy
 import com.raulshma.grack.core.security.SecureVault
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
@@ -37,24 +41,60 @@ class V1BackupRoundTripTest {
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    private fun repository(scope: TestScope): Pair<GlassrackRepository, SecureVault> {
+    private data class RepositoryHandle(
+        val repository: GlassrackRepository,
+        val vault: SecureVault,
+        private val database: GlassrackDatabase,
+        private val dataStoreScope: CoroutineScope,
+    ) {
+        fun close() {
+            dataStoreScope.cancel()
+            database.close()
+        }
+    }
+
+    private fun repository(scope: TestScope): RepositoryHandle {
         val queryContext = scope.coroutineContext.minusKey(Job)
         val prefsPath = File(System.getProperty("java.io.tmpdir"))
             .resolve("grack-v1-backup-test-${UUID.randomUUID()}.preferences_pb")
             .absolutePath
             .toPath()
         val vault = SecureVault(ApplicationProvider.getApplicationContext())
-        val repo = GlassrackRepository(
-            db = Room.inMemoryDatabaseBuilder(
-                ApplicationProvider.getApplicationContext(),
-                GlassrackDatabase::class.java,
-            ).setQueryCoroutineContext(queryContext).build(),
-            vault = vault,
-            preferencesStore = PreferencesStore(
-                PreferenceDataStoreFactory.createWithPath(produceFile = { prefsPath }),
+        val database = Room.inMemoryDatabaseBuilder(
+            ApplicationProvider.getApplicationContext(),
+            GlassrackDatabase::class.java,
+        ).setQueryCoroutineContext(queryContext).build()
+        // DataStore file IO must not run on the virtual-time dispatcher: backup apply holds a
+        // real-thread Room transaction while writing preferences, which would deadlock.
+        val dataStoreScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        return RepositoryHandle(
+            repository = GlassrackRepository(
+                db = database,
+                vault = vault,
+                preferencesStore = PreferencesStore(
+                    PreferenceDataStoreFactory.createWithPath(
+                        scope = dataStoreScope,
+                        produceFile = { prefsPath },
+                    ),
+                ),
             ),
+            vault = vault,
+            database = database,
+            dataStoreScope = dataStoreScope,
         )
-        return repo to vault
+    }
+
+    private inline fun withRepositories(
+        scope: TestScope,
+        count: Int = 1,
+        block: (List<RepositoryHandle>) -> Unit,
+    ) {
+        val handles = List(count) { repository(scope) }
+        try {
+            block(handles)
+        } finally {
+            handles.asReversed().forEach { it.close() }
+        }
     }
 
     /** Exactly what a Phase-1B-era (v1) export produced: no tunnels, no v2 server fields. */
@@ -98,57 +138,66 @@ class V1BackupRoundTripTest {
 
     @Test
     fun v1BackupStillImportsAndRestoredRowsLandOnV2Defaults() = runTest {
-        val (repo, vault) = repository(this)
+        withRepositories(this) { handles ->
+            val (repo, vault) = handles.single()
 
-        val bundle = vault.encryptBackup(v1PayloadJson(), passphrase = "legacy pass")
-        repo.importEncryptedBackup(json.encodeToString<EncryptedBackupBundle>(bundle), passphrase = "legacy pass")
+            val bundle = vault.encryptBackup(v1PayloadJson(), passphrase = "legacy pass")
+            val encoded = json.encodeToString<EncryptedBackupBundle>(bundle)
+            val plan = repo.previewEncryptedBackupRestore(encoded, passphrase = "legacy pass")
+            assertEquals(1, plan.preview.payloadVersion)
+            assertEquals(0, plan.preview.counts.tunnels)
+            assertTrue(repo.getServersOnce().isEmpty())
+            repo.applyEncryptedBackupRestore(plan)
 
-        val server = repo.getServersOnce().single()
-        assertEquals("srv-v1", server.id)
-        assertEquals("legacy-node", server.name)
-        // v2 columns fall back to their documented defaults for v1 payloads.
-        assertEquals(SudoAuth.NONE, server.sudoAuth)
-        assertEquals(UpdatePolicy.MANUAL, server.updatePolicy)
-        assertTrue(!server.updateOs)
-        assertTrue(server.updateContainers)
-        assertNull(server.updateReportJson)
+            val server = repo.getServersOnce().single()
+            assertEquals("srv-v1", server.id)
+            assertEquals("legacy-node", server.name)
+            // v2 columns fall back to their documented defaults for v1 payloads.
+            assertEquals(SudoAuth.NONE, server.sudoAuth)
+            assertEquals(UpdatePolicy.MANUAL, server.updatePolicy)
+            assertTrue(!server.updateOs)
+            assertTrue(server.updateContainers)
+            assertNull(server.updateReportJson)
 
-        val snippet = repo.snippets.first().single()
-        assertEquals("uptime", snippet.commandTemplate)
-        assertEquals(listOf("nas"), snippet.targetTags)
-        assertNull(snippet.scheduleSpec)
-        assertNull(snippet.scheduleTargets)
-        assertNull(snippet.lastRunEpochMs)
-        assertNull(snippet.lastRunStatus)
+            val snippet = repo.snippets.first().single()
+            assertEquals("uptime", snippet.commandTemplate)
+            assertEquals(listOf("nas"), snippet.targetTags)
+            assertNull(snippet.scheduleSpec)
+            assertNull(snippet.scheduleTargets)
+            assertNull(snippet.lastRunEpochMs)
+            assertNull(snippet.lastRunStatus)
 
-        assertTrue(repo.tunnels.first().isEmpty(), "v1 payloads have no tunnels")
+            assertTrue(repo.tunnels.first().isEmpty(), "v1 payloads have no tunnels")
+        }
     }
 
     @Test
     fun v2ExportCarriesSudoAndUpdateFieldsThroughARoundTrip() = runTest {
-        val (source, _) = repository(this)
-        source.upsertServer(
-            Server(
-                id = "srv-v2",
-                name = "modern-node",
-                primaryHost = "10.0.0.10",
-                sudoAuth = SudoAuth.SEPARATE_PASSWORD,
-                updatePolicy = UpdatePolicy.AUTO,
-                updateOs = true,
-                updateContainers = false,
-                updateReportJson = "{\"osUpdates\":3}",
-            ),
-        )
+        withRepositories(this, count = 2) { (sourceHandle, targetHandle) ->
+            val source = sourceHandle.repository
+            source.upsertServer(
+                Server(
+                    id = "srv-v2",
+                    name = "modern-node",
+                    primaryHost = "10.0.0.10",
+                    sudoAuth = SudoAuth.SEPARATE_PASSWORD,
+                    updatePolicy = UpdatePolicy.AUTO,
+                    updateOs = true,
+                    updateContainers = false,
+                    updateReportJson = "{\"osUpdates\":3}",
+                ),
+            )
 
-        val bundleJson = source.exportEncryptedBackup(passphrase = "correct horse", nowEpochMs = 42L)
-        val (target, _) = repository(this)
-        target.importEncryptedBackup(bundleJson, passphrase = "correct horse")
+            val bundleJson = source.exportEncryptedBackup(passphrase = "correct horse", nowEpochMs = 42L)
+            val plan = targetHandle.repository.previewEncryptedBackupRestore(bundleJson, passphrase = "correct horse")
+            targetHandle.repository.applyEncryptedBackupRestore(plan)
 
-        val restored = target.getServersOnce().single()
-        assertEquals(SudoAuth.SEPARATE_PASSWORD, restored.sudoAuth)
-        assertEquals(UpdatePolicy.AUTO, restored.updatePolicy)
-        assertTrue(restored.updateOs)
-        assertTrue(!restored.updateContainers)
-        assertEquals("{\"osUpdates\":3}", restored.updateReportJson)
+            val restored = targetHandle.repository.getServersOnce().single()
+            assertEquals(SudoAuth.SEPARATE_PASSWORD, restored.sudoAuth)
+            assertEquals(UpdatePolicy.AUTO, restored.updatePolicy)
+            assertTrue(restored.updateOs)
+            assertTrue(!restored.updateContainers)
+            assertEquals("{\"osUpdates\":3}", restored.updateReportJson)
+        }
     }
 }

@@ -28,9 +28,12 @@ import com.raulshma.grack.core.model.TriggerSource
 import com.raulshma.grack.core.model.UpdatePolicy
 import com.raulshma.grack.core.model.UserPreferences
 import com.raulshma.grack.core.model.currentTimeEpochMs
+import com.raulshma.grack.core.model.parseScheduleSpec
 import com.raulshma.grack.core.model.sudoSecretVaultId
 import com.raulshma.grack.core.security.CommandSanitizer
 import com.raulshma.grack.core.security.SecureVault
+import androidx.room3.withWriteTransaction
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,6 +45,57 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlin.random.Random
+
+/** Counts and ID conflicts for one restore preview. Existing rows not in the bundle are retained. */
+data class BackupRestoreCounts(
+    val servers: Int = 0,
+    val dashboards: Int = 0,
+    val tiles: Int = 0,
+    val snippets: Int = 0,
+    val alertRules: Int = 0,
+    val sshKeyMetadata: Int = 0,
+    val tunnels: Int = 0,
+) {
+    val total: Int
+        get() = servers + dashboards + tiles + snippets + alertRules + sshKeyMetadata + tunnels
+}
+
+data class BackupRestoreConflictCounts(
+    val servers: Int = 0,
+    val dashboards: Int = 0,
+    val tiles: Int = 0,
+    val snippets: Int = 0,
+    val alertRules: Int = 0,
+    val sshKeyMetadata: Int = 0,
+    val tunnels: Int = 0,
+) {
+    val total: Int
+        get() = servers + dashboards + tiles + snippets + alertRules + sshKeyMetadata + tunnels
+}
+
+/**
+ * A fully decrypted and validated, memory-only restore plan. Applying it never reparses input or
+ * silently repairs invalid values. The payload is deliberately not exposed to UI callers.
+ */
+class BackupRestorePlan internal constructor(
+    val preview: BackupRestorePreview,
+    internal val payload: GlassrackBackupPayload,
+    internal val preferencesAtPreview: UserPreferences,
+)
+
+data class BackupRestorePreview(
+    val payloadVersion: Int,
+    val exportedAtEpochMs: Long,
+    val counts: BackupRestoreCounts,
+    val conflicts: BackupRestoreConflictCounts,
+    val preferencesChanged: Boolean,
+    val excludedMetricSamples: Boolean = true,
+    val excludedAuditHistory: Boolean = true,
+    val omittedPrivateKeys: Int,
+)
+
+/** A package was readable but unsafe to apply. No database or preference writes have occurred. */
+class BackupValidationException(message: String, cause: Throwable? = null) : IllegalArgumentException(message, cause)
 
 class GlassrackRepository(
     private val db: GlassrackDatabase,
@@ -60,6 +114,12 @@ class GlassrackRepository(
     val activeJobs: StateFlow<List<ActiveJob>> = _activeJobs.asStateFlow()
 
     val preferences: Flow<UserPreferences> = preferencesStore.preferences
+    val preferencesReadIssue: StateFlow<PreferencesReadIssue?> = preferencesStore.readIssue
+
+    /** Explicit recovery after the UI diagnoses unreadable preference JSON. */
+    suspend fun recoverPreferencesWithDefaults() {
+        preferencesStore.recoverWithDefaults()
+    }
 
     val servers: Flow<List<Server>> = db.serverDao().observeAll().map { list ->
         list.map { it.toDomain() }
@@ -429,35 +489,281 @@ class GlassrackRepository(
         return json.encodeToString(bundle)
     }
 
-    suspend fun importEncryptedBackup(bundleJson: String, passphrase: String) {
-        val bundle = json.decodeFromString<EncryptedBackupBundle>(bundleJson)
-        val plain = vault.decryptBackup(bundle, passphrase)
-        val payload = json.decodeFromString<GlassrackBackupPayload>(plain)
-        db.serverDao().upsertAll(payload.servers.map { it.toEntity() })
-        db.dashboardDao().upsertDashboards(
-            payload.dashboards.map { DashboardProfileEntity(it.id, it.title, it.sortOrder) },
+    /**
+     * Decrypts and validates a bundle without writing anything. The returned plan is the only
+     * input accepted by [applyEncryptedBackupRestore], so UI must show its preview and obtain
+     * explicit confirmation before apply. Unknown JSON keys remain tolerated for compatibility.
+     */
+    suspend fun previewEncryptedBackupRestore(bundleJson: String, passphrase: String): BackupRestorePlan {
+        val bundle = try {
+            json.decodeFromString<EncryptedBackupBundle>(bundleJson)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            throw BackupValidationException("Malformed backup envelope: expected an encrypted GRack bundle.")
+        }
+        if (bundle.formatVersion != 1) {
+            throw BackupValidationException("Unsupported encrypted backup format ${bundle.formatVersion}.")
+        }
+        val plain = try {
+            vault.decryptBackup(bundle, passphrase)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            throw BackupValidationException("Unable to decrypt backup. Check the passphrase and bundle integrity.")
+        }
+        val payload = try {
+            json.decodeFromString<GlassrackBackupPayload>(plain)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            throw BackupValidationException("Malformed backup payload: required fields are missing or invalid.")
+        }
+        validateBackupPayload(payload)
+
+        val currentServers = db.serverDao().getAllOnce()
+        val currentDashboards = db.dashboardDao().getDashboardsOnce()
+        val currentTiles = db.dashboardDao().getAllTilesOnce()
+        val currentSnippets = db.snippetDao().getAllOnce()
+        val currentRules = db.alertRuleDao().getAllOnce()
+        val currentKeys = db.sshKeyDao().getAllOnce()
+        val currentTunnels = db.tunnelDao().getAllOnce()
+        validateBackupReferences(
+            payload = payload,
+            serverIds = currentServers.mapTo(mutableSetOf()) { it.id },
+            dashboardIds = currentDashboards.mapTo(mutableSetOf()) { it.id },
+            keyIds = currentKeys.mapTo(mutableSetOf()) { it.id },
         )
-        db.dashboardDao().upsertTiles(payload.tiles.map { it.toEntity() })
-        db.snippetDao().upsertAll(payload.snippets.map { it.toEntity() })
-        db.alertRuleDao().upsertAll(payload.alertRules.map { it.toEntity() })
-        // v1 payloads have no tunnels; empty is the default, so both versions restore.
-        db.tunnelDao().upsertAll(
-            payload.tunnels.map { tunnel ->
-                TunnelEntity(
-                    id = tunnel.id,
-                    serverId = tunnel.serverId,
-                    label = tunnel.label,
-                    localPort = tunnel.localPort,
-                    remoteHost = tunnel.remoteHost,
-                    remotePort = tunnel.remotePort,
+        val currentPreferences = preferencesStore.current()
+        val conflicts = BackupRestoreConflictCounts(
+            servers = payload.servers.count { item -> currentServers.any { it.id == item.id } },
+            dashboards = payload.dashboards.count { item -> currentDashboards.any { it.id == item.id } },
+            tiles = payload.tiles.count { item -> currentTiles.any { it.id == item.id } },
+            snippets = payload.snippets.count { item -> currentSnippets.any { it.id == item.id } },
+            alertRules = payload.alertRules.count { item -> currentRules.any { it.id == item.id } },
+            sshKeyMetadata = payload.sshKeyMetadata.count { item -> currentKeys.any { it.id == item.id } },
+            tunnels = payload.tunnels.count { item -> currentTunnels.any { it.id == item.id } },
+        )
+        val preview = BackupRestorePreview(
+            payloadVersion = payload.version,
+            exportedAtEpochMs = payload.exportedAtEpochMs,
+            counts = BackupRestoreCounts(
+                servers = payload.servers.size,
+                dashboards = payload.dashboards.size,
+                tiles = payload.tiles.size,
+                snippets = payload.snippets.size,
+                alertRules = payload.alertRules.size,
+                sshKeyMetadata = payload.sshKeyMetadata.size,
+                tunnels = payload.tunnels.size,
+            ),
+            conflicts = conflicts,
+            preferencesChanged = payload.preferences != currentPreferences,
+            excludedMetricSamples = true,
+            excludedAuditHistory = true,
+            omittedPrivateKeys = payload.sshKeyMetadata.size,
+        )
+        return BackupRestorePlan(preview, payload, currentPreferences)
+    }
+
+    /**
+     * Applies exactly the validated snapshot that the user previewed. All Room writes share one
+     * transaction. DataStore cannot join that transaction, so preference replacement is attempted
+     * last inside the Room block: a preference-write failure rolls the Room writes back too.
+     */
+    suspend fun applyEncryptedBackupRestore(plan: BackupRestorePlan) {
+        validateBackupPayload(plan.payload)
+        val currentPreferences = preferencesStore.current()
+        if (currentPreferences != plan.preferencesAtPreview) {
+            throw BackupValidationException("Preferences changed after the preview. Preview the backup again.")
+        }
+        db.withWriteTransaction {
+            validateBackupReferences(
+                payload = plan.payload,
+                serverIds = db.serverDao().getAllOnce().mapTo(mutableSetOf()) { it.id },
+                dashboardIds = db.dashboardDao().getDashboardsOnce().mapTo(mutableSetOf()) { it.id },
+                keyIds = db.sshKeyDao().getAllOnce().mapTo(mutableSetOf()) { it.id },
+            )
+            val conflicts = currentConflictCounts(plan.payload)
+            if (conflicts != plan.preview.conflicts) {
+                throw BackupValidationException("Backed-up data changed after the preview. Preview the backup again.")
+            }
+            db.serverDao().upsertAll(plan.payload.servers.map { it.toEntity() })
+            db.dashboardDao().upsertDashboards(
+                plan.payload.dashboards.map { DashboardProfileEntity(it.id, it.title, it.sortOrder) },
+            )
+            db.dashboardDao().upsertTiles(plan.payload.tiles.map { it.toEntity() })
+            db.snippetDao().upsertAll(plan.payload.snippets.map { it.toEntity() })
+            db.alertRuleDao().upsertAll(plan.payload.alertRules.map { it.toEntity() })
+            // v1 payloads have no tunnels; empty is the default, so both versions restore.
+            db.tunnelDao().upsertAll(
+                plan.payload.tunnels.map { tunnel ->
+                    TunnelEntity(
+                        id = tunnel.id,
+                        serverId = tunnel.serverId,
+                        label = tunnel.label,
+                        localPort = tunnel.localPort,
+                        remoteHost = tunnel.remoteHost,
+                        remotePort = tunnel.remotePort,
+                    )
+                },
+            )
+            // Restore metadata/references only. Private keys and their passphrases never leave
+            // the source vault and must be imported again on a fresh device.
+            db.sshKeyDao().upsertAll(plan.payload.sshKeyMetadata.map { it.toEntity() })
+            preferencesStore.update { current ->
+                if (current != plan.preferencesAtPreview) {
+                    throw BackupValidationException("Preferences changed after the preview. Preview the backup again.")
+                }
+                plan.payload.preferences
+            }
+        }
+    }
+
+    private suspend fun currentConflictCounts(payload: GlassrackBackupPayload): BackupRestoreConflictCounts {
+        fun conflicts(incoming: List<String>, current: List<String>): Int =
+            incoming.count { id -> id in current }
+        return BackupRestoreConflictCounts(
+            servers = conflicts(payload.servers.map { it.id }, db.serverDao().getAllOnce().map { it.id }),
+            dashboards = conflicts(payload.dashboards.map { it.id }, db.dashboardDao().getDashboardsOnce().map { it.id }),
+            tiles = conflicts(payload.tiles.map { it.id }, db.dashboardDao().getAllTilesOnce().map { it.id }),
+            snippets = conflicts(payload.snippets.map { it.id }, db.snippetDao().getAllOnce().map { it.id }),
+            alertRules = conflicts(payload.alertRules.map { it.id }, db.alertRuleDao().getAllOnce().map { it.id }),
+            sshKeyMetadata = conflicts(payload.sshKeyMetadata.map { it.id }, db.sshKeyDao().getAllOnce().map { it.id }),
+            tunnels = conflicts(payload.tunnels.map { it.id }, db.tunnelDao().getAllOnce().map { it.id }),
+        )
+    }
+
+    private fun validateBackupPayload(payload: GlassrackBackupPayload) {
+        if (payload.version !in 1..GlassrackBackupPayload.BACKUP_FORMAT_VERSION) {
+            throw BackupValidationException("Unsupported backup payload version ${payload.version}.")
+        }
+        if (payload.exportedAtEpochMs < 0L) {
+            throw BackupValidationException("Backup export timestamp is invalid.")
+        }
+        payload.servers.forEach { server ->
+            if (server.id.isBlank() || server.name.isBlank() || server.primaryHost.isBlank() || server.username.isBlank()) {
+                throw BackupValidationException("A server is missing its ID, name, host, or username.")
+            }
+            if (server.port !in 1..65535 || server.pollIntervalSec !in 1..86_400) {
+                throw BackupValidationException("Server '${server.name}' has an invalid port or poll interval.")
+            }
+        }
+        payload.dashboards.forEach { dashboard ->
+            if (dashboard.id.isBlank() || dashboard.title.isBlank()) {
+                throw BackupValidationException("A dashboard is missing its ID or title.")
+            }
+        }
+        payload.tiles.forEach { tile ->
+            if (tile.id.isBlank() || tile.dashboardId.isBlank() || tile.spanX <= 0 || tile.spanY <= 0) {
+                throw BackupValidationException("A dashboard tile has an invalid ID, dashboard, or span.")
+            }
+        }
+        payload.snippets.forEach { snippet ->
+            if (snippet.id.isBlank() || snippet.name.isBlank() || snippet.commandTemplate.isBlank()) {
+                throw BackupValidationException("A runbook is missing its ID, name, or command.")
+            }
+            val schedule = parseScheduleSpec(snippet.scheduleSpec)
+            if (!snippet.scheduleSpec.isNullOrBlank() && schedule == null) {
+                throw BackupValidationException("Runbook '${snippet.name}' has an invalid schedule.")
+            }
+            if (schedule != null && snippet.requiresConfirmation) {
+                throw BackupValidationException(
+                    "Runbook '${snippet.name}' requires confirmation and cannot run unattended on a schedule.",
                 )
-            },
-        )
-        // Key metadata was exported but previously dropped on import; restore it so key
-        // references on restored servers stay resolvable. (Private key material itself
-        // never leaves the vault; it must be re-imported on a fresh device.)
-        db.sshKeyDao().upsertAll(payload.sshKeyMetadata.map { it.toEntity() })
-        preferencesStore.update { payload.preferences }
+            }
+        }
+        payload.alertRules.forEach { rule ->
+            if (rule.id.isBlank() || rule.name.isBlank() || !rule.threshold.isFinite()) {
+                throw BackupValidationException("An alert rule has an invalid ID, name, or threshold.")
+            }
+            val validThreshold = when (rule.metric) {
+                AlertMetric.CPU_PCT, AlertMetric.RAM_PCT, AlertMetric.DISK_PCT -> rule.threshold in 0f..100f
+                AlertMetric.TEMP_C -> rule.threshold in -100f..200f
+                AlertMetric.SERVER_OFFLINE -> rule.threshold in 1f..100f
+            }
+            if (!validThreshold) {
+                throw BackupValidationException("Alert rule '${rule.name}' has an out-of-range threshold.")
+            }
+        }
+        payload.sshKeyMetadata.forEach { key ->
+            if (key.id.isBlank() || key.alias.isBlank() || key.publicKeyOpenSsh.isBlank() ||
+                key.fingerprintSha256.isBlank() || key.privateKeyVaultRef.isBlank() || key.createdAtEpochMs < 0L
+            ) {
+                throw BackupValidationException("SSH key metadata is incomplete.")
+            }
+        }
+        payload.tunnels.forEach { tunnel ->
+            if (tunnel.id.isBlank() || tunnel.serverId.isBlank() || tunnel.label.isBlank() || tunnel.remoteHost.isBlank() ||
+                tunnel.localPort !in 1..65535 || tunnel.remotePort !in 1..65535
+            ) {
+                throw BackupValidationException("A port-forward tunnel has invalid fields.")
+            }
+        }
+        listOf(
+            "servers" to payload.servers.map { it.id },
+            "dashboards" to payload.dashboards.map { it.id },
+            "tiles" to payload.tiles.map { it.id },
+            "runbooks" to payload.snippets.map { it.id },
+            "alert rules" to payload.alertRules.map { it.id },
+            "SSH keys" to payload.sshKeyMetadata.map { it.id },
+            "tunnels" to payload.tunnels.map { it.id },
+        ).forEach { (label, ids) ->
+            if (ids.distinct().size != ids.size) {
+                throw BackupValidationException("Backup contains duplicate $label IDs.")
+            }
+        }
+        val prefs = payload.preferences
+        if (prefs.globalPollIntervalSec !in 1..86_400 || prefs.auditRetentionDays < 1 ||
+            !prefs.terminalAppearance.fontSizeSp.isFinite() || prefs.terminalAppearance.fontSizeSp !in 10f..20f ||
+            prefs.terminalAppearance.scrollbackLines !in 200..1000
+        ) {
+            throw BackupValidationException("Backup preferences contain out-of-range values.")
+        }
+    }
+
+    private fun validateBackupReferences(
+        payload: GlassrackBackupPayload,
+        serverIds: Set<String>,
+        dashboardIds: Set<String>,
+        keyIds: Set<String>,
+    ) {
+        val validServerIds = serverIds + payload.servers.map { it.id }
+        val validDashboardIds = dashboardIds + payload.dashboards.map { it.id }
+        val validKeyIds = keyIds + payload.sshKeyMetadata.map { it.id }
+        payload.servers.forEach { server ->
+            listOfNotNull(server.jumpHostServerId, server.wolRelayServerId).forEach { reference ->
+                if (reference.isNotBlank() && reference !in validServerIds) {
+                    throw BackupValidationException("Server '${server.name}' references a missing node.")
+                }
+            }
+            server.sshKeyId?.takeIf { it.isNotBlank() }?.let { reference ->
+                if (reference !in validKeyIds) {
+                    throw BackupValidationException("Server '${server.name}' references missing SSH key metadata.")
+                }
+            }
+        }
+        payload.tiles.forEach { tile ->
+            if (tile.dashboardId !in validDashboardIds) {
+                throw BackupValidationException("Tile '${tile.id}' references a missing dashboard.")
+            }
+            tile.serverId?.takeIf { it.isNotBlank() }?.let { reference ->
+                if (reference !in validServerIds) {
+                    throw BackupValidationException("Tile '${tile.id}' references a missing node.")
+                }
+            }
+        }
+        payload.alertRules.forEach { rule ->
+            rule.serverId?.takeIf { it.isNotBlank() }?.let { reference ->
+                if (reference !in validServerIds) {
+                    throw BackupValidationException("Alert rule '${rule.name}' references a missing node.")
+                }
+            }
+        }
+        payload.tunnels.forEach { tunnel ->
+            if (tunnel.serverId !in validServerIds) {
+                throw BackupValidationException("Tunnel '${tunnel.label}' references a missing node.")
+            }
+        }
     }
 
     fun startJob(

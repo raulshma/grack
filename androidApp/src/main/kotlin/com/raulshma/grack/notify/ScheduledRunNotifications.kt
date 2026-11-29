@@ -1,13 +1,9 @@
 package com.raulshma.grack.notify
 
-import android.Manifest
 import android.app.PendingIntent
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
-import androidx.core.content.ContextCompat
 import com.raulshma.grack.GlassrackApplication
 import com.raulshma.grack.MainActivity
 import com.raulshma.grack.core.ssh.AutoUpdateRunSummary
@@ -34,21 +30,19 @@ object AutoUpdateNotifier {
         post(context, summary)
     }
 
-    private fun canPost(context: Context): Boolean =
-        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
-            PackageManager.PERMISSION_GRANTED &&
-            NotificationManagerCompat.from(context).areNotificationsEnabled()
+    private fun canPost(context: Context): Boolean = SurfaceNotifications.canPost(context)
 
-    private fun deepLinkToAudit(context: Context, serverName: String): PendingIntent = PendingIntent.getActivity(
-        context,
-        serverName.hashCode(),
-        Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(MainActivity.EXTRA_DEST, "audit")
-            putExtra(MainActivity.EXTRA_QUERY, serverName)
-        },
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
+    private fun deepLinkToAudit(context: Context, serverId: String, serverName: String): PendingIntent =
+        NotificationIntents.pendingIntent(
+            context,
+            serverId.hashCode(),
+            NotificationIntents.main(
+                context = context,
+                destination = MainActivity.DEST_AUDIT,
+                serverId = serverId,
+                query = serverName,
+            ),
+        )
 
     private fun post(context: Context, summary: AutoUpdateRunSummary) {
         if (!canPost(context)) return
@@ -64,7 +58,7 @@ object AutoUpdateNotifier {
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setAutoCancel(true)
-            .setContentIntent(deepLinkToAudit(context, summary.serverName))
+            .setContentIntent(deepLinkToAudit(context, summary.serverId, summary.serverName))
         runCatching {
             NotificationManagerCompat.from(context).notify(notificationId(summary.serverId), builder.build())
         }

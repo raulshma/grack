@@ -22,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
@@ -36,6 +37,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,6 +49,10 @@ import com.raulshma.grack.core.designsystem.ExpressiveSectionHeader
 import com.raulshma.grack.core.designsystem.ExpressiveShapeBadge
 import com.raulshma.grack.core.designsystem.ExpressiveBadgeShape
 import com.raulshma.grack.core.designsystem.LocalGlassrackDesign
+import com.raulshma.grack.core.designsystem.OperationAction
+import com.raulshma.grack.core.designsystem.OperationFeedback
+import com.raulshma.grack.core.designsystem.OperationFeedbackBanner
+import com.raulshma.grack.core.designsystem.OperationFeedbackKind
 import com.raulshma.grack.core.designsystem.monoNumericStyle
 import com.raulshma.grack.core.model.ContainerInfo
 import com.raulshma.grack.core.model.ContainerUpdateStatus
@@ -239,6 +245,8 @@ fun UpdatesSheet(
     state: UpdatesUiState,
     onDismiss: () -> Unit,
     onScanNow: () -> Unit,
+    onRetryScan: (Server) -> Unit,
+    onViewAudit: (Server) -> Unit,
     onApplyOs: (Server) -> Unit,
     onUpdateStack: (Server, projectName: String, workingDir: String?, configFiles: String?) -> Unit,
     onPullContainer: (Server, ContainerInfo) -> Unit,
@@ -285,6 +293,8 @@ fun UpdatesSheet(
                             reachable = reachable,
                             busy = busy,
                             rebootRecommended = state.rebootRecommended[server.id] == true,
+                            onRetryScan = { onRetryScan(server) },
+                            onViewAudit = { onViewAudit(server) },
                             onApplyOs = { onApplyOs(server) },
                             onUpdateStack = { project, dir, files -> onUpdateStack(server, project, dir, files) },
                             onPullContainer = { container -> onPullContainer(server, container) },
@@ -294,18 +304,19 @@ fun UpdatesSheet(
             }
 
             state.statusBanner?.let { banner ->
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = banner,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(10.dp),
-                    )
-                }
+                val canRetry = !state.isScanning && state.statusKind in setOf(
+                    OperationFeedbackKind.RETRYABLE_FAILURE,
+                    OperationFeedbackKind.STALE,
+                )
+                OperationFeedbackBanner(
+                    feedback = OperationFeedback(
+                        kind = state.statusKind,
+                        message = banner,
+                        retry = state.statusRetryLabel?.let { label ->
+                            if (canRetry) OperationAction(label, onScanNow) else null
+                        },
+                    ),
+                )
             }
             Spacer(Modifier.height(12.dp))
         }
@@ -320,6 +331,8 @@ private fun NodeUpdatesSection(
     reachable: Boolean,
     busy: Boolean,
     rebootRecommended: Boolean,
+    onRetryScan: () -> Unit,
+    onViewAudit: () -> Unit,
     onApplyOs: () -> Unit,
     onUpdateStack: (project: String, workingDir: String?, configFiles: String?) -> Unit,
     onPullContainer: (ContainerInfo) -> Unit,
@@ -351,6 +364,27 @@ private fun NodeUpdatesSection(
                     style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FilledTonalButton(
+                    onClick = onRetryScan,
+                    enabled = !busy,
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Retry scan")
+                }
+                TextButton(onClick = onViewAudit, shape = RoundedCornerShape(999.dp)) {
+                    Icon(Icons.Rounded.History, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("View audit")
+                }
             }
 
             if (busy) {

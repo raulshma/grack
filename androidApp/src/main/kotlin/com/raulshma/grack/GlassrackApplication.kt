@@ -3,11 +3,6 @@ package com.raulshma.grack
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import androidx.work.Constraints
-import androidx.work.ExistingPeriodicWorkPolicy
-import androidx.work.NetworkType
-import androidx.work.PeriodicWorkRequestBuilder
-import androidx.work.WorkManager
 import com.raulshma.grack.di.initGlassrackKoin
 import com.raulshma.grack.core.database.AuditRetentionCoordinator
 import com.raulshma.grack.core.database.GlassrackRepository
@@ -20,18 +15,16 @@ import com.raulshma.grack.widget.grackAndroidModule
 import com.raulshma.grack.worker.TelemetryRefreshWorker
 import com.raulshma.grack.worker.WorkScheduler
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
-import java.util.concurrent.TimeUnit
 
 class GlassrackApplication : Application(), KoinComponent {
-    private val coordinatorScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val coordinatorScope: CoroutineScope by inject()
 
     private val controller: HomelabController by inject()
     private val repository: GlassrackRepository by inject()
+    private val workScheduler: WorkScheduler by inject()
 
     override fun onCreate() {
         super.onCreate()
@@ -40,8 +33,8 @@ class GlassrackApplication : Application(), KoinComponent {
             modules(grackAndroidModule)
         }
         createNotificationChannels()
-        // Placeholder until the preferences flow re-enqueues with the right constraint.
-        scheduleBackgroundPolling(pauseOnMetered = false)
+        // Placeholder until the preferences flow immediately supplies the current constraints.
+        scheduleBackgroundPolling(pauseOnMetered = false, globalPollIntervalSec = 900)
         startAlertNotifications()
         startPollingHygiene()
         startAuditRetentionPruning()
@@ -63,7 +56,7 @@ class GlassrackApplication : Application(), KoinComponent {
             controller = controller,
             preferences = repository.preferences,
             scope = coordinatorScope,
-            onMeteredPrefChanged = ::scheduleBackgroundPolling,
+            onBackgroundPolicyChanged = ::scheduleBackgroundPolling,
         ).start()
     }
 
@@ -78,11 +71,7 @@ class GlassrackApplication : Application(), KoinComponent {
 
     /** Phase 4: reconcile WorkManager schedules from the snippets and servers flows. */
     private fun startScheduledRuns() {
-        WorkScheduler(
-            context = this,
-            scope = coordinatorScope,
-            repository = repository,
-        ).start()
+        workScheduler.start()
     }
 
     private fun createNotificationChannels() {
@@ -115,20 +104,8 @@ class GlassrackApplication : Application(), KoinComponent {
      * must not run on metered networks, so the constraint tightens to UNMETERED.
      * UPDATE swaps the specification without cancelling the current cycle.
      */
-    private fun scheduleBackgroundPolling(pauseOnMetered: Boolean) {
-        val request = PeriodicWorkRequestBuilder<TelemetryRefreshWorker>(15, TimeUnit.MINUTES)
-            .setConstraints(
-                Constraints.Builder()
-                    .setRequiredNetworkType(if (pauseOnMetered) NetworkType.UNMETERED else NetworkType.CONNECTED)
-                    .setRequiresBatteryNotLow(true)
-                    .build(),
-            )
-            .build()
-        WorkManager.getInstance(this).enqueueUniquePeriodicWork(
-            WORK_TELEMETRY_POLL,
-            ExistingPeriodicWorkPolicy.UPDATE,
-            request,
-        )
+    private fun scheduleBackgroundPolling(pauseOnMetered: Boolean, globalPollIntervalSec: Int) {
+        TelemetryRefreshWorker.schedulePeriodic(this, pauseOnMetered, globalPollIntervalSec)
     }
 
     companion object {

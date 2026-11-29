@@ -2,7 +2,10 @@ package com.raulshma.grack.feature.settings
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.raulshma.grack.core.database.BackupRestorePlan
+import com.raulshma.grack.core.database.BackupRestorePreview
 import com.raulshma.grack.core.database.GlassrackRepository
+import com.raulshma.grack.core.database.PreferencesReadIssue
 import com.raulshma.grack.core.model.AlertMetric
 import com.raulshma.grack.core.model.AlertRule
 import com.raulshma.grack.core.model.AuditCategory
@@ -26,6 +29,11 @@ import com.raulshma.grack.core.model.validateSnippetSchedule
 import com.raulshma.grack.core.security.NotificationGate
 import com.raulshma.grack.core.security.SshKeyGenerator
 import com.raulshma.grack.core.ssh.HomelabController
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -42,7 +50,33 @@ data class SettingsUiState(
     val servers: List<Server> = emptyList(),
     val statusMessage: String? = null,
     val notificationsEnabled: Boolean = true,
+    val preferencesReadIssue: PreferencesReadIssue? = null,
+    val pendingBroadcastSnippet: Snippet? = null,
+    val backupPreview: BackupRestorePreview? = null,
+    val backupBusy: Boolean = false,
 )
+
+/** Shared by the editor and ViewModel; invalid text never falls back to a default threshold. */
+internal fun alertThresholdError(metric: AlertMetric, thresholdRaw: String): String? {
+    val threshold = thresholdRaw.trim().toFloatOrNull()
+        ?: return "Enter a finite numeric threshold."
+    if (!threshold.isFinite()) return "Enter a finite numeric threshold."
+    return when (metric) {
+        AlertMetric.CPU_PCT, AlertMetric.RAM_PCT, AlertMetric.DISK_PCT ->
+            if (threshold in 0f..100f) null else "Percentage thresholds must be between 0% and 100%."
+        AlertMetric.TEMP_C ->
+            if (threshold in -100f..200f) null else "Temperature thresholds must be between -100°C and 200°C."
+        AlertMetric.SERVER_OFFLINE ->
+            if (threshold in 1f..100f) null
+            else "Offline thresholds must be a positive count no greater than 100."
+    }
+}
+
+internal fun alertThresholdHint(metric: AlertMetric): String = when (metric) {
+    AlertMetric.CPU_PCT, AlertMetric.RAM_PCT, AlertMetric.DISK_PCT -> "0–100%"
+    AlertMetric.TEMP_C -> "-100–200°C"
+    AlertMetric.SERVER_OFFLINE -> "1–100; the current engine alerts after 3 failed polls"
+}
 
 class SettingsViewModel(
     private val repository: GlassrackRepository,
@@ -52,6 +86,11 @@ class SettingsViewModel(
 
     private val _message = MutableStateFlow<String?>(null)
     private val _notificationsEnabled = MutableStateFlow(notificationGate.areNotificationsEnabled())
+    private val _pendingBroadcastSnippet = MutableStateFlow<Snippet?>(null)
+    private var restorePlan: BackupRestorePlan? = null
+    private val _backupPreview = MutableStateFlow<BackupRestorePreview?>(null)
+    private val _backupBusy = MutableStateFlow(false)
+    private var preferencesRecoveryJob: Job? = null
 
     val uiState: StateFlow<SettingsUiState> = combine(
         repository.preferences,
@@ -61,6 +100,10 @@ class SettingsViewModel(
         repository.servers,
         _message,
         _notificationsEnabled,
+        repository.preferencesReadIssue,
+        _pendingBroadcastSnippet,
+        _backupPreview,
+        _backupBusy,
     ) { arr ->
         @Suppress("UNCHECKED_CAST")
         SettingsUiState(
@@ -71,11 +114,30 @@ class SettingsViewModel(
             servers = arr[4] as List<Server>,
             statusMessage = arr[5] as String?,
             notificationsEnabled = arr[6] as Boolean,
+            preferencesReadIssue = arr[7] as PreferencesReadIssue?,
+            pendingBroadcastSnippet = arr[8] as Snippet?,
+            backupPreview = arr[9] as BackupRestorePreview?,
+            backupBusy = arr[10] as Boolean,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SettingsUiState())
 
     fun updatePreferences(transform: (UserPreferences) -> UserPreferences) {
         viewModelScope.launch { repository.updatePreferences(transform) }
+    }
+
+    /** Coalesces repeated taps and becomes a no-op once the damaged data has been repaired. */
+    fun recoverPreferencesWithDefaults() {
+        if (preferencesRecoveryJob?.isActive == true || repository.preferencesReadIssue.value == null) return
+        preferencesRecoveryJob = viewModelScope.launch {
+            try {
+                repository.recoverPreferencesWithDefaults()
+                _message.value = "Damaged settings were reset to defaults"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
+                _message.value = "Could not reset settings: ${err.message ?: "unknown error"}"
+            }
+        }
     }
 
     /** Re-reads the OS notification permission, e.g. after returning from system settings. */
@@ -123,7 +185,16 @@ class SettingsViewModel(
     }
 
     fun deleteSshKey(id: String) {
-        viewModelScope.launch { repository.deleteSshKey(id) }
+        viewModelScope.launch {
+            try {
+                repository.deleteSshKey(id)
+                _message.value = "SSH key deleted"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
+                _message.value = "Could not delete SSH key: ${err.message ?: "unknown error"}"
+            }
+        }
     }
 
     /**
@@ -139,47 +210,135 @@ class SettingsViewModel(
         }
     }
 
-    fun saveSnippet(name: String, template: String, tagsCsv: String, requiresConfirm: Boolean) {
-        if (name.isBlank() || template.isBlank()) return
+    fun saveSnippet(
+        name: String,
+        template: String,
+        tagsCsv: String,
+        requiresConfirm: Boolean,
+        snippetId: String? = null,
+    ) {
+        if (name.isBlank() || template.isBlank()) {
+            _message.value = "Runbook name and command are required"
+            return
+        }
+        val existing = snippetId?.let { id -> uiState.value.snippets.firstOrNull { it.id == id } }
+        if (snippetId != null && existing == null) {
+            _message.value = "Runbook no longer exists; reload Settings and try again"
+            return
+        }
+        if (existing != null && !existing.requiresConfirmation && requiresConfirm &&
+            parseScheduleSpec(existing.scheduleSpec) != null
+        ) {
+            _message.value = "Remove this runbook's schedule before enabling confirmation. Scheduled runs cannot be gated."
+            return
+        }
         viewModelScope.launch {
-            val tags = tagsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-            repository.upsertSnippet(
-                Snippet(
+            try {
+                val tags = tagsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                val snippet = existing?.copy(
+                    name = name.trim(),
+                    commandTemplate = template.trim(),
+                    targetTags = tags,
+                    requiresConfirmation = requiresConfirm,
+                ) ?: Snippet(
                     id = "snip-${Random.nextInt(10000, 99999)}",
                     name = name.trim(),
                     commandTemplate = template.trim(),
                     targetTags = tags,
                     requiresConfirmation = requiresConfirm,
                     sortOrder = uiState.value.snippets.size,
-                ),
-            )
+                )
+                repository.upsertSnippet(snippet)
+                _message.value = if (existing == null) "Runbook '${snippet.name}' saved" else "Runbook '${snippet.name}' updated"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
+                _message.value = "Could not save runbook: ${err.message ?: "unknown error"}"
+            }
         }
     }
 
+    /**
+     * Starts a manual broadcast. A confirmation-requiring runbook only exposes a pending
+     * request here; no SSH call is made until [confirmBroadcastSnippet] after the UI gate.
+     */
     fun broadcastSnippet(snippet: Snippet) {
         if (uiState.value.preferences.safeReadOnlyMode) {
             _message.value = "Blocked: Safe Read-Only Mode active"
             return
         }
+        if (snippetTargetServers(uiState.value.servers, snippet.targetTags).isEmpty()) {
+            _message.value = "No nodes match '${snippet.name}'"
+            return
+        }
+        if (snippet.requiresConfirmation) {
+            _pendingBroadcastSnippet.value = snippet
+            return
+        }
+        executeBroadcast(snippet)
+    }
+
+    fun confirmBroadcastSnippet() {
+        val snippet = _pendingBroadcastSnippet.value ?: return
+        _pendingBroadcastSnippet.value = null
+        executeBroadcast(snippet)
+    }
+
+    fun dismissBroadcastConfirmation() {
+        _pendingBroadcastSnippet.value = null
+    }
+
+    private fun executeBroadcast(snippet: Snippet) {
+        if (uiState.value.preferences.safeReadOnlyMode) {
+            _message.value = "Blocked: Safe Read-Only Mode active"
+            return
+        }
         viewModelScope.launch {
-            val targets = snippetTargetServers(uiState.value.servers, snippet.targetTags)
-            targets.forEach { srv ->
-                launch {
-                    controller.executeAuditedAction(
-                        server = srv,
-                        category = AuditCategory.SSH,
-                        actionTitle = "Broadcast: ${snippet.name}",
-                        command = snippet.commandTemplate,
-                        streaming = true,
-                    )
+            try {
+                val targets = snippetTargetServers(uiState.value.servers, snippet.targetTags)
+                if (targets.isEmpty()) {
+                    _message.value = "No nodes match '${snippet.name}'"
+                    return@launch
                 }
+                val results = coroutineScope {
+                    targets.map { srv ->
+                        async {
+                            controller.executeAuditedAction(
+                                server = srv,
+                                category = AuditCategory.SSH,
+                                actionTitle = "Broadcast: ${snippet.name}",
+                                command = snippet.commandTemplate,
+                                streaming = true,
+                            )
+                        }
+                    }.awaitAll()
+                }
+                val succeeded = results.count { it.exitCode == 0 }
+                val failed = results.size - succeeded
+                _message.value = if (failed == 0) {
+                    "Broadcast '${snippet.name}' succeeded on $succeeded/${results.size} node(s)"
+                } else {
+                    "Broadcast '${snippet.name}': $succeeded succeeded, $failed failed. See audit history."
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
+                _message.value = "Broadcast '${snippet.name}' failed: ${err.message ?: "unknown error"}"
             }
-            _message.value = "Broadcast '${snippet.name}' to ${targets.size} node(s)"
         }
     }
 
     fun deleteSnippet(id: String) {
-        viewModelScope.launch { repository.deleteSnippet(id) }
+        viewModelScope.launch {
+            try {
+                repository.deleteSnippet(id)
+                _message.value = "Runbook deleted"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
+                _message.value = "Could not delete runbook: ${err.message ?: "unknown error"}"
+            }
+        }
     }
 
     /**
@@ -211,40 +370,123 @@ class SettingsViewModel(
         }
     }
 
-    fun addAlertRule(name: String, metric: AlertMetric, threshold: Float) {
+    fun addAlertRule(name: String, metric: AlertMetric, thresholdRaw: String) {
+        val error = alertThresholdError(metric, thresholdRaw)
+        if (error != null) {
+            _message.value = error
+            return
+        }
+        val threshold = thresholdRaw.trim().toFloat() // validated above; never a fallback value
         viewModelScope.launch {
-            repository.upsertAlertRule(
-                AlertRule(
-                    id = "rule-${Random.nextInt(10000, 99999)}",
-                    name = name.ifBlank { "${metric.name} > ${threshold.toInt()}" },
-                    metric = metric,
-                    threshold = threshold,
-                    enabled = true,
-                ),
-            )
+            try {
+                repository.upsertAlertRule(
+                    AlertRule(
+                        id = "rule-${Random.nextInt(10000, 99999)}",
+                        name = name.ifBlank { "${metric.name.replace('_', ' ')} ≥ $threshold" },
+                        metric = metric,
+                        threshold = threshold,
+                        enabled = true,
+                    ),
+                )
+                _message.value = "Alert rule saved"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
+                _message.value = "Could not save alert rule: ${err.message ?: "unknown error"}"
+            }
         }
     }
 
     fun toggleAlertRule(rule: AlertRule) {
-        viewModelScope.launch { repository.upsertAlertRule(rule.copy(enabled = !rule.enabled)) }
+        viewModelScope.launch {
+            try {
+                repository.upsertAlertRule(rule.copy(enabled = !rule.enabled))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
+                _message.value = "Could not update alert rule: ${err.message ?: "unknown error"}"
+            }
+        }
     }
 
     fun deleteAlertRule(id: String) {
-        viewModelScope.launch { repository.deleteAlertRule(id) }
+        viewModelScope.launch {
+            try {
+                repository.deleteAlertRule(id)
+                _message.value = "Alert rule deleted"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
+                _message.value = "Could not delete alert rule: ${err.message ?: "unknown error"}"
+            }
+        }
     }
 
     suspend fun exportEncryptedBackup(passphrase: String): String {
         return repository.exportEncryptedBackup(passphrase, currentTimeEpochMs())
     }
 
-    fun importEncryptedBackup(bundleJson: String, passphrase: String) {
+    /** Decrypts and validates only. No write occurs until [applyBackupRestore]. */
+    fun previewBackupRestore(bundleJson: String, passphrase: String) {
+        clearBackupPreview()
         viewModelScope.launch {
-            runCatching {
-                repository.importEncryptedBackup(bundleJson, passphrase)
-                _message.value = "Encrypted backup restored successfully"
-            }.onFailure { err ->
-                _message.value = "Restore failed: ${err.message}"
+            _backupBusy.value = true
+            try {
+                val plan = repository.previewEncryptedBackupRestore(bundleJson, passphrase)
+                restorePlan = plan
+                _backupPreview.value = plan.preview
+                _message.value = "Backup decrypted and validated. Review the restore summary before applying."
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
+                restorePlan = null
+                _backupPreview.value = null
+                _message.value = "Restore preview failed: ${err.message ?: "malformed or unreadable backup"}"
+            } finally {
+                _backupBusy.value = false
             }
+        }
+    }
+
+    /** Called only by the explicit confirmation button after [previewBackupRestore]. */
+    fun applyBackupRestore() {
+        val plan = restorePlan
+        if (plan == null || _backupBusy.value) {
+            _message.value = if (plan == null) "Preview a valid backup before restoring" else null
+            return
+        }
+        viewModelScope.launch {
+            _backupBusy.value = true
+            try {
+                repository.applyEncryptedBackupRestore(plan)
+                val preview = plan.preview
+                restorePlan = null
+                _backupPreview.value = null
+                _message.value = buildString {
+                    append("Backup restored: ${preview.counts.total} record(s) merged/upserted")
+                    append(" (${preview.conflicts.total} matching ID(s) replaced). ")
+                    append("Preferences replaced. Metric samples and audit history were excluded; ")
+                    append("${preview.omittedPrivateKeys} private key(s) omitted.")
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
+                // Always discard the plan after an apply failure so the user must review a
+                // fresh preview; validation failures occur before writes and preference-write
+                // failures roll the Room transaction back.
+                restorePlan = null
+                _backupPreview.value = null
+                _message.value = "Restore failed: ${err.message ?: "unknown error"}"
+            } finally {
+                _backupBusy.value = false
+            }
+        }
+    }
+
+    fun clearBackupPreview() {
+        if (!_backupBusy.value) {
+            restorePlan = null
+            _backupPreview.value = null
         }
     }
 
@@ -282,6 +524,11 @@ class SettingsViewModel(
     /** Phase 7: attach (or create) a tmux session when an interactive shell opens. */
     fun setTmuxAutoAttach(enabled: Boolean) = updatePreferences {
         it.copy(tmuxAutoAttach = enabled)
+    }
+
+    /** Terminal command history is memory-only; recording is controlled by the existing manager. */
+    fun setRecordTerminalCommands(enabled: Boolean) = updatePreferences {
+        it.copy(recordTerminalCommands = enabled)
     }
 
     companion object {

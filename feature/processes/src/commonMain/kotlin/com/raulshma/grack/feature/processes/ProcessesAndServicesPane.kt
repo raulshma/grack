@@ -44,6 +44,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -54,6 +55,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -100,6 +103,12 @@ fun ProcessesPane(
     var selectedProc by remember { mutableStateOf<ProcessInfo?>(null) }
 
     LaunchedEffect(server.id) { viewModel.loadProcesses(server) }
+    DisposableEffect(viewModel) {
+        onDispose {
+            viewModel.cancelPendingActions()
+            viewModel.closeJournal()
+        }
+    }
 
     val filtered = remember(state.processes, state.query, state.sort) {
         val q = state.query.trim().lowercase()
@@ -172,7 +181,7 @@ fun ProcessesPane(
         }
 
         ProcessFeedbackBanner(
-            message = state.message,
+            feedback = state.feedback,
             onDismiss = viewModel::clearMessage,
         )
 
@@ -191,13 +200,18 @@ fun ProcessesPane(
                     .padding(16.dp),
             ) {
                 val hasQuery = state.query.isNotBlank()
+                val unavailable = !hasQuery && state.feedback?.refreshFailed == true
                 ExpressiveEmptyState(
                     icon = Icons.Rounded.Memory,
-                    title = if (hasQuery) "No Matching Processes" else "No Processes Loaded",
-                    description = if (hasQuery) {
-                        "No running processes match '${state.query.trim()}'."
-                    } else {
-                        "Active process telemetry from ${server.name} will appear here."
+                    title = when {
+                        hasQuery -> "No Matching Processes"
+                        unavailable -> "Processes unavailable"
+                        else -> "No Processes Loaded"
+                    },
+                    description = when {
+                        hasQuery -> "No running processes match '${state.query.trim()}'."
+                        unavailable -> "The last refresh did not complete. Retry to load process telemetry."
+                        else -> "Active process telemetry from ${server.name} will appear here."
                     },
                     actionLabel = if (hasQuery) "Clear Search" else "Refresh",
                     onAction = {
@@ -307,13 +321,13 @@ fun ProcessesPane(
         }
     }
 
-    state.pendingSignal?.let { (proc, signal) ->
+    state.pendingConfirmation?.let { pending ->
         ActionSafetyDialog(
-            title = "Send ${signal.signalName} to PID ${proc.pid}?",
-            description = "Command: ${proc.command}\nThis action may terminate or suspend the running process.",
+            title = pending.dialogTitle,
+            description = pending.dialogDescription,
             confirmationLevel = prefs.destructiveConfirmation,
-            onConfirm = { viewModel.confirmSignal(server) },
-            onDismiss = viewModel::dismissSignal,
+            onConfirm = viewModel::confirmPendingConfirmation,
+            onDismiss = viewModel::dismissPendingConfirmation,
         )
     }
 }
@@ -419,6 +433,12 @@ fun ServicesAndCronPane(
     var searchQuery by remember { mutableStateOf("") }
 
     LaunchedEffect(server.id) { viewModel.loadServicesAndCron(server) }
+    DisposableEffect(viewModel) {
+        onDispose {
+            viewModel.cancelPendingActions()
+            viewModel.closeJournal()
+        }
+    }
 
     val filteredUnits = remember(state.units, searchQuery) {
         val q = searchQuery.trim().lowercase()
@@ -477,7 +497,7 @@ fun ServicesAndCronPane(
         }
 
         ProcessFeedbackBanner(
-            message = state.message,
+            feedback = state.feedback,
             onDismiss = viewModel::clearMessage,
         )
 
@@ -496,13 +516,18 @@ fun ServicesAndCronPane(
                     .padding(16.dp),
             ) {
                 val hasQuery = searchQuery.isNotBlank()
+                val unavailable = !hasQuery && state.feedback?.refreshFailed == true
                 ExpressiveEmptyState(
                     icon = Icons.Rounded.SettingsApplications,
-                    title = if (hasQuery) "No Matching Services or Crons" else "No Units or Cron Jobs",
-                    description = if (hasQuery) {
-                        "No systemd units or cron entries match '${searchQuery.trim()}'."
-                    } else {
-                        "Systemd units and scheduled cron jobs discovered on ${server.name} will appear here."
+                    title = when {
+                        hasQuery -> "No Matching Services or Crons"
+                        unavailable -> "Services unavailable"
+                        else -> "No Units or Cron Jobs"
+                    },
+                    description = when {
+                        hasQuery -> "No systemd units or cron entries match '${searchQuery.trim()}'."
+                        unavailable -> "The last refresh did not complete. Retry to load services and cron jobs."
+                        else -> "Systemd units and scheduled cron jobs discovered on ${server.name} will appear here."
                     },
                     actionLabel = if (hasQuery) "Clear Search" else "Refresh",
                     onAction = {
@@ -627,6 +652,14 @@ fun ServicesAndCronPane(
                     }
                 }
 
+                if (state.isJournalLoading) {
+                    LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                ProcessFeedbackBanner(
+                    feedback = state.journalFeedback,
+                    onDismiss = viewModel::clearJournalFeedback,
+                )
+
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     shape = RoundedCornerShape(20.dp),
@@ -647,14 +680,13 @@ fun ServicesAndCronPane(
         }
     }
 
-    state.pendingServiceVerb?.let { (unit, verb) ->
+    state.pendingConfirmation?.let { pending ->
         ActionSafetyDialog(
-            title = "${verb.replaceFirstChar { it.uppercase() }} ${unit.name}?",
-            description = "Runs 'systemctl $verb ${unit.name}' on ${server.name}. " +
-                "Stopping or restarting a unit interrupts its service until it comes back.",
+            title = pending.dialogTitle,
+            description = pending.dialogDescription,
             confirmationLevel = prefs.destructiveConfirmation,
-            onConfirm = { viewModel.confirmServiceVerb(server) },
-            onDismiss = viewModel::dismissServiceVerb,
+            onConfirm = viewModel::confirmPendingConfirmation,
+            onDismiss = viewModel::dismissPendingConfirmation,
         )
     }
 }
@@ -854,31 +886,47 @@ private fun CronGroupedRow(
 
 @Composable
 private fun ProcessFeedbackBanner(
-    message: String?,
+    feedback: OperationFeedback?,
     onDismiss: () -> Unit,
 ) {
-    AnimatedVisibility(visible = message != null) {
+    AnimatedVisibility(visible = feedback != null) {
+        val current = feedback ?: return@AnimatedVisibility
+        val design = LocalGlassrackDesign.current
+        val containerColor = when (current.outcome) {
+            OperationOutcome.SUCCESS -> design.statusOkContainer
+            OperationOutcome.BLOCKED, OperationOutcome.CANCELLED,
+            OperationOutcome.TIMED_OUT, OperationOutcome.RETRYABLE_FAILURE -> design.statusWarnContainer
+            OperationOutcome.TERMINAL_FAILURE -> design.statusFaultContainer
+        }
+        val contentColor = when (current.outcome) {
+            OperationOutcome.SUCCESS -> design.onStatusOkContainer
+            OperationOutcome.BLOCKED, OperationOutcome.CANCELLED,
+            OperationOutcome.TIMED_OUT, OperationOutcome.RETRYABLE_FAILURE -> design.onStatusWarnContainer
+            OperationOutcome.TERMINAL_FAILURE -> design.onStatusFaultContainer
+        }
         ExpressiveCard(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-            tonalContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                .padding(horizontal = 16.dp, vertical = 4.dp)
+                .semantics { liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite },
+            tonalContainerColor = containerColor,
             shape = RoundedCornerShape(18.dp),
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = message.orEmpty(),
+                    text = current.message,
                     style = MaterialTheme.typography.bodySmall,
+                    color = contentColor,
                     modifier = Modifier.weight(1f),
                 )
-                TextButton(onClick = onDismiss) {
-                    Text("Dismiss")
+                if (current.onRetry != null) {
+                    TextButton(onClick = current.onRetry) { Text("Retry") }
                 }
+                TextButton(onClick = onDismiss) { Text("Dismiss") }
             }
         }
     }

@@ -20,6 +20,12 @@ import okio.Path.Companion.toPath
 
 /** Scriptable [SshSessionClient] fake; hermetic, no sockets are opened. */
 internal class FakeSshSessionClient : SshSessionClient {
+    override val capabilities = SshPlatformCapabilities(
+        liveSsh = true,
+        interactiveShell = true,
+        sftp = true,
+        portForwarding = true,
+    )
 
     data class ExecRequest(
         val server: Server,

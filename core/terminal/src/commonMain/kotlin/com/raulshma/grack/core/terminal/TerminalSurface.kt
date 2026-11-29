@@ -37,6 +37,8 @@ expect class TerminalController(shellSession: SshShellSession, appearance: Termi
      * now on and keyboard input is written to it.
      */
     fun reattach(shellSession: SshShellSession)
+    /** Re-applies the last rendered PTY size without rebuilding the emulator. */
+    fun reconcileDimensions(cols: Int, rows: Int)
     fun clearScreen()
     fun updateAppearance(appearance: TerminalAppearance)
     fun close()

@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeveloperBoard
 import androidx.compose.material.icons.rounded.Dns
@@ -56,6 +57,7 @@ import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -74,6 +76,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -82,13 +85,20 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.backhandler.BackHandler
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -139,6 +149,7 @@ import io.github.vinceglb.filekit.dialogs.compose.rememberFileSaverLauncher
 import org.koin.compose.viewmodel.koinViewModel
 import kotlin.random.Random
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun ServersScreen(
     selectedServerId: String?,
@@ -153,19 +164,40 @@ fun ServersScreen(
     viewModel: ServersViewModel = koinViewModel(),
 ) {
     val state by viewModel.uiState.collectAsState()
-    var showAddEditWizard by remember { mutableStateOf<Server?>(null) }
-    var isNewWizard by remember { mutableStateOf(false) }
+    // Only the editor identity is saved. Plaintext credentials and pending consent stay in
+    // ordinary memory inside AddEditServerSheet; non-secret fields use their own saveable keys.
+    var editorServerId by rememberSaveable { mutableStateOf<String?>(null) }
+    var isNewWizard by rememberSaveable { mutableStateOf(false) }
+    val showAddEditWizard = remember(
+        editorServerId,
+        isNewWizard,
+        state.servers,
+        state.preferences.globalPollIntervalSec,
+    ) {
+        val id = editorServerId ?: return@remember null
+        if (isNewWizard) {
+            Server(
+                id = id,
+                name = "",
+                primaryHost = "",
+                pollIntervalSec = state.preferences.globalPollIntervalSec,
+            )
+        } else {
+            state.servers.firstOrNull { it.server.id == id }?.server
+        }
+    }
+    fun openNewEditor() {
+        editorServerId = "srv-${Random.nextInt(10000, 99999)}"
+        isNewWizard = true
+    }
+
+    // App lock/background must not leave remote file plaintext in memory. The credential
+    // sheet also clears its local password states when it leaves composition.
+    ObserveAppBackground(onBackground = viewModel::clearSensitiveEditorDrafts)
 
     LaunchedEffect(initialOpenAddSheet) {
         if (initialOpenAddSheet) {
-            isNewWizard = true
-            showAddEditWizard = Server(
-                id = "srv-${Random.nextInt(10000, 99999)}",
-                name = "",
-                primaryHost = "",
-                // New nodes default to the global poll interval preference.
-                pollIntervalSec = state.preferences.globalPollIntervalSec,
-            )
+            openNewEditor()
             onConsumedOpenAddSheet()
         }
     }
@@ -192,20 +224,11 @@ fun ServersScreen(
                         onSearch = viewModel::setSearch,
                         onTag = viewModel::setSelectedTag,
                         onSelect = onSelectServer,
-                        onAddClick = {
-                            isNewWizard = true
-                            showAddEditWizard = Server(
-                                id = "srv-${Random.nextInt(10000, 99999)}",
-                                name = "",
-                                primaryHost = "",
-                                pollIntervalSec = state.preferences.globalPollIntervalSec,
-                            )
-                        },
+                        onAddClick = ::openNewEditor,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
                 val activeRuntime = state.servers.firstOrNull { it.server.id == selectedServerId }
-                    ?: state.servers.firstOrNull()
                 if (activeRuntime != null) {
                     ServerDetailPane(
                         runtime = activeRuntime,
@@ -213,8 +236,8 @@ fun ServersScreen(
                         showBack = false,
                         onBack = {},
                         onEdit = {
+                            editorServerId = activeRuntime.server.id
                             isNewWizard = false
-                            showAddEditWizard = activeRuntime.server
                         },
                         onDelete = {
                             viewModel.deleteServer(activeRuntime.server.id)
@@ -236,15 +259,7 @@ fun ServersScreen(
                             title = "Select or Add a Node",
                             description = "Choose a server from the inventory or onboard a new SSH host to inspect live telemetry.",
                             actionLabel = "Onboard SSH Node",
-                            onAction = {
-                                isNewWizard = true
-                                showAddEditWizard = Server(
-                                    id = "srv-${Random.nextInt(10000, 99999)}",
-                                    name = "",
-                                    primaryHost = "",
-                                    pollIntervalSec = state.preferences.globalPollIntervalSec,
-                                )
-                            },
+                            onAction = ::openNewEditor,
                         )
                     }
                 }
@@ -258,15 +273,7 @@ fun ServersScreen(
                     onSearch = viewModel::setSearch,
                     onTag = viewModel::setSelectedTag,
                     onSelect = onSelectServer,
-                    onAddClick = {
-                        isNewWizard = true
-                        showAddEditWizard = Server(
-                            id = "srv-${Random.nextInt(10000, 99999)}",
-                            name = "",
-                            primaryHost = "",
-                            pollIntervalSec = state.preferences.globalPollIntervalSec,
-                        )
-                    },
+                    onAddClick = ::openNewEditor,
                     modifier = Modifier.fillMaxSize(),
                 )
             } else {
@@ -276,8 +283,8 @@ fun ServersScreen(
                     showBack = true,
                     onBack = { onSelectServer(null) },
                     onEdit = {
+                        editorServerId = activeRuntime.server.id
                         isNewWizard = false
-                        showAddEditWizard = activeRuntime.server
                     },
                     onDelete = {
                         viewModel.deleteServer(activeRuntime.server.id)
@@ -300,14 +307,14 @@ fun ServersScreen(
             allServers = state.servers.map { it.server },
             sshKeys = state.sshKeys,
             sudoSecretServerIds = state.sudoSecretServerIds,
-            testStatus = state.testStatusMessage,
-            isTesting = state.isTestingConnection,
+            testStatus = state.serverStatusMessages[draft.id],
+            isTesting = draft.id in state.testingServerIds,
             onTest = { srv, pw -> viewModel.testConnection(srv, pw, trustFirst = false) },
-            onSave = { srv, secrets ->
-                viewModel.saveServer(srv, secrets)
-                showAddEditWizard = null
+            onSave = { srv, secrets, onResult -> viewModel.saveServer(srv, secrets, onResult) },
+            onDismiss = {
+                editorServerId = null
+                isNewWizard = false
             },
-            onDismiss = { showAddEditWizard = null },
         )
     }
 
@@ -634,7 +641,7 @@ private fun ServerDetailPane(
 ) {
     val design = LocalGlassrackDesign.current
     val server = runtime.server
-    var selectedTab by remember(server.id) { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable(server.id) { mutableIntStateOf(0) }
     val tabs = listOf("Overview", "Containers", "Processes", "Services", "Net & Files")
     var confirmPowerAction by remember { mutableStateOf<Boolean?>(null) }
     var confirmDeleteNode by remember { mutableStateOf(false) }
@@ -783,8 +790,9 @@ private fun ServerDetailPane(
 
         // Hero feedback (Phase 1C item 4): Wake/Poll/Reboot results land in the shared
         // status message; surface them here so they are not only visible in the edit sheet.
-        AnimatedVisibility(visible = allState.testStatusMessage != null) {
-            allState.testStatusMessage?.let { msg ->
+        val serverMessage = allState.serverStatusMessages[server.id]
+        AnimatedVisibility(visible = serverMessage != null) {
+            serverMessage?.let { msg ->
                 val isFailed = msg.startsWith("Failed", ignoreCase = true) ||
                     msg.startsWith("WoL error", ignoreCase = true) ||
                     msg.startsWith("Poll failed", ignoreCase = true) ||
@@ -815,7 +823,7 @@ private fun ServerDetailPane(
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.weight(1f),
                         )
-                        TextButton(onClick = viewModel::clearMessage) {
+                        TextButton(onClick = { viewModel.clearMessage(server.id) }) {
                             Text("OK")
                         }
                     }
@@ -1608,7 +1616,7 @@ private fun MetricPillBadge(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class, ExperimentalComposeUiApi::class)
 @Composable
 private fun NetworkAndFilesTab(
     server: Server,
@@ -1617,18 +1625,34 @@ private fun NetworkAndFilesTab(
     prefs: UserPreferences,
     viewModel: ServersViewModel,
 ) {
-    val netFiles by viewModel.netFilesState.collectAsState()
+    val networkFilesStates by viewModel.networkFilesStates.collectAsState()
+    val emptyNetFiles = remember(server.id) { NetworkAndFilesState(serverId = server.id) }
+    val netFiles = networkFilesStates[server.id] ?: emptyNetFiles
     val design = LocalGlassrackDesign.current
+    val clipboard = LocalClipboardManager.current
     // Add-Tunnel dialog state: null = closed; a draft (possibly prefilled by "Forward this",
     // Phase 8) opens the dialog with its values.
-    var tunnelDraft by remember { mutableStateOf<TunnelDraft?>(null) }
-    var pendingDeleteTunnel by remember { mutableStateOf<PortForwardTunnel?>(null) }
+    var tunnelDraft by remember(server.id) { mutableStateOf<TunnelDraft?>(null) }
+    var pendingDeleteTunnel by remember(server.id) { mutableStateOf<PortForwardTunnel?>(null) }
 
     // Phase 6 binary transfers: the entry queued for the FileKit saver, plus the launchers.
-    var pendingDownloadEntry by remember { mutableStateOf<RemoteFileEntry?>(null) }
+    var pendingDownloadEntry by remember(server.id) { mutableStateOf<RemoteFileEntry?>(null) }
+    var fileSearch by remember(server.id) { mutableStateOf("") }
+    var fileSort by remember(server.id) { mutableStateOf(RemoteFileSort.NAME) }
+    var sortExpanded by remember { mutableStateOf(false) }
+    var pathInput by remember(server.id) { mutableStateOf(netFiles.currentPath) }
+    var pathError by remember(server.id) { mutableStateOf(false) }
+    var showDiscardFile by remember(server.id) { mutableStateOf(false) }
+    val shownFiles = remember(netFiles.files, fileSearch, fileSort) {
+        filterAndSortRemoteFiles(netFiles.files, fileSearch, fileSort)
+    }
 
     LaunchedEffect(server.id) {
         viewModel.loadNetworkAndFiles(server, "/")
+    }
+    LaunchedEffect(server.id, netFiles.currentPath) {
+        pathInput = netFiles.currentPath
+        pathError = false
     }
 
     val saverLauncher = rememberFileSaverLauncher(
@@ -1670,7 +1694,7 @@ private fun NetworkAndFilesTab(
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.weight(1f),
                         )
-                        TextButton(onClick = viewModel::clearMessage) {
+                        TextButton(onClick = { viewModel.clearMessage(server.id) }) {
                             Text("OK")
                         }
                     }
@@ -1693,7 +1717,7 @@ private fun NetworkAndFilesTab(
                                 storageUnit = prefs.storageUnit,
                                 count = netFiles.activeTransfers.size,
                                 index = index,
-                                onCancel = { viewModel.cancelFileTransfer(transfer.id) },
+                                onCancel = { viewModel.cancelFileTransfer(server.id, transfer.id) },
                             )
                         }
                     }
@@ -1713,7 +1737,8 @@ private fun NetworkAndFilesTab(
                 if (tunnels.isEmpty()) {
                     ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                         Text(
-                            text = "Forward remote admin UIs (e.g. 8096, 8123, 8006) securely over SSH.",
+                            text = "Forward remote admin UIs (e.g. 8096, 8123, 8006) securely over SSH. " +
+                                TUNNELS_ARE_DEFINITIONS_ONLY,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -1731,24 +1756,22 @@ private fun NetworkAndFilesTab(
                     ExpressiveGroupedCard {
                         tunnels.forEachIndexed { index, tun ->
                             val active = tun.id in activeTunnelIds
+                            val tunnelState = netFiles.tunnelStates[tun.id] ?: TunnelRuntimeState()
+                            val busy = tunnelState.operation != null
                             ExpressiveGroupedItem(
                                 index = index,
                                 count = tunnels.size,
-                                containerColor = if (active) {
-                                    MaterialTheme.colorScheme.primaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceContainerLow
+                                containerColor = when {
+                                    tunnelState.lastError != null -> MaterialTheme.colorScheme.errorContainer
+                                    active -> MaterialTheme.colorScheme.primaryContainer
+                                    else -> MaterialTheme.colorScheme.surfaceContainerLow
                                 },
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        modifier = Modifier.weight(1f),
                                     ) {
                                         ExpressiveIconTile(
                                             icon = Icons.Rounded.Router,
@@ -1760,24 +1783,73 @@ private fun NetworkAndFilesTab(
                                             size = 36.dp,
                                             iconSize = 18.dp,
                                         )
-                                        Column {
+                                        Column(modifier = Modifier.weight(1f)) {
                                             Text(
                                                 text = tun.label,
                                                 style = MaterialTheme.typography.titleSmall,
                                                 fontWeight = FontWeight.SemiBold,
                                             )
                                             Text(
-                                                text = "localhost:${tun.localPort} -> ${tun.remoteHost}:${tun.remotePort}",
+                                                text = "localhost:${tun.localPort} -> " +
+                                                    formatSocketEndpoint(tun.remoteHost, tun.remotePort),
                                                 style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
                                         }
+                                        IconButton(
+                                            enabled = !busy,
+                                            onClick = {
+                                                val endpoint = "localhost:${tun.localPort}"
+                                                clipboard.setText(AnnotatedString(endpoint))
+                                                viewModel.setNetworkFilesMessage(server.id, "Copied $endpoint")
+                                            },
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.ContentCopy,
+                                                contentDescription = "Copy local endpoint for ${tun.label}",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                        Switch(
+                                            checked = active,
+                                            enabled = !busy,
+                                            onCheckedChange = { viewModel.toggleTunnel(tun, server) },
+                                        )
+                                    }
+                                    Text(
+                                        text = when {
+                                            tunnelState.operation == TunnelOperation.OPENING -> "Starting tunnel…"
+                                            tunnelState.operation == TunnelOperation.CLOSING -> "Stopping tunnel…"
+                                            active -> "Active · localhost:${tunnelState.boundLocalPort ?: tun.localPort}"
+                                            else -> "Stopped · saved definition only"
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (active) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                    )
+                                    tunnelState.lastError?.let { error ->
+                                        Text(
+                                            text = error,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                        )
+                                        TextButton(
+                                            enabled = !busy,
+                                            onClick = { viewModel.toggleTunnel(tun, server) },
+                                        ) {
+                                            Text(if (active) "Retry close" else "Retry")
+                                        }
                                     }
                                     Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End,
                                     ) {
                                         IconButton(
+                                            enabled = !busy,
                                             onClick = {
                                                 if (requiresConfirmation(actionIsDestructive = true, prefs = prefs)) {
                                                     pendingDeleteTunnel = tun
@@ -1793,14 +1865,51 @@ private fun NetworkAndFilesTab(
                                                 modifier = Modifier.size(18.dp),
                                             )
                                         }
-                                        Switch(
-                                            checked = active,
-                                            onCheckedChange = { viewModel.toggleTunnel(tun, server) },
-                                        )
                                     }
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // Network loads independently of the file explorer and has its own retry state.
+        item(key = "network-load-state") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                ExpressiveSectionHeader(
+                    title = "Network Details",
+                    actionLabel = "Refresh",
+                    onAction = { viewModel.loadNetwork(server) },
+                )
+                if (netFiles.networkLoad.isLoading) {
+                    LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Text(
+                        text = if (netFiles.networkLoad.hasLoaded) "Refreshing network details…" else "Loading network details…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                netFiles.networkLoad.error?.let { error ->
+                    ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.errorContainer) {
+                        Text(
+                            text = "Could not load network details: $error",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        TextButton(onClick = { viewModel.loadNetwork(server) }) { Text("Retry network") }
+                    }
+                }
+                if (netFiles.networkLoad.hasLoaded && !netFiles.networkLoad.isLoading &&
+                    netFiles.networkLoad.error == null && netFiles.interfaces.isEmpty() && netFiles.ports.isEmpty()
+                ) {
+                    ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+                        Text(
+                            text = "No network interfaces or listening ports were returned.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
             }
@@ -1934,51 +2043,216 @@ private fun NetworkAndFilesTab(
         }
 
         // Remote File Explorer
-        item {
+        item(key = "remote-file-explorer") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 ExpressiveSectionHeader(
                     title = "Remote File Explorer",
                     count = netFiles.files.size,
-                    actionLabel = if (netFiles.currentPath != "/") "Parent Dir" else null,
-                    onAction = {
-                        val parent = netFiles.currentPath.substringBeforeLast('/').ifEmpty { "/" }
-                        viewModel.loadNetworkAndFiles(server, parent)
-                    },
                 )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        enabled = netFiles.currentPath != "/" && !netFiles.filesLoad.isLoading,
+                        onClick = { viewModel.loadFiles(server, parentRemotePath(netFiles.currentPath)) },
+                    ) { Text("Parent Dir") }
+                    TextButton(
+                        enabled = !netFiles.filesLoad.isLoading,
+                        onClick = { viewModel.loadFiles(server, netFiles.currentPath) },
+                    ) { Text("Refresh") }
+                }
+
                 ExpressiveCard(
                     tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                     shape = RoundedCornerShape(18.dp),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Path",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            remotePathBreadcrumbs(netFiles.currentPath).forEach { crumb ->
+                                TextButton(
+                                    enabled = crumb.path != netFiles.currentPath && !netFiles.filesLoad.isLoading,
+                                    onClick = { viewModel.loadFiles(server, crumb.path) },
+                                ) { Text(crumb.label) }
+                            }
+                        }
+                    }
+                }
+
+                val enteredPath = normalizeRemotePath(pathInput)
+                OutlinedTextField(
+                    value = pathInput,
+                    onValueChange = {
+                        pathInput = it
+                        pathError = false
+                    },
+                    label = { Text("Absolute Remote Path") },
+                    placeholder = { Text("/var/lib/docker") },
+                    singleLine = true,
+                    isError = pathError,
+                    supportingText = if (pathError) {
+                        { Text("Enter an absolute path beginning with /") }
+                    } else null,
+                    modifier = Modifier.fillMaxWidth().testTag("remote-path-input"),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                ) {
+                    FilledTonalButton(
+                        enabled = enteredPath != null && !netFiles.filesLoad.isLoading,
+                        onClick = {
+                            if (enteredPath == null) pathError = true else viewModel.loadFiles(server, enteredPath)
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                    ) { Text("Go") }
+                    FilledTonalButton(
+                        enabled = !prefs.safeReadOnlyMode,
+                        onClick = pickerLauncher::launch,
+                        shape = RoundedCornerShape(999.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Upload File Here")
+                    }
+                }
+                if (prefs.safeReadOnlyMode) {
                     Text(
-                        text = netFiles.currentPath,
-                        style = MaterialTheme.typography.labelLarge.merge(design.monoNumericStyle),
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        text = "Uploads and editor saves are blocked by Safe Read-Only Mode.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.error,
                     )
                 }
 
-                FilledTonalButton(
-                    onClick = pickerLauncher::launch,
-                    shape = RoundedCornerShape(999.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                ) {
-                    Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Upload File Here")
+                if (netFiles.openedFileLoading) {
+                    LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Text(
+                        text = "Opening remote file…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
 
-                if (netFiles.files.isNotEmpty()) {
-                    ExpressiveGroupedCard {
-                        netFiles.files.forEachIndexed { index, entry ->
+                if (netFiles.filesLoad.isLoading) {
+                    LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Text(
+                        text = if (netFiles.filesLoad.hasLoaded) "Refreshing ${netFiles.currentPath}…" else "Loading ${netFiles.currentPath}…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                netFiles.filesLoad.error?.let { error ->
+                    val permissionDenied = isRemoteFilePermissionError(error)
+                    ExpressiveCard(
+                        tonalContainerColor = if (permissionDenied) {
+                            MaterialTheme.colorScheme.errorContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerLow
+                        },
+                    ) {
+                        Text(
+                            text = if (permissionDenied) {
+                                "Permission denied while listing ${netFiles.currentPath}. Check ${server.username}'s " +
+                                    "access or sudo credentials in Edit Node; directory reads are not silently elevated."
+                            } else {
+                                "Could not list ${netFiles.currentPath}: $error"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (permissionDenied) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        TextButton(onClick = { viewModel.loadFiles(server, netFiles.currentPath) }) {
+                            Text("Retry files")
+                        }
+                    }
+                }
+
+                if (!netFiles.filesLoad.isLoading && netFiles.filesLoad.error == null && netFiles.files.isNotEmpty()) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        ExpressiveSearchField(
+                            query = fileSearch,
+                            onQueryChange = { fileSearch = it },
+                            placeholder = "Search this folder",
+                            modifier = Modifier.weight(1f),
+                        )
+                        Box {
+                            FilledTonalButton(
+                                onClick = { sortExpanded = true },
+                                shape = RoundedCornerShape(999.dp),
+                            ) { Text(fileSort.label) }
+                            DropdownMenu(
+                                expanded = sortExpanded,
+                                onDismissRequest = { sortExpanded = false },
+                            ) {
+                                RemoteFileSort.entries.forEach { option ->
+                                    DropdownMenuItem(
+                                        text = { Text("Sort: ${option.label}") },
+                                        onClick = {
+                                            fileSort = option
+                                            sortExpanded = false
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                when {
+                    !netFiles.filesLoad.hasLoaded && !netFiles.filesLoad.isLoading && netFiles.filesLoad.error == null -> {
+                        ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+                            Text(
+                                text = "Choose a remote directory to browse.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    netFiles.filesLoad.hasLoaded && !netFiles.filesLoad.isLoading &&
+                        netFiles.filesLoad.error == null && netFiles.files.isEmpty() -> {
+                        ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+                            Text(
+                                text = "This folder is empty.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    netFiles.files.isNotEmpty() && shownFiles.isEmpty() -> {
+                        ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+                            Text(
+                                text = "No files match your search.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            TextButton(onClick = { fileSearch = "" }) { Text("Clear search") }
+                        }
+                    }
+                    shownFiles.isNotEmpty() -> ExpressiveGroupedCard {
+                        shownFiles.forEachIndexed { index, entry ->
                             ExpressiveGroupedItem(
                                 index = index,
-                                count = netFiles.files.size,
+                                count = shownFiles.size,
                                 containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                                 onClick = {
                                     if (entry.isDirectory) {
-                                        viewModel.loadNetworkAndFiles(server, entry.fullPath)
+                                        viewModel.loadFiles(server, entry.fullPath)
                                     } else {
                                         viewModel.openRemoteFile(server, entry.fullPath)
                                     }
@@ -2061,7 +2335,17 @@ private fun NetworkAndFilesTab(
     }
 
     netFiles.openedFilePath?.let { path ->
-        ModalBottomSheet(onDismissRequest = viewModel::closeRemoteFile) {
+        val fileDirty = netFiles.openedFileDraft != netFiles.openedFileOriginal
+        fun requestCloseFile() {
+            if (netFiles.isSavingFile) return
+            if (fileDirty) showDiscardFile = true else viewModel.closeRemoteFile(server.id)
+        }
+        fun discardAndCloseFile() {
+            showDiscardFile = false
+            viewModel.closeRemoteFile(server.id)
+        }
+        BackHandler(enabled = !netFiles.isSavingFile) { requestCloseFile() }
+        ModalBottomSheet(onDismissRequest = { requestCloseFile() }) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2086,20 +2370,30 @@ private fun NetworkAndFilesTab(
                 }
                 OutlinedTextField(
                     value = netFiles.openedFileDraft,
-                    onValueChange = viewModel::updateFileDraft,
+                    onValueChange = { viewModel.updateFileDraft(server.id, it) },
+                    enabled = !netFiles.isSavingFile,
+                    isError = netFiles.openedFileError != null,
+                    supportingText = netFiles.openedFileError?.let { error -> { Text(error) } },
                     modifier = Modifier.fillMaxWidth().height(280.dp),
                     textStyle = MaterialTheme.typography.bodySmall.merge(design.monoNumericStyle),
                     shape = RoundedCornerShape(18.dp),
                 )
+                if (netFiles.isSavingFile) {
+                    LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Text("Saving with backup…", style = MaterialTheme.typography.bodySmall)
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 ) {
-                    TextButton(onClick = viewModel::closeRemoteFile) {
+                    TextButton(
+                        enabled = !netFiles.isSavingFile,
+                        onClick = { requestCloseFile() },
+                    ) {
                         Text("Cancel")
                     }
                     Button(
-                        enabled = !prefs.safeReadOnlyMode,
+                        enabled = !prefs.safeReadOnlyMode && !netFiles.isSavingFile,
                         onClick = { viewModel.saveRemoteFile(server) },
                         shape = RoundedCornerShape(999.dp),
                     ) {
@@ -2108,6 +2402,28 @@ private fun NetworkAndFilesTab(
                 }
                 Spacer(Modifier.height(12.dp))
             }
+        }
+        if (showDiscardFile) {
+            AlertDialog(
+                onDismissRequest = { showDiscardFile = false },
+                icon = {
+                    Icon(
+                        Icons.Rounded.Delete,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                    )
+                },
+                title = { Text("Discard file changes?") },
+                text = { Text("The edited remote file has not been saved. Closing it will discard this draft.") },
+                confirmButton = {
+                    TextButton(onClick = { discardAndCloseFile() }) {
+                        Text("Discard changes", color = MaterialTheme.colorScheme.error)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showDiscardFile = false }) { Text("Keep editing") }
+                },
+            )
         }
     }
 
@@ -2211,7 +2527,7 @@ private fun NetworkAndFilesTab(
     netFiles.pendingTransferConfirmation?.let { pending ->
         val direction = pending.direction
         AlertDialog(
-            onDismissRequest = viewModel::dismissPendingTransfer,
+            onDismissRequest = { viewModel.dismissPendingTransfer(server.id) },
             shape = RoundedCornerShape(28.dp),
             title = {
                 Text(
@@ -2241,13 +2557,13 @@ private fun NetworkAndFilesTab(
             confirmButton = {
                 Button(
                     shape = RoundedCornerShape(999.dp),
-                    onClick = viewModel::confirmPendingTransfer,
+                    onClick = { viewModel.confirmPendingTransfer(server.id) },
                 ) {
                     Text(if (direction == FileTransferDirection.DOWNLOAD) "Download Anyway" else "Upload Anyway")
                 }
             },
             dismissButton = {
-                TextButton(onClick = viewModel::dismissPendingTransfer) {
+                TextButton(onClick = { viewModel.dismissPendingTransfer(server.id) }) {
                     Text("Cancel")
                 }
             },
@@ -2366,9 +2682,13 @@ private fun TransferPill(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+private val authTypeSaver = Saver<AuthType, String>(save = { it.name }, restore = { AuthType.valueOf(it) })
+private val sudoAuthSaver = Saver<SudoAuth, String>(save = { it.name }, restore = { SudoAuth.valueOf(it) })
+private val updatePolicySaver = Saver<UpdatePolicy, String>(save = { it.name }, restore = { UpdatePolicy.valueOf(it) })
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class, ExperimentalComposeUiApi::class)
 @Composable
-private fun AddEditServerSheet(
+internal fun AddEditServerSheet(
     initial: Server,
     isNew: Boolean,
     allServers: List<Server>,
@@ -2377,35 +2697,38 @@ private fun AddEditServerSheet(
     testStatus: String?,
     isTesting: Boolean,
     onTest: (Server, String?) -> Unit,
-    onSave: (Server, ServerSecretEdits) -> Unit,
+    onSave: (Server, ServerSecretEdits, (Result<Unit>) -> Unit) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var name by remember { mutableStateOf(initial.name) }
-    var groupTag by remember { mutableStateOf(initial.groupTag) }
-    var tagsCsv by remember { mutableStateOf(initial.tags.joinToString(", ")) }
-    var primaryHost by remember { mutableStateOf(initial.primaryHost) }
-    var fallbackHost by remember { mutableStateOf(initial.fallbackHost) }
-    var portText by remember { mutableStateOf(initial.port.toString()) }
-    var username by remember { mutableStateOf(initial.username) }
-    var authType by remember {
+    var name by rememberSaveable(initial.id) { mutableStateOf(initial.name) }
+    var groupTag by rememberSaveable(initial.id) { mutableStateOf(initial.groupTag) }
+    var tagsCsv by rememberSaveable(initial.id) { mutableStateOf(initial.tags.joinToString(", ")) }
+    var primaryHost by rememberSaveable(initial.id) { mutableStateOf(initial.primaryHost) }
+    var fallbackHost by rememberSaveable(initial.id) { mutableStateOf(initial.fallbackHost) }
+    var portText by rememberSaveable(initial.id) { mutableStateOf(initial.port.toString()) }
+    var username by rememberSaveable(initial.id) { mutableStateOf(initial.username) }
+    var authType by rememberSaveable(initial.id, stateSaver = authTypeSaver) {
         mutableStateOf(if (initial.authType == AuthType.INTERACTIVE) AuthType.PASSWORD else initial.authType)
     }
-    var selectedKeyId by remember { mutableStateOf(initial.sshKeyId ?: sshKeys.firstOrNull()?.id) }
+    var selectedKeyId by rememberSaveable(initial.id) { mutableStateOf(initial.sshKeyId) }
+    // Credentials, clear-secret commands, and pending consent are never saveable.
     var password by remember { mutableStateOf("") }
     var clearSavedPassword by remember { mutableStateOf(false) }
-    var sudoAuth by remember { mutableStateOf(initial.sudoAuth) }
+    var sudoAuth by rememberSaveable(initial.id, stateSaver = sudoAuthSaver) { mutableStateOf(initial.sudoAuth) }
     var sudoPassword by remember { mutableStateOf("") }
     var clearSudoPassword by remember { mutableStateOf(false) }
     // Phase 4 AUTO update consent: flipping to AUTO always requires the hold pill,
     // regardless of the global destructiveConfirmation level — enabling it IS the consent.
-    var updatePolicyDraft by remember { mutableStateOf(initial.updatePolicy) }
-    var updateOsDraft by remember { mutableStateOf(initial.updateOs) }
-    var updateContainersDraft by remember { mutableStateOf(initial.updateContainers) }
+    var updatePolicyDraft by rememberSaveable(initial.id, stateSaver = updatePolicySaver) {
+        mutableStateOf(initial.updatePolicy)
+    }
+    var updateOsDraft by rememberSaveable(initial.id) { mutableStateOf(initial.updateOs) }
+    var updateContainersDraft by rememberSaveable(initial.id) { mutableStateOf(initial.updateContainers) }
     var pendingAutoConsent by remember { mutableStateOf(false) }
-    var macAddress by remember { mutableStateOf(initial.macAddress) }
-    var jumpHostId by remember { mutableStateOf(initial.jumpHostServerId) }
-    var pollInterval by remember { mutableStateOf(initial.pollIntervalSec.toString()) }
-    var notes by remember { mutableStateOf(initial.notes) }
+    var macAddress by rememberSaveable(initial.id) { mutableStateOf(initial.macAddress) }
+    var jumpHostId by rememberSaveable(initial.id) { mutableStateOf(initial.jumpHostServerId) }
+    var pollInterval by rememberSaveable(initial.id) { mutableStateOf(initial.pollIntervalSec.toString()) }
+    var notes by rememberSaveable(initial.id) { mutableStateOf(initial.notes) }
 
     val hasStoredPassword = !isNew && initial.authType == AuthType.PASSWORD && initial.credentialVaultId != null
     // Dedicated sudo secret existence comes from the vault-backed set, since the model
@@ -2414,28 +2737,74 @@ private fun AddEditServerSheet(
         initial.sudoAuth == SudoAuth.SEPARATE_PASSWORD &&
         initial.id in sudoSecretServerIds
 
-    fun buildServer(): Server = initial.copy(
-        name = name.trim().ifBlank { primaryHost.trim() },
-        groupTag = groupTag.trim().ifBlank { "Homelab" },
-        tags = tagsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
-        primaryHost = primaryHost.trim(),
-        fallbackHost = fallbackHost.trim(),
-        port = portText.toIntOrNull() ?: 22,
-        username = username.trim().ifBlank { "root" },
+    var saving by remember { mutableStateOf(false) }
+    var saveError by remember { mutableStateOf<String?>(null) }
+    var showDiscard by remember { mutableStateOf(false) }
+
+    fun currentDraft() = ServerEditorDraft(
+        name = name,
+        groupTag = groupTag,
+        tagsCsv = tagsCsv,
+        primaryHost = primaryHost,
+        fallbackHost = fallbackHost,
+        portText = portText,
+        username = username,
         authType = authType,
-        sshKeyId = if (authType == AuthType.KEY) selectedKeyId else null,
-        macAddress = macAddress.trim(),
-        jumpHostServerId = jumpHostId,
-        // A cleared field keeps the node's current interval (or the global default for new nodes).
-        pollIntervalSec = (pollInterval.toIntOrNull() ?: initial.pollIntervalSec).coerceIn(2, 300),
-        notes = notes.trim(),
+        selectedKeyId = selectedKeyId,
+        password = password,
+        clearLoginPassword = clearSavedPassword,
         sudoAuth = sudoAuth,
+        sudoPassword = sudoPassword,
+        clearSudoPassword = clearSudoPassword,
         updatePolicy = updatePolicyDraft,
         updateOs = updateOsDraft,
         updateContainers = updateContainersDraft,
+        autoConsentPending = pendingAutoConsent,
+        macAddress = macAddress,
+        jumpHostId = jumpHostId,
+        pollInterval = pollInterval,
+        notes = notes,
     )
+    val draft = currentDraft()
+    val validation = validateServerEditorDraft(draft, sshKeys, hasStoredPassword, hasStoredSudoPassword)
+    val validatedServer = buildValidatedServer(initial, draft, validation)
+    val dirty = isServerEditorDirty(initial, draft)
+    fun errorFor(field: ServerEditorField): String? = validation.errors[field]
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    fun clearPlaintextDrafts() {
+        password = ""
+        sudoPassword = ""
+        clearSavedPassword = false
+        clearSudoPassword = false
+    }
+    fun requestDismiss() {
+        if (saving) return
+        if (dirty) showDiscard = true else {
+            clearPlaintextDrafts()
+            onDismiss()
+        }
+    }
+    fun discardAndClose() {
+        clearPlaintextDrafts()
+        showDiscard = false
+        onDismiss()
+    }
+
+    // Keep shell Back ordered after the local dirty-draft decision. Material's sheet handles
+    // the same request, and this explicit handler also covers hosts without sheet Back support.
+    BackHandler(enabled = !saving) { requestDismiss() }
+
+    // Background/lock is a privacy boundary, not a dirty-form prompt: drop plaintext and
+    // close immediately. Rotation does not trigger ON_STOP and follows normal Compose state.
+    ObserveAppBackground {
+        clearPlaintextDrafts()
+        onDismiss()
+    }
+    DisposableEffect(Unit) {
+        onDispose { clearPlaintextDrafts() }
+    }
+
+    ModalBottomSheet(onDismissRequest = { if (!saving) requestDismiss() }) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2463,37 +2832,54 @@ private fun AddEditServerSheet(
                         label = { Text("Node Name") },
                         placeholder = { Text("e.g. rpi5-core.lan") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !saving,
+                        modifier = Modifier.fillMaxWidth().testTag("server-editor-name"),
                     )
+                    val primaryHostError = errorFor(ServerEditorField.PRIMARY_HOST)
                     OutlinedTextField(
                         value = primaryHost,
                         onValueChange = { primaryHost = it },
                         label = { Text("Primary LAN Host / IP") },
+                        isError = primaryHostError != null,
+                        supportingText = primaryHostError?.let { { Text(it) } },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !saving,
+                        modifier = Modifier.fillMaxWidth().testTag("server-editor-host"),
                     )
+                    val fallbackHostError = errorFor(ServerEditorField.FALLBACK_HOST)
                     OutlinedTextField(
                         value = fallbackHost,
                         onValueChange = { fallbackHost = it },
                         label = { Text("Fallback Tailscale / DDNS Host (optional)") },
+                        isError = fallbackHostError != null,
+                        supportingText = fallbackHostError?.let { { Text(it) } },
                         singleLine = true,
+                        enabled = !saving,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val usernameError = errorFor(ServerEditorField.USERNAME)
                         OutlinedTextField(
                             value = username,
                             onValueChange = { username = it },
                             label = { Text("SSH User") },
+                            isError = usernameError != null,
+                            supportingText = usernameError?.let { { Text(it) } },
                             singleLine = true,
-                            modifier = Modifier.weight(1f),
+                            enabled = !saving,
+                            modifier = Modifier.weight(1f).testTag("server-editor-username"),
                         )
+                        val portError = errorFor(ServerEditorField.PORT)
                         OutlinedTextField(
                             value = portText,
                             onValueChange = { portText = it },
                             label = { Text("Port") },
+                            isError = portError != null,
+                            supportingText = portError?.let { { Text(it) } },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             singleLine = true,
-                            modifier = Modifier.width(104.dp),
+                            enabled = !saving,
+                            modifier = Modifier.width(132.dp).testTag("server-editor-port"),
                         )
                     }
                     OutlinedTextField(
@@ -2501,6 +2887,7 @@ private fun AddEditServerSheet(
                         onValueChange = { groupTag = it },
                         label = { Text("Rack Group / Tag") },
                         singleLine = true,
+                        enabled = !saving,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
@@ -2515,6 +2902,7 @@ private fun AddEditServerSheet(
                             )
                         },
                         singleLine = true,
+                        enabled = !saving,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -2530,9 +2918,15 @@ private fun AddEditServerSheet(
                 ExpressiveSegmentedPillGroup(
                     options = listOf(AuthType.KEY, AuthType.PASSWORD),
                     selected = authType,
-                    onSelected = { authType = it },
+                    onSelected = { if (!saving) authType = it },
                     label = { if (it == AuthType.KEY) "SSH Key" else "Password" },
                 )
+                errorFor(ServerEditorField.AUTHENTICATION)?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+                errorFor(ServerEditorField.SSH_KEY)?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
                 Spacer(Modifier.height(10.dp))
                 if (authType == AuthType.KEY) {
                     if (sshKeys.isEmpty()) {
@@ -2549,7 +2943,8 @@ private fun AddEditServerSheet(
                             sshKeys.forEach { k ->
                                 val selected = selectedKeyId == k.id
                                 Surface(
-                                    onClick = { selectedKeyId = k.id },
+                                    onClick = { if (!saving) selectedKeyId = k.id },
+                                    enabled = !saving,
                                     shape = RoundedCornerShape(999.dp),
                                     color = if (selected) {
                                         MaterialTheme.colorScheme.primary
@@ -2575,6 +2970,7 @@ private fun AddEditServerSheet(
                         }
                     }
                 } else {
+                    val passwordError = errorFor(ServerEditorField.LOGIN_PASSWORD)
                     OutlinedTextField(
                         value = password,
                         onValueChange = {
@@ -2590,16 +2986,22 @@ private fun AddEditServerSheet(
                                 },
                             )
                         },
+                        isError = passwordError != null,
+                        supportingText = passwordError?.let { { Text(it) } },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !saving,
+                        modifier = Modifier.fillMaxWidth().testTag("server-editor-password"),
                     )
                     if (hasStoredPassword) {
                         TextButton(
                             onClick = {
-                                clearSavedPassword = !clearSavedPassword
-                                if (clearSavedPassword) password = ""
+                                if (!saving) {
+                                    clearSavedPassword = !clearSavedPassword
+                                    if (clearSavedPassword) password = ""
+                                }
                             },
+                            enabled = !saving,
                         ) {
                             Text(
                                 if (clearSavedPassword) {
@@ -2624,10 +3026,12 @@ private fun AddEditServerSheet(
                     options = listOf(SudoAuth.NONE, SudoAuth.LOGIN_PASSWORD, SudoAuth.SEPARATE_PASSWORD),
                     selected = sudoAuth,
                     onSelected = { selected ->
-                        sudoAuth = selected
-                        if (selected != SudoAuth.SEPARATE_PASSWORD) {
-                            sudoPassword = ""
-                            clearSudoPassword = false
+                        if (!saving) {
+                            sudoAuth = selected
+                            if (selected != SudoAuth.SEPARATE_PASSWORD) {
+                                sudoPassword = ""
+                                clearSudoPassword = false
+                            }
                         }
                     },
                     label = {
@@ -2638,6 +3042,9 @@ private fun AddEditServerSheet(
                         }
                     },
                 )
+                errorFor(ServerEditorField.SUDO_AUTH)?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
                 Spacer(Modifier.height(8.dp))
                 when (sudoAuth) {
                     SudoAuth.NONE -> Text(
@@ -2659,6 +3066,7 @@ private fun AddEditServerSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     SudoAuth.SEPARATE_PASSWORD -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val sudoPasswordError = errorFor(ServerEditorField.SUDO_PASSWORD)
                         OutlinedTextField(
                             value = sudoPassword,
                             onValueChange = {
@@ -2674,9 +3082,12 @@ private fun AddEditServerSheet(
                                     },
                                 )
                             },
+                            isError = sudoPasswordError != null,
+                            supportingText = sudoPasswordError?.let { { Text(it) } },
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !saving,
+                            modifier = Modifier.fillMaxWidth().testTag("server-editor-sudo-password"),
                         )
                         Text(
                             // sudo authenticates the invoking user: on stock Debian/Mint/Pi OS
@@ -2690,9 +3101,12 @@ private fun AddEditServerSheet(
                         if (hasStoredSudoPassword) {
                             TextButton(
                                 onClick = {
-                                    clearSudoPassword = !clearSudoPassword
-                                    if (clearSudoPassword) sudoPassword = ""
+                                    if (!saving) {
+                                        clearSudoPassword = !clearSudoPassword
+                                        if (clearSudoPassword) sudoPassword = ""
+                                    }
                                 },
+                                enabled = !saving,
                             ) {
                                 Text(
                                     if (clearSudoPassword) {
@@ -2718,12 +3132,14 @@ private fun AddEditServerSheet(
                     options = listOf(UpdatePolicy.MANUAL, UpdatePolicy.AUTO),
                     selected = updatePolicyDraft,
                     onSelected = { selected ->
-                        when (selected) {
-                            UpdatePolicy.MANUAL -> {
-                                updatePolicyDraft = UpdatePolicy.MANUAL
-                                pendingAutoConsent = false
+                        if (!saving) {
+                            when (selected) {
+                                UpdatePolicy.MANUAL -> {
+                                    updatePolicyDraft = UpdatePolicy.MANUAL
+                                    pendingAutoConsent = false
+                                }
+                                UpdatePolicy.AUTO -> pendingAutoConsent = true
                             }
-                            UpdatePolicy.AUTO -> pendingAutoConsent = true
                         }
                     },
                     label = {
@@ -2748,7 +3164,7 @@ private fun AddEditServerSheet(
                         Switch(
                             checked = updateOsDraft,
                             onCheckedChange = { updateOsDraft = it },
-                            enabled = updatePolicyDraft == UpdatePolicy.AUTO || pendingAutoConsent,
+                            enabled = !saving && (updatePolicyDraft == UpdatePolicy.AUTO || pendingAutoConsent),
                         )
                     }
                     Row(
@@ -2764,7 +3180,7 @@ private fun AddEditServerSheet(
                         Switch(
                             checked = updateContainersDraft,
                             onCheckedChange = { updateContainersDraft = it },
-                            enabled = updatePolicyDraft == UpdatePolicy.AUTO || pendingAutoConsent,
+                            enabled = !saving && (updatePolicyDraft == UpdatePolicy.AUTO || pendingAutoConsent),
                         )
                     }
                 }
@@ -2781,8 +3197,10 @@ private fun AddEditServerSheet(
                     HoldToConfirmPill(
                         label = "Enable AUTO updates",
                         onConfirmed = {
-                            updatePolicyDraft = UpdatePolicy.AUTO
-                            pendingAutoConsent = false
+                            if (!saving) {
+                                updatePolicyDraft = UpdatePolicy.AUTO
+                                pendingAutoConsent = false
+                            }
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -2811,20 +3229,26 @@ private fun AddEditServerSheet(
                         onValueChange = { macAddress = it },
                         label = { Text("MAC Address for Wake-on-LAN (optional)") },
                         singleLine = true,
+                        enabled = !saving,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    val pollIntervalError = errorFor(ServerEditorField.POLL_INTERVAL)
                     OutlinedTextField(
                         value = pollInterval,
                         onValueChange = { pollInterval = it },
                         label = { Text("Telemetry Poll Interval (sec)") },
+                        isError = pollIntervalError != null,
+                        supportingText = pollIntervalError?.let { { Text(it) } },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !saving,
+                        modifier = Modifier.fillMaxWidth().testTag("server-editor-poll-interval"),
                     )
                     OutlinedTextField(
                         value = notes,
                         onValueChange = { notes = it },
                         label = { Text("Notes") },
+                        enabled = !saving,
                         modifier = Modifier.fillMaxWidth(),
                     )
 
@@ -2842,7 +3266,8 @@ private fun AddEditServerSheet(
                         ) {
                             val directSelected = jumpHostId == null
                             Surface(
-                                onClick = { jumpHostId = null },
+                                onClick = { if (!saving) jumpHostId = null },
+                                enabled = !saving,
                                 shape = RoundedCornerShape(999.dp),
                                 color = if (directSelected) {
                                     MaterialTheme.colorScheme.primary
@@ -2864,7 +3289,8 @@ private fun AddEditServerSheet(
                             otherNodes.forEach { j ->
                                 val selected = jumpHostId == j.id
                                 Surface(
-                                    onClick = { jumpHostId = j.id },
+                                    onClick = { if (!saving) jumpHostId = j.id },
+                                    enabled = !saving,
                                     shape = RoundedCornerShape(999.dp),
                                     color = if (selected) {
                                         MaterialTheme.colorScheme.primary
@@ -2918,15 +3344,35 @@ private fun AddEditServerSheet(
                 }
             }
 
+            saveError?.let {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "Could not save node: $it",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    )
+                }
+            }
+            if (saving) {
+                LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 FilledTonalButton(
-                    onClick = { onTest(buildServer(), password.takeIf { it.isNotEmpty() }) },
-                    enabled = primaryHost.isNotBlank() && !isTesting,
+                    onClick = {
+                        val server = validatedServer ?: return@FilledTonalButton
+                        onTest(server, password.takeIf { it.isNotEmpty() })
+                    },
+                    enabled = validatedServer != null && !isTesting && !saving,
                     shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).testTag("server-editor-test"),
                 ) {
                     Icon(Icons.Rounded.Lan, null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
@@ -2934,25 +3380,76 @@ private fun AddEditServerSheet(
                 }
                 Button(
                     onClick = {
-                        onSave(
-                            buildServer(),
-                            ServerSecretEdits(
-                                loginPassword = password.takeIf { it.isNotEmpty() },
-                                clearLoginPassword = clearSavedPassword,
-                                sudoPassword = sudoPassword.takeIf { it.isNotEmpty() },
-                                clearSudoPassword = clearSudoPassword,
-                            ),
+                        val server = validatedServer ?: return@Button
+                        if (saving) return@Button
+                        saving = true
+                        saveError = null
+                        val edits = ServerSecretEdits(
+                            loginPassword = password.takeIf { it.isNotEmpty() },
+                            clearLoginPassword = clearSavedPassword,
+                            sudoPassword = sudoPassword.takeIf { it.isNotEmpty() },
+                            clearSudoPassword = clearSudoPassword,
                         )
+                        onSave(server, edits) { result ->
+                            saving = false
+                            result.fold(
+                                onSuccess = {
+                                    clearPlaintextDrafts()
+                                    onDismiss()
+                                },
+                                onFailure = { saveError = it.message ?: "Credential storage failed" },
+                            )
+                        }
                     },
-                    enabled = primaryHost.isNotBlank(),
+                    enabled = validatedServer != null && !saving,
                     shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).testTag("server-editor-save"),
                 ) {
-                    Text("Save Node")
+                    if (saving) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Saving…")
+                    } else {
+                        Text("Save Node")
+                    }
                 }
+            }
+            TextButton(
+                onClick = { requestDismiss() },
+                enabled = !saving,
+                modifier = Modifier.align(Alignment.CenterHorizontally).testTag("server-editor-cancel"),
+            ) {
+                Text("Cancel")
             }
             Spacer(Modifier.height(16.dp))
         }
+    }
+
+    if (showDiscard) {
+        AlertDialog(
+            onDismissRequest = { showDiscard = false },
+            icon = {
+                Icon(
+                    Icons.Rounded.Delete,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            },
+            title = { Text("Discard unsaved changes?") },
+            text = { Text("This draft has not been saved. Closing it will discard the changes and clear entered passwords.") },
+            confirmButton = {
+                TextButton(onClick = { discardAndClose() }) {
+                    Text("Discard changes", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiscard = false }) { Text("Keep editing") }
+            },
+        )
     }
 }
 

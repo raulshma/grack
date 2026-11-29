@@ -26,6 +26,7 @@ object ScheduledWorks {
 
     const val KEY_KIND = "sched_kind"
     const val KEY_REF_ID = "sched_ref_id"
+    const val KEY_WORK_NAME = "sched_work_name"
     const val KIND_SNIPPET = "SNIPPET"
     const val KIND_AUTO_UPDATE = "AUTO_UPDATE"
 
@@ -60,6 +61,7 @@ object ScheduledWorks {
                 PeriodicWorkRequestBuilder<ScheduledRunWorker>(spec.minutes.toLong(), TimeUnit.MINUTES)
                     .setConstraints(constraints())
                     .setInputData(data)
+                    .addTag(desired.workName)
                     .build(),
             )
             ScheduleSpec.Daily -> workManager.enqueueUniqueWork(
@@ -69,6 +71,7 @@ object ScheduledWorks {
                     .setConstraints(constraints())
                     .setInitialDelay(initialDelayMs, TimeUnit.MILLISECONDS)
                     .setInputData(data)
+                    .addTag(desired.workName)
                     .build(),
             )
         }

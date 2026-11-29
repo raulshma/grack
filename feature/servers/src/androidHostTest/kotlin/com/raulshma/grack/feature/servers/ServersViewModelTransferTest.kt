@@ -17,6 +17,7 @@ import com.raulshma.grack.core.security.SecureVault
 import com.raulshma.grack.core.ssh.FileTransferProgress
 import com.raulshma.grack.core.ssh.HomelabController
 import com.raulshma.grack.core.ssh.SshExecResult
+import com.raulshma.grack.core.ssh.SshPlatformCapabilities
 import com.raulshma.grack.core.ssh.SshSessionClient
 import com.raulshma.grack.core.ssh.SshShellSession
 import com.raulshma.grack.core.ssh.TransferSink
@@ -63,6 +64,13 @@ class ServersViewModelTransferTest {
 
     /** Minimal scriptable transport: only the binary transfers are ever exercised here. */
     private class TransferTestSshClient : SshSessionClient {
+        override val capabilities = SshPlatformCapabilities(
+            liveSsh = true,
+            interactiveShell = true,
+            sftp = true,
+            portForwarding = true,
+        )
+
         data class DownloadRequest(
             val remotePath: String,
             val timeoutMs: Long?,
@@ -281,9 +289,9 @@ class ServersViewModelTransferTest {
         modifiedEpochSec = 0L,
     )
 
-    private fun Harness.status(): String = viewModel.netFilesState.value.statusMessage.orEmpty()
+    private fun Harness.status(): String = viewModel.networkFilesState(server.id).statusMessage.orEmpty()
 
-    private fun Harness.activeTransfers() = viewModel.netFilesState.value.activeTransfers
+    private fun Harness.activeTransfers() = viewModel.networkFilesState(server.id).activeTransfers
 
     // --- Downloads ------------------------------------------------------------------------------
 
@@ -330,7 +338,7 @@ class ServersViewModelTransferTest {
             testScheduler.runCurrent()
             val transferId = h.activeTransfers().single().id
 
-            h.viewModel.cancelFileTransfer(transferId)
+            h.viewModel.cancelFileTransfer(server.id, transferId)
             testScheduler.runCurrent()
 
             // No RUNNING job: the row is gone and the ledger says CANCELLED (NonCancellable write).
@@ -353,16 +361,16 @@ class ServersViewModelTransferTest {
 
             // Nothing started; the dialog state holds the facts.
             assertTrue(h.activeTransfers().isEmpty(), h.activeTransfers().toString())
-            val pending = h.viewModel.netFilesState.value.pendingTransferConfirmation
+            val pending = h.viewModel.networkFilesState(server.id).pendingTransferConfirmation
             assertNotNull(pending)
             assertEquals(FileTransferDirection.DOWNLOAD, pending.direction)
             assertEquals(bigSize, pending.totalBytes)
             assertEquals("big.iso", pending.localName)
 
-            h.viewModel.confirmPendingTransfer()
+            h.viewModel.confirmPendingTransfer(server.id)
             testScheduler.runCurrent()
 
-            assertEquals(null, h.viewModel.netFilesState.value.pendingTransferConfirmation)
+            assertEquals(null, h.viewModel.networkFilesState(server.id).pendingTransferConfirmation)
             assertTrue(h.activeTransfers().isEmpty(), h.activeTransfers().toString())
             assertTrue(h.status().contains("Downloaded big.iso"), h.status())
             assertEquals(1, h.fake.downloadRequests.size)
@@ -381,7 +389,7 @@ class ServersViewModelTransferTest {
             )
             testScheduler.runCurrent()
 
-            assertEquals(null, h.viewModel.netFilesState.value.pendingTransferConfirmation)
+            assertEquals(null, h.viewModel.networkFilesState(server.id).pendingTransferConfirmation)
             assertTrue(h.activeTransfers().isEmpty(), h.activeTransfers().toString())
             assertTrue(h.status().contains("Downloaded edge.bin"), h.status())
         }
@@ -423,16 +431,16 @@ class ServersViewModelTransferTest {
             testScheduler.runCurrent()
 
             assertTrue(h.fake.uploadRequests.isEmpty())
-            val pending = h.viewModel.netFilesState.value.pendingTransferConfirmation
+            val pending = h.viewModel.networkFilesState(server.id).pendingTransferConfirmation
             assertNotNull(pending)
             assertEquals(FileTransferDirection.UPLOAD, pending.direction)
             assertEquals("/huge.img", pending.remotePath)
             assertEquals("huge.img", pending.localName)
 
-            h.viewModel.confirmPendingTransfer()
+            h.viewModel.confirmPendingTransfer(server.id)
             testScheduler.runCurrent()
 
-            assertEquals(null, h.viewModel.netFilesState.value.pendingTransferConfirmation)
+            assertEquals(null, h.viewModel.networkFilesState(server.id).pendingTransferConfirmation)
             assertEquals("/huge.img", h.fake.uploadRequests.single().remotePath)
             assertTrue(h.status().contains("Uploaded huge.img"), h.status())
         }
@@ -446,12 +454,12 @@ class ServersViewModelTransferTest {
 
             h.viewModel.prepareFileUpload(server, PlatformFile(File("/tmp/huge.img")))
             testScheduler.runCurrent()
-            assertNotNull(h.viewModel.netFilesState.value.pendingTransferConfirmation)
+            assertNotNull(h.viewModel.networkFilesState(server.id).pendingTransferConfirmation)
 
-            h.viewModel.dismissPendingTransfer()
+            h.viewModel.dismissPendingTransfer(server.id)
             testScheduler.runCurrent()
 
-            assertEquals(null, h.viewModel.netFilesState.value.pendingTransferConfirmation)
+            assertEquals(null, h.viewModel.networkFilesState(server.id).pendingTransferConfirmation)
             assertTrue(h.fake.uploadRequests.isEmpty())
             assertTrue(h.fake.downloadRequests.isEmpty())
         }

@@ -89,7 +89,16 @@ interface SshShellSession {
     suspend fun close()
 }
 
+data class SshPlatformCapabilities(
+    val liveSsh: Boolean,
+    val interactiveShell: Boolean,
+    val sftp: Boolean,
+    val portForwarding: Boolean,
+)
+
 interface SshSessionClient {
+    val capabilities: SshPlatformCapabilities
+
     suspend fun testConnection(
         server: Server,
         allServers: List<Server>,

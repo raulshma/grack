@@ -6,31 +6,93 @@ import com.raulshma.grack.core.database.GlassrackRepository
 import com.raulshma.grack.core.model.ActiveJob
 import com.raulshma.grack.core.model.AppAlert
 import com.raulshma.grack.core.model.AuditCategory
+import com.raulshma.grack.core.model.AuditEntry
 import com.raulshma.grack.core.model.ContainerAction
 import com.raulshma.grack.core.model.ContainerInfo
+import com.raulshma.grack.core.model.ContainerRuntime
+import com.raulshma.grack.core.model.CustomProbeDefinition
 import com.raulshma.grack.core.model.DashboardProfile
 import com.raulshma.grack.core.model.DashboardTile
+import com.raulshma.grack.core.model.Formatters
+import com.raulshma.grack.core.model.JobPhase
 import com.raulshma.grack.core.model.MetricKind
+import com.raulshma.grack.core.model.MetricSnapshot
 import com.raulshma.grack.core.model.Server
+import com.raulshma.grack.core.model.ServerHealth
 import com.raulshma.grack.core.model.ServerRuntimeState
 import com.raulshma.grack.core.model.TileType
 import com.raulshma.grack.core.model.UserPreferences
+import com.raulshma.grack.core.model.currentTimeEpochMs
 import com.raulshma.grack.core.model.requiresConfirmation
 import com.raulshma.grack.core.ssh.HomelabController
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlin.random.Random
+
+/** Last-good container data is deliberately separate from a failed/empty fetch. */
+data class PinnedContainerSnapshot(
+    val container: ContainerInfo? = null,
+    val refreshedAtEpochMs: Long? = null,
+    val isStale: Boolean = false,
+    val error: String? = null,
+)
+
+enum class PollStage(val label: String) {
+    WAITING("Waiting"),
+    CONNECTING("Polling telemetry"),
+    REFRESHING_CONTAINERS("Refreshing containers"),
+    SUCCEEDED("Updated"),
+    PARTIAL("Partial"),
+    FAILED("Failed"),
+}
+
+data class NodePollProgress(
+    val serverId: String,
+    val serverName: String,
+    val stage: PollStage = PollStage.WAITING,
+    val error: String? = null,
+)
+
+data class ClusterPollProgress(
+    val total: Int = 0,
+    val completed: Int = 0,
+    val nodes: Map<String, NodePollProgress> = emptyMap(),
+) {
+    val isRunning: Boolean get() = total > 0 && completed < total
+    val succeededCount: Int get() = nodes.values.count { it.stage == PollStage.SUCCEEDED }
+    val partialCount: Int get() = nodes.values.count { it.stage == PollStage.PARTIAL }
+    val failedCount: Int get() = nodes.values.count { it.stage == PollStage.FAILED }
+}
+
+enum class TelemetryFreshness { UNKNOWN, FRESH, STALE }
+
+data class DashboardDeletion(
+    val dashboard: DashboardProfile,
+    val tiles: List<DashboardTile>,
+    val ownedProbes: Map<String, CustomProbeDefinition>,
+    val isProfileDeletion: Boolean = false,
+)
 
 data class PendingTileContainerAction(
     val server: Server,
     val containerName: String,
     val action: ContainerAction,
+    val retryJobId: String? = null,
 )
 
 data class OverviewUiState(
@@ -39,13 +101,18 @@ data class OverviewUiState(
     val tiles: List<DashboardTile> = emptyList(),
     val servers: Map<String, ServerRuntimeState> = emptyMap(),
     val activeJobs: List<ActiveJob> = emptyList(),
+    val auditEntries: List<AuditEntry> = emptyList(),
     val alerts: List<AppAlert> = emptyList(),
     val preferences: UserPreferences = UserPreferences(),
     val isEditMode: Boolean = false,
     val showTilePicker: Boolean = false,
     val showNewDashboardDialog: Boolean = false,
     val showActiveJobsSheet: Boolean = false,
-    val pinnedContainerStates: Map<String, ContainerInfo> = emptyMap(),
+    val pinnedContainerStates: Map<String, PinnedContainerSnapshot> = emptyMap(),
+    val pollProgress: ClusterPollProgress = ClusterPollProgress(),
+    val refreshingPinnedServerIds: Set<String> = emptySet(),
+    val pendingDeletion: DashboardDeletion? = null,
+    val retryingJobIds: Set<String> = emptySet(),
     val statusBanner: String? = null,
     val pendingTileContainerAction: PendingTileContainerAction? = null,
 )
@@ -62,12 +129,13 @@ data class OverviewDashboardContent(
 )
 
 /**
- * Stage-2 snapshot: the live environment — runtime states, jobs, alerts and preferences.
- * Re-runs only when one of those changes, not on every editor toggle.
+ * Stage-2 snapshot: the live environment — runtime states, jobs, the audit ledger, alerts and
+ * preferences. Re-runs only when one of those changes, not on every editor toggle.
  */
 data class OverviewEnvironment(
     val servers: Map<String, ServerRuntimeState> = emptyMap(),
     val activeJobs: List<ActiveJob> = emptyList(),
+    val auditEntries: List<AuditEntry> = emptyList(),
     val alerts: List<AppAlert> = emptyList(),
     val preferences: UserPreferences = UserPreferences(),
 )
@@ -80,11 +148,21 @@ data class OverviewEditorFlags(
     val showActiveJobsSheet: Boolean = false,
 )
 
-/** Stage-4 snapshot: transient interaction state (pinned containers, banner, pending tile action). */
+/** Stage-4 snapshot: transient refresh, recovery and interaction state. */
 data class OverviewEditorTransient(
-    val pinnedContainerStates: Map<String, ContainerInfo> = emptyMap(),
+    val pinnedContainerStates: Map<String, PinnedContainerSnapshot> = emptyMap(),
+    val pollProgress: ClusterPollProgress = ClusterPollProgress(),
+    val refreshingPinnedServerIds: Set<String> = emptySet(),
+    val pendingDeletion: DashboardDeletion? = null,
+    val retryingJobIds: Set<String> = emptySet(),
     val statusBanner: String? = null,
     val pendingTileContainerAction: PendingTileContainerAction? = null,
+)
+
+private data class OverviewRecoveryTransient(
+    val refreshingPinnedServerIds: Set<String> = emptySet(),
+    val pendingDeletion: DashboardDeletion? = null,
+    val retryingJobIds: Set<String> = emptySet(),
 )
 
 /**
@@ -125,6 +203,7 @@ fun assembleOverviewUiState(
     tiles = content.tiles,
     servers = environment.servers,
     activeJobs = environment.activeJobs,
+    auditEntries = environment.auditEntries,
     alerts = environment.alerts,
     preferences = environment.preferences,
     isEditMode = flags.isEditMode,
@@ -132,9 +211,167 @@ fun assembleOverviewUiState(
     showNewDashboardDialog = flags.showNewDashboardDialog,
     showActiveJobsSheet = flags.showActiveJobsSheet,
     pinnedContainerStates = transient.pinnedContainerStates,
+    pollProgress = transient.pollProgress,
+    refreshingPinnedServerIds = transient.refreshingPinnedServerIds,
+    pendingDeletion = transient.pendingDeletion,
+    retryingJobIds = transient.retryingJobIds,
     statusBanner = transient.statusBanner,
     pendingTileContainerAction = transient.pendingTileContainerAction,
 )
+
+/** Shared by the builder and the ViewModel so a stale UI cannot bypass required fields. */
+internal fun tileValidationError(
+    tileType: TileType,
+    serverId: String?,
+    availableServerIds: Set<String>,
+    containerName: String?,
+    customCommand: String?,
+): String? = when {
+    tileType != TileType.CLUSTER_AGGREGATE && serverId !in availableServerIds ->
+        "Choose an available target server"
+    tileType == TileType.PINNED_CONTAINER && containerName.isNullOrBlank() ->
+        "Enter the container name"
+    tileType == TileType.CUSTOM_COMMAND && customCommand.isNullOrBlank() ->
+        "Enter the shell command"
+    else -> null
+}
+
+internal fun customProbeIdForTile(tileId: String): String = "custom_$tileId"
+
+/**
+ * Auto-probes have no ownership column in the existing model. Exact id + command matching is
+ * therefore required; a probe the user renamed/re-wrote is preserved rather than guessed at.
+ */
+internal fun removeOwnedCustomProbe(server: Server, tile: DashboardTile): Server? {
+    if (tile.tileType != TileType.CUSTOM_COMMAND || tile.customCommand.isNullOrBlank()) return null
+    val probeId = customProbeIdForTile(tile.id)
+    val owned = server.customProbes.firstOrNull {
+        it.id == probeId && it.command == tile.customCommand
+    } ?: return null
+    return server.copy(customProbes = server.customProbes.filterNot { it.id == probeId })
+}
+
+internal fun telemetryFreshness(runtime: ServerRuntimeState?): TelemetryFreshness = when {
+    runtime?.latestMetric == null -> TelemetryFreshness.UNKNOWN
+    runtime.health == ServerHealth.OFFLINE || runtime.lastError != null -> TelemetryFreshness.STALE
+    else -> TelemetryFreshness.FRESH
+}
+
+internal fun telemetryStatusLabel(runtime: ServerRuntimeState?, nowEpochMs: Long): String = when (
+    telemetryFreshness(runtime)
+) {
+    TelemetryFreshness.UNKNOWN -> "Unknown"
+    TelemetryFreshness.STALE -> "Stale · ${Formatters.formatWidgetAge(runtime?.latestMetric?.timestampEpochMs, nowEpochMs)}"
+    TelemetryFreshness.FRESH -> Formatters.formatWidgetAge(runtime?.latestMetric?.timestampEpochMs, nowEpochMs)
+}
+
+/** Formats a supported metric without converting absent telemetry or unsupported probes to zero. */
+internal fun formatMetricValue(
+    kind: MetricKind,
+    metric: MetricSnapshot?,
+    server: Server?,
+    preferences: UserPreferences,
+): String {
+    if (metric == null) return "Unknown"
+    return when (kind) {
+        MetricKind.CPU_PCT -> Formatters.formatPercent(metric.cpuPct)
+        MetricKind.RAM_PCT -> if (metric.memTotalBytes > 0L) {
+            Formatters.formatPercent(metric.memPct)
+        } else {
+            "Unknown"
+        }
+        MetricKind.DISK_PCT -> metric.disks.firstOrNull()?.let {
+            "${it.usedPercent}%"
+        } ?: "Unknown"
+        MetricKind.TEMP_C -> metric.tempC?.let {
+            Formatters.formatTemperature(it, preferences.temperatureUnit)
+        } ?: "Unknown"
+        MetricKind.UPTIME -> if (metric.uptimeSec > 0L) Formatters.formatUptime(metric.uptimeSec) else "Unknown"
+        MetricKind.LOAD_AVG -> metric.load1m.toString()
+        MetricKind.CONTAINER_COUNT -> if (server?.capabilities?.hasDocker == true || server?.capabilities?.hasPodman == true) {
+            "${metric.runningContainers}/${metric.totalContainers}"
+        } else {
+            "Unknown"
+        }
+        MetricKind.NET_THROUGHPUT -> Formatters.formatBitrate(metric.netRxBps)
+    }
+}
+
+internal fun pinnedContainerStatus(snapshot: PinnedContainerSnapshot?, nowEpochMs: Long): String = when {
+    snapshot == null -> "Unknown"
+    snapshot.container == null -> snapshot.error ?: "Unknown"
+    snapshot.isStale -> "Stale · ${Formatters.formatWidgetAge(snapshot.refreshedAtEpochMs, nowEpochMs)}"
+    else -> snapshot.container.statusText.ifBlank { snapshot.container.state.name.lowercase().replace('_', ' ') }
+}
+
+internal fun pollResultSummary(progress: ClusterPollProgress): String = when {
+    progress.total == 0 -> "No nodes to poll"
+    progress.isRunning -> "${progress.completed}/${progress.total} nodes refreshed"
+    progress.failedCount == progress.total -> "All ${progress.total} nodes failed to refresh"
+    progress.failedCount > 0 || progress.partialCount > 0 ->
+        "${progress.succeededCount}/${progress.total} nodes refreshed · ${progress.failedCount} failed · ${progress.partialCount} partial"
+    else -> "All ${progress.total} nodes refreshed"
+}
+
+/** Existing audit rows already contain everything needed to link a finished job to its ledger entry. */
+internal fun findAuditEntryForJob(job: ActiveJob, audits: List<AuditEntry>): AuditEntry? {
+    val finishedAt = job.startedEpochMs + job.elapsedMs
+    return audits.asSequence()
+        .filter {
+            it.serverId == job.serverId &&
+                it.actionTitle == job.title &&
+                it.commandSanitized == job.commandPreview
+        }
+        .minByOrNull { kotlin.math.abs((it.timestampEpochMs + it.durationMs) - finishedAt) }
+}
+
+/**
+ * Recovery is intentionally allowlisted. A nonzero process exit is a definitive failed desired
+ * state for start/stop/restart; transport failures (-1), cancellation, snippets, image removal,
+ * compose recreation and unknown commands are never retried automatically from this surface.
+ */
+internal fun retryContainerAction(job: ActiveJob): ContainerAction? {
+    val exitCode = job.exitCode
+    if (job.phase != JobPhase.FAILED || exitCode == null || exitCode <= 0) return null
+    val action = ContainerAction.entries.firstOrNull { candidate ->
+        job.title.startsWith("Container ${candidate.label}: ")
+    } ?: return null
+    if (action !in setOf(ContainerAction.START, ContainerAction.STOP, ContainerAction.RESTART)) return null
+    val parts = job.commandPreview.trim().split(Regex("\\s+"))
+    if (parts.size < 3 || parts.first() !in setOf("docker", "podman")) return null
+    val verb = when (action) {
+        ContainerAction.START -> "start"
+        ContainerAction.STOP -> "stop"
+        ContainerAction.RESTART -> "restart"
+        else -> return null
+    }
+    if (parts[1] != verb) return null
+    val titleContainer = job.title.removePrefix("Container ${action.label}: ").trim()
+    return action.takeIf { titleContainer.isNotEmpty() && parts.drop(2).joinToString(" ").isNotBlank() }
+}
+
+/** Mirrors [HomelabController.performContainerAction] for an honest blocked-audit preview. */
+internal fun containerActionCommand(container: ContainerInfo, action: ContainerAction): String {
+    val bin = if (container.runtime == ContainerRuntime.PODMAN) "podman" else "docker"
+    return when (action) {
+        ContainerAction.START -> "$bin start ${container.name}"
+        ContainerAction.STOP -> "$bin stop ${container.name}"
+        ContainerAction.RESTART -> "$bin restart ${container.name}"
+        ContainerAction.PAUSE -> "$bin pause ${container.name}"
+        ContainerAction.UNPAUSE -> "$bin unpause ${container.name}"
+        ContainerAction.KILL -> "$bin kill ${container.name}"
+        ContainerAction.REMOVE -> "$bin rm -f ${container.name}"
+        ContainerAction.PULL_RECREATE -> {
+            val dir = container.composeWorkingDir
+            val service = container.composeService
+            if (!dir.isNullOrBlank() && !service.isNullOrBlank()) {
+                "cd '$dir' && $bin compose pull '$service' && $bin compose up -d '$service'"
+            } else {
+                "$bin pull '${container.image}'"
+            }
+        }
+    }
+}
 
 class OverviewViewModel(
     private val repository: GlassrackRepository,
@@ -146,9 +383,18 @@ class OverviewViewModel(
     private val _showTilePicker = MutableStateFlow(false)
     private val _showNewDashboardDialog = MutableStateFlow(false)
     private val _showActiveJobsSheet = MutableStateFlow(false)
-    private val _pinnedContainers = MutableStateFlow<Map<String, ContainerInfo>>(emptyMap())
+    private val _pinnedContainers = MutableStateFlow<Map<String, PinnedContainerSnapshot>>(emptyMap())
+    private val _pollProgress = MutableStateFlow(ClusterPollProgress())
+    private val _refreshingPinnedServers = MutableStateFlow<Set<String>>(emptySet())
+    private val _pendingDeletion = MutableStateFlow<DashboardDeletion?>(null)
+    private val _retryingJobs = MutableStateFlow<Set<String>>(emptySet())
     private val _statusBanner = MutableStateFlow<String?>(null)
     private val _pendingTileAction = MutableStateFlow<PendingTileContainerAction?>(null)
+    private val pollMutex = Mutex()
+    private val pinnedMutex = Mutex()
+    private val mutationMutex = Mutex()
+    private var undoExpiryJob: Job? = null
+    private var undoRestoreJob: Job? = null
 
     /**
      * The 14-flow monolithic combine (which re-ran in full on every emission, mixing
@@ -168,10 +414,17 @@ class OverviewViewModel(
         combine(
             controller.runtimeStates,
             repository.activeJobs,
+            repository.auditEntries,
             controller.activeAlerts,
             repository.preferences,
-        ) { servers, jobs, alerts, prefs ->
-            OverviewEnvironment(servers = servers, activeJobs = jobs, alerts = alerts, preferences = prefs)
+        ) { servers, jobs, audits, alerts, prefs ->
+            OverviewEnvironment(
+                servers = servers,
+                activeJobs = jobs,
+                auditEntries = audits,
+                alerts = alerts,
+                preferences = prefs,
+            )
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), OverviewEnvironment())
 
     private val editorFlags: StateFlow<OverviewEditorFlags> =
@@ -189,14 +442,29 @@ class OverviewViewModel(
             )
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), OverviewEditorFlags())
 
+    private val recoveryTransient: StateFlow<OverviewRecoveryTransient> =
+        combine(
+            _refreshingPinnedServers,
+            _pendingDeletion,
+            _retryingJobs,
+        ) { refreshing, deletion, retrying ->
+            OverviewRecoveryTransient(refreshing, deletion, retrying)
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), OverviewRecoveryTransient())
+
     private val editorTransient: StateFlow<OverviewEditorTransient> =
         combine(
             _pinnedContainers,
+            _pollProgress,
             _statusBanner,
             _pendingTileAction,
-        ) { pinned, banner, pendingTileAction ->
+            recoveryTransient,
+        ) { pinned, poll, banner, pendingTileAction, recovery ->
             OverviewEditorTransient(
                 pinnedContainerStates = pinned,
+                pollProgress = poll,
+                refreshingPinnedServerIds = recovery.refreshingPinnedServerIds,
+                pendingDeletion = recovery.pendingDeletion,
+                retryingJobIds = recovery.retryingJobIds,
                 statusBanner = banner,
                 pendingTileContainerAction = pendingTileAction,
             )
@@ -237,37 +505,220 @@ class OverviewViewModel(
     }
 
     fun refreshAll() {
+        // tryLock is synchronous: a second tap cannot slip in before the first coroutine starts.
+        if (!pollMutex.tryLock()) return
         viewModelScope.launch {
-            uiState.value.servers.values.forEach { state ->
-                launch { controller.pollServerOnce(state.server) }
+            try {
+                val servers = repository.getServersOnce()
+                _pollProgress.value = ClusterPollProgress(
+                    total = servers.size,
+                    nodes = servers.associate { server ->
+                        server.id to NodePollProgress(server.id, server.name)
+                    },
+                )
+                if (servers.isEmpty()) {
+                    _statusBanner.value = "No nodes to poll yet"
+                    return@launch
+                }
+                servers.map { server -> launch { pollNode(server) } }.joinAll()
+                _statusBanner.value = pollResultSummary(_pollProgress.value)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                _statusBanner.value = "Poll failed: ${t.message ?: "unknown error"}"
+            } finally {
+                pollMutex.unlock()
             }
-            refreshPinnedContainers()
+        }
+    }
+
+    private suspend fun pollNode(server: Server) {
+        var error: String? = null
+        try {
+            updateNodePoll(server.id, PollStage.CONNECTING)
+            controller.pollServerOnce(server)
+            val runtime = controller.runtimeStates.value[server.id]
+            error = if (runtime?.health == ServerHealth.OFFLINE || runtime?.lastError != null) {
+                runtime?.lastError ?: "Node is offline"
+            } else {
+                null
+            }
+            if (error != null) {
+                markPinnedContainersStale(server, error)
+                updateNodePoll(server.id, PollStage.FAILED, error)
+            } else {
+                updateNodePoll(server.id, PollStage.REFRESHING_CONTAINERS)
+                val pinnedError = refreshPinnedServer(server)
+                if (pinnedError == null) {
+                    updateNodePoll(server.id, PollStage.SUCCEEDED)
+                } else {
+                    updateNodePoll(server.id, PollStage.PARTIAL, pinnedError)
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (t: Throwable) {
+            error = t.message ?: "Connection failed"
+            markPinnedContainersStale(server, error)
+            updateNodePoll(server.id, PollStage.FAILED, error)
+        } finally {
+            _pollProgress.update { it.copy(completed = (it.completed + 1).coerceAtMost(it.total)) }
+        }
+    }
+
+    private fun updateNodePoll(serverId: String, stage: PollStage, error: String? = null) {
+        _pollProgress.update { progress ->
+            val previous = progress.nodes[serverId]
+            progress.copy(
+                nodes = progress.nodes + (
+                    serverId to (previous ?: NodePollProgress(serverId, serverId)).copy(
+                        stage = stage,
+                        error = error,
+                    )
+                ),
+            )
+        }
+    }
+
+    private fun markPinnedContainersStale(server: Server, error: String) {
+        _pinnedContainers.update { snapshots ->
+            snapshots.mapValues { (key, snapshot) ->
+                if (key.startsWith("${server.id}:")) {
+                    snapshot.copy(
+                        isStale = snapshot.container != null,
+                        error = error,
+                    )
+                } else {
+                    snapshot
+                }
+            }
         }
     }
 
     private fun refreshPinnedContainers() {
         viewModelScope.launch {
-            val servers = repository.getServersOnce()
-            val map = mutableMapOf<String, ContainerInfo>()
-            servers.forEach { srv ->
-                runCatching {
-                    controller.fetchContainers(srv).forEach { c ->
-                        map["${srv.id}:${c.name}"] = c
+            try {
+                repository.getServersOnce().forEach { server -> refreshPinnedServer(server) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                _statusBanner.value = "Container refresh failed: ${t.message ?: "unknown error"}"
+            }
+        }
+    }
+
+    fun retryPinnedContainers(serverId: String) {
+        if (!pinnedMutex.tryLock()) return
+        viewModelScope.launch {
+            try {
+                val server = repository.getServerById(serverId)
+                if (server == null) {
+                    _statusBanner.value = "Container retry failed: node no longer exists"
+                } else {
+                    val error = refreshPinnedServerLocked(server)
+                    _statusBanner.value = if (error == null) {
+                        "${server.name}: pinned containers refreshed"
+                    } else {
+                        "${server.name}: $error"
                     }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                _statusBanner.value = "Container retry failed: ${t.message ?: "unknown error"}"
+            } finally {
+                pinnedMutex.unlock()
             }
-            _pinnedContainers.value = map
+        }
+    }
+
+    /**
+     * Returns a user-visible problem, or null. A server refresh is serialized so a manual retry
+     * and Poll Now cannot overwrite each other's last-good snapshots.
+     */
+    private suspend fun refreshPinnedServer(server: Server): String? =
+        pinnedMutex.withLock { refreshPinnedServerLocked(server) }
+
+    /**
+     * Empty output is not proof of removal because the existing core probe masks runtime errors;
+     * an authoritative non-empty list whose count matches telemetry may clear a missing row.
+     */
+    private suspend fun refreshPinnedServerLocked(server: Server): String? {
+        _refreshingPinnedServers.update { it + server.id }
+        try {
+            val targets = repository.dashboardTiles.first()
+                .filter { it.tileType == TileType.PINNED_CONTAINER && it.serverId == server.id }
+                .mapNotNull { it.containerName?.trim()?.takeIf(String::isNotEmpty) }
+                .distinct()
+            if (targets.isEmpty()) {
+                _pinnedContainers.update { snapshots -> snapshots.filterKeys { !it.startsWith("${server.id}:") } }
+                return null
+            }
+            val previous = _pinnedContainers.value
+            return try {
+                val fetched = controller.fetchContainers(server)
+                val byName = fetched.associateBy { it.name }
+                val runtime = controller.runtimeStates.value[server.id]
+                val authoritativeCount = fetched.isNotEmpty() &&
+                    runtime?.lastError == null &&
+                    runtime?.latestMetric?.totalContainers == fetched.size
+                val refreshedAt = currentTimeEpochMs()
+                val next = previous.filterKeys { !it.startsWith("${server.id}:") }.toMutableMap()
+                var retainedMissing = false
+                targets.forEach { name ->
+                    val key = "${server.id}:$name"
+                    val fresh = byName[name]
+                    val old = previous[key]
+                    when {
+                        fresh != null -> next[key] = PinnedContainerSnapshot(fresh, refreshedAt)
+                        old?.container != null && !authoritativeCount -> {
+                            next[key] = old.copy(
+                                isStale = true,
+                                error = "Not present in the latest partial refresh",
+                            )
+                            retainedMissing = true
+                        }
+                        else -> next[key] = PinnedContainerSnapshot(error = "Not found in the latest refresh")
+                    }
+                }
+                _pinnedContainers.value = next
+                if (retainedMissing) "Some pinned containers were not found; last-good data retained" else null
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                val reason = t.message ?: "Connection failed"
+                _pinnedContainers.update { snapshots ->
+                    snapshots.mapValues { (key, snapshot) ->
+                        if (key.startsWith("${server.id}:")) {
+                            snapshot.copy(isStale = snapshot.container != null, error = reason)
+                        } else {
+                            snapshot
+                        }
+                    } + targets.associate { name ->
+                        "${server.id}:$name" to (previous["${server.id}:$name"]
+                            ?: PinnedContainerSnapshot()).copy(
+                                isStale = previous["${server.id}:$name"]?.container != null,
+                                error = reason,
+                            )
+                    }
+                }
+                reason
+            }
+        } finally {
+            _refreshingPinnedServers.update { it - server.id }
         }
     }
 
     fun createDashboard(title: String) {
         if (title.isBlank()) return
         viewModelScope.launch {
-            val id = "dash-${Random.nextInt(10000, 99999)}"
-            val nextOrder = uiState.value.dashboards.size
-            repository.upsertDashboard(DashboardProfile(id = id, title = title.trim(), sortOrder = nextOrder))
-            _selectedDashboardId.value = id
-            _showNewDashboardDialog.value = false
+            mutationMutex.withLock {
+                val id = "dash-${Random.nextLong(Long.MIN_VALUE, Long.MAX_VALUE)}"
+                val nextOrder = repository.dashboards.first().size
+                repository.upsertDashboard(DashboardProfile(id = id, title = title.trim(), sortOrder = nextOrder))
+                _selectedDashboardId.value = id
+                _showNewDashboardDialog.value = false
+            }
         }
     }
 
@@ -280,36 +731,88 @@ class OverviewViewModel(
         customCommand: String?,
         spanX: Int,
     ) {
+        val normalizedContainer = containerName?.trim()?.takeIf(String::isNotEmpty)
+        val normalizedCommand = customCommand?.trim()?.takeIf(String::isNotEmpty)
         viewModelScope.launch {
-            val currentTiles = uiState.value.tiles
-            val tile = DashboardTile(
-                id = "tile-${Random.nextInt(10000, 99999)}",
-                dashboardId = uiState.value.selectedDashboardId,
-                serverId = serverId,
-                tileType = tileType,
-                metricKind = metricKind,
-                titleOverride = titleOverride.trim(),
-                containerName = containerName?.takeIf { it.isNotBlank() },
-                customCommand = customCommand?.takeIf { it.isNotBlank() },
-                spanX = spanX.coerceIn(1, 2),
-                spanY = 1,
-                positionIndex = currentTiles.size,
-            )
-            if (tileType == TileType.CUSTOM_COMMAND && !serverId.isNullOrBlank() && !customCommand.isNullOrBlank()) {
-                val srv = repository.getServerById(serverId)
-                if (srv != null) {
-                    val probeId = "custom_${tile.id}"
-                    val updatedProbes = srv.customProbes + com.raulshma.grack.core.model.CustomProbeDefinition(
-                        id = probeId,
-                        label = titleOverride.ifBlank { "Custom Probe" },
-                        command = customCommand,
+            try {
+                mutationMutex.withLock {
+                    val servers = repository.getServersOnce()
+                    val validationError = tileValidationError(
+                        tileType = tileType,
+                        serverId = serverId,
+                        availableServerIds = servers.mapTo(mutableSetOf()) { it.id },
+                        containerName = normalizedContainer,
+                        customCommand = normalizedCommand,
                     )
-                    repository.upsertServer(srv.copy(customProbes = updatedProbes))
+                    if (validationError != null) {
+                        _statusBanner.value = validationError
+                        return@withLock
+                    }
+                    val targetServer = serverId?.let { repository.getServerById(it) }
+                    if (tileType != TileType.CLUSTER_AGGREGATE && targetServer == null) {
+                        _statusBanner.value = "Choose an available target server"
+                        return@withLock
+                    }
+                    val currentTiles = repository.dashboardTiles.first()
+                        .filter { it.dashboardId == uiState.value.selectedDashboardId }
+                    val tile = DashboardTile(
+                        id = "tile-${Random.nextLong(Long.MIN_VALUE, Long.MAX_VALUE)}",
+                        dashboardId = uiState.value.selectedDashboardId,
+                        serverId = if (tileType == TileType.CLUSTER_AGGREGATE) null else serverId,
+                        tileType = tileType,
+                        metricKind = metricKind,
+                        titleOverride = titleOverride.trim(),
+                        containerName = normalizedContainer,
+                        customCommand = normalizedCommand,
+                        spanX = spanX.coerceIn(1, 2),
+                        spanY = 1,
+                        positionIndex = currentTiles.size,
+                    )
+                    val probe = if (tileType == TileType.CUSTOM_COMMAND && targetServer != null) {
+                        CustomProbeDefinition(
+                            id = customProbeIdForTile(tile.id),
+                            label = tile.titleOverride.ifBlank { "Custom Probe" },
+                            command = normalizedCommand.orEmpty(),
+                        )
+                    } else {
+                        null
+                    }
+                    var probeWritten = false
+                    try {
+                        if (probe != null && targetServer != null) {
+                            repository.upsertServer(targetServer.copy(customProbes = targetServer.customProbes + probe))
+                            probeWritten = true
+                        }
+                        repository.upsertTile(tile)
+                    } catch (cancelled: CancellationException) {
+                        if (probeWritten && targetServer != null) {
+                            withContext(NonCancellable) { compensateCustomProbe(targetServer, tile) }
+                        }
+                        throw cancelled
+                    } catch (t: Throwable) {
+                        // The existing repository has no cross-table transaction. Compensate only
+                        // our exact probe if the tile write failed; never delete a user's probe.
+                        if (probeWritten && targetServer != null) {
+                            withContext(NonCancellable) { compensateCustomProbe(targetServer, tile) }
+                        }
+                        _statusBanner.value = "Could not add tile: ${t.message ?: "unknown error"}"
+                        return@withLock
+                    }
+                    _showTilePicker.value = false
                 }
+                refreshPinnedContainers()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                _statusBanner.value = "Could not add tile: ${t.message ?: "unknown error"}"
             }
-            repository.upsertTile(tile)
-            _showTilePicker.value = false
         }
+    }
+
+    private suspend fun compensateCustomProbe(server: Server, tile: DashboardTile) {
+        val current = repository.getServerById(server.id) ?: return
+        val updated = removeOwnedCustomProbe(current, tile) ?: return
+        repository.upsertServer(updated)
     }
 
     fun moveTile(fromIndex: Int, toIndex: Int) {
@@ -331,43 +834,255 @@ class OverviewViewModel(
 
     fun deleteTile(tileId: String) {
         viewModelScope.launch {
-            repository.deleteTile(tileId)
+            try {
+                mutationMutex.withLock {
+                    val tile = repository.dashboardTiles.first().firstOrNull { it.id == tileId } ?: return@withLock
+                    val dashboard = repository.dashboards.first().firstOrNull { it.id == tile.dashboardId }
+                    if (dashboard == null) {
+                        _statusBanner.value = "Cannot delete tile: its dashboard profile is missing"
+                        return@withLock
+                    }
+                    val server = tile.serverId?.let { repository.getServerById(it) }
+                    val ownedProbe = server?.customProbes?.firstOrNull {
+                        tile.tileType == TileType.CUSTOM_COMMAND &&
+                            it.id == customProbeIdForTile(tile.id) &&
+                            it.command == tile.customCommand
+                    }
+                    val snapshot = DashboardDeletion(
+                        dashboard = dashboard,
+                        tiles = listOf(tile),
+                        ownedProbes = listOfNotNull(ownedProbe).associateBy { it.id },
+                    )
+                    // Keep the recovery snapshot even if a later write fails: undo is idempotent.
+                    showUndo(snapshot)
+                    val updatedServer = server?.let { removeOwnedCustomProbe(it, tile) }
+                    repository.deleteTile(tileId)
+                    if (updatedServer != null) repository.upsertServer(updatedServer)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                _statusBanner.value = "Could not delete tile: ${t.message ?: "unknown error"}"
+            }
+        }
+    }
+
+    fun deleteDashboard(dashboardId: String) {
+        viewModelScope.launch {
+            try {
+                mutationMutex.withLock {
+                    val dashboards = repository.dashboards.first()
+                    val dashboard = dashboards.firstOrNull { it.id == dashboardId } ?: return@withLock
+                    if (dashboards.size <= 1) {
+                        _statusBanner.value = "Keep at least one dashboard profile"
+                        return@withLock
+                    }
+                    val tiles = repository.dashboardTiles.first().filter { it.dashboardId == dashboardId }
+                    val servers = repository.getServersOnce().associateBy { it.id }
+                    val ownedProbes = mutableMapOf<String, CustomProbeDefinition>()
+                    tiles.forEach { tile ->
+                        val server = tile.serverId?.let(servers::get)
+                        if (server != null && tile.tileType == TileType.CUSTOM_COMMAND && !tile.customCommand.isNullOrBlank()) {
+                            val probeId = customProbeIdForTile(tile.id)
+                            val owned = server.customProbes.firstOrNull {
+                                it.id == probeId && it.command == tile.customCommand
+                            }
+                            if (owned != null) ownedProbes[owned.id] = owned
+                        }
+                    }
+                    val snapshot = DashboardDeletion(dashboard, tiles, ownedProbes, isProfileDeletion = true)
+                    // Keep the recovery snapshot even if a later write fails: undo is idempotent.
+                    showUndo(snapshot)
+                    // Remove probes before the profile's cascading tile delete, retaining only
+                    // exact owned probes. If a later write fails, undo can restore the snapshot.
+                    val updatedServers = servers.values.mapNotNull { server ->
+                        val ownedIds = ownedProbes.filterValues { probe ->
+                            tiles.any { it.serverId == server.id && customProbeIdForTile(it.id) == probe.id }
+                        }.keys
+                        val updated = server.copy(customProbes = server.customProbes.filterNot { it.id in ownedIds })
+                        updated.takeIf { it.customProbes != server.customProbes }
+                    }
+                    updatedServers.forEach { repository.upsertServer(it) }
+                    repository.deleteDashboard(dashboardId)
+                    if (dashboardId == _selectedDashboardId.value) {
+                        _selectedDashboardId.value = dashboards.first { it.id != dashboardId }.id
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                _statusBanner.value = "Could not delete profile: ${t.message ?: "unknown error"}"
+            }
+        }
+    }
+
+    fun undoDeletion() {
+        val snapshot = _pendingDeletion.value ?: return
+        if (undoRestoreJob?.isActive == true) return
+        undoExpiryJob?.cancel()
+        undoRestoreJob = viewModelScope.launch {
+            try {
+                mutationMutex.withLock {
+                    repository.upsertDashboard(snapshot.dashboard)
+                    snapshot.tiles.forEach { repository.upsertTile(it) }
+                    snapshot.ownedProbes.values.groupBy { probe ->
+                        snapshot.tiles.first { customProbeIdForTile(it.id) == probe.id }.serverId
+                    }.forEach { (serverId, probes) ->
+                        val server = serverId?.let { repository.getServerById(it) } ?: return@forEach
+                        val existingIds = server.customProbes.mapTo(mutableSetOf()) { it.id }
+                        val missing = probes.filterNot { it.id in existingIds }
+                        if (missing.isNotEmpty()) repository.upsertServer(server.copy(customProbes = server.customProbes + missing))
+                    }
+                    _selectedDashboardId.value = snapshot.dashboard.id
+                    _pendingDeletion.value = null
+                    _statusBanner.value = "Deletion undone"
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                _statusBanner.value = "Undo failed: ${t.message ?: "unknown error"}"
+            }
+        }
+    }
+
+    private fun showUndo(snapshot: DashboardDeletion) {
+        undoExpiryJob?.cancel()
+        _pendingDeletion.value = snapshot
+        undoExpiryJob = viewModelScope.launch {
+            delay(UNDO_WINDOW_MS)
+            _pendingDeletion.value = null
         }
     }
 
     fun triggerPinnedContainer(server: Server, containerName: String, action: ContainerAction) {
-        val prefs = uiState.value.preferences
-        if (prefs.safeReadOnlyMode) {
-            _statusBanner.value = "Blocked: Safe Read-Only Mode is active"
-            return
-        }
-        if (requiresConfirmation(actionIsDestructive = action.isDestructive, prefs = prefs)) {
-            _pendingTileAction.value = PendingTileContainerAction(server, containerName, action)
-            return
-        }
-        executeTileContainerAction(server, containerName, action)
+        requestPinnedContainer(server, containerName, action)
     }
 
     fun confirmTileContainerAction() {
-        val pending = _pendingTileAction.value ?: return
-        _pendingTileAction.value = null
-        executeTileContainerAction(pending.server, pending.containerName, pending.action)
+        // Atomic consumption makes a repeated confirm/dismiss callback a no-op, not a second audit.
+        val pending = _pendingTileAction.getAndUpdate { null } ?: return
+        if (uiState.value.preferences.safeReadOnlyMode) {
+            _statusBanner.value = "Blocked: Safe Read-Only Mode is active"
+            recordBlocked(pending, "Blocked: Safe Read-Only Mode is active")
+            pending.retryJobId?.let(::clearRetryingJob)
+            return
+        }
+        executeTileContainerAction(pending)
     }
 
     fun dismissTileContainerAction() {
-        _pendingTileAction.value = null
+        val pending = _pendingTileAction.getAndUpdate { null } ?: return
+        if (pending.action.isDestructive) {
+            _statusBanner.value = "Blocked: confirmation dismissed"
+            recordBlocked(pending, "Dismissed the confirmation")
+        }
+        pending.retryJobId?.let(::clearRetryingJob)
     }
 
-    private fun executeTileContainerAction(server: Server, containerName: String, action: ContainerAction) {
+    private fun executeTileContainerAction(pending: PendingTileContainerAction) {
         viewModelScope.launch {
-            val container = _pinnedContainers.value["${server.id}:$containerName"]
-                ?: ContainerInfo(id = containerName, shortId = containerName, name = containerName, image = "docker")
-            val res = controller.performContainerAction(server, container, action)
-            refreshPinnedContainers()
-            _statusBanner.value = "${container.name}: ${action.label} (exit ${res.exitCode})"
+            try {
+                val container = pinnedContainer(pending.server, pending.containerName)
+                val res = controller.performContainerAction(pending.server, container, pending.action)
+                refreshPinnedServer(pending.server)
+                _statusBanner.value = if (res.exitCode == 0) {
+                    "${container.name}: ${pending.action.label} succeeded"
+                } else {
+                    "${container.name}: ${pending.action.label} failed (exit ${res.exitCode})"
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                _statusBanner.value = "${pending.containerName}: ${pending.action.label} failed: ${t.message ?: "unknown error"}"
+            } finally {
+                pending.retryJobId?.let(::clearRetryingJob)
+            }
         }
+    }
+
+    private fun pinnedContainer(server: Server, containerName: String): ContainerInfo =
+        _pinnedContainers.value["${server.id}:$containerName"]?.container
+            ?: ContainerInfo(
+                id = containerName,
+                shortId = containerName,
+                name = containerName,
+                image = "unknown",
+                runtime = controller.containerRuntimeFor(server),
+            )
+
+    private fun recordBlocked(pending: PendingTileContainerAction, reason: String) {
+        val container = pinnedContainer(pending.server, pending.containerName)
+        viewModelScope.launch {
+            // Ledger bookkeeping must survive closing the screen while Room is writing.
+            withContext(NonCancellable) {
+                controller.recordBlockedAction(
+                    server = pending.server,
+                    category = AuditCategory.CONTAINER,
+                    actionTitle = "Container ${pending.action.label}: ${container.name}",
+                    command = containerActionCommand(container, pending.action),
+                    reason = reason,
+                )
+            }
+        }
+    }
+
+    fun retryJob(jobId: String) {
+        val job = repository.activeJobs.value.firstOrNull { it.id == jobId } ?: return
+        val action = retryContainerAction(job) ?: run {
+            _statusBanner.value = "This job is not safe to retry automatically"
+            return
+        }
+        if (jobId in _retryingJobs.value) return
+        _retryingJobs.update { it + jobId }
+        viewModelScope.launch {
+            try {
+                val server = repository.getServersOnce().firstOrNull { it.id == job.serverId }
+                if (server == null) {
+                    clearRetryingJob(jobId)
+                    _statusBanner.value = "Cannot retry: node no longer exists"
+                } else {
+                    val containerName = job.title.removePrefix("Container ${action.label}: ")
+                    requestPinnedContainer(server, containerName, action, retryJobId = jobId)
+                }
+            } catch (cancelled: CancellationException) {
+                clearRetryingJob(jobId)
+                throw cancelled
+            } catch (t: Throwable) {
+                clearRetryingJob(jobId)
+                _statusBanner.value = "Cannot retry: ${t.message ?: "unknown error"}"
+            }
+        }
+    }
+
+    private fun requestPinnedContainer(
+        server: Server,
+        containerName: String,
+        action: ContainerAction,
+        retryJobId: String? = null,
+    ) {
+        val prefs = uiState.value.preferences
+        val pending = PendingTileContainerAction(server, containerName, action, retryJobId)
+        if (prefs.safeReadOnlyMode) {
+            _statusBanner.value = "Blocked: Safe Read-Only Mode is active"
+            recordBlocked(pending, "Blocked: Safe Read-Only Mode is active")
+            retryJobId?.let(::clearRetryingJob)
+            return
+        }
+        if (requiresConfirmation(actionIsDestructive = action.isDestructive, prefs = prefs)) {
+            _pendingTileAction.value = pending
+            return
+        }
+        executeTileContainerAction(pending)
+    }
+
+    private fun clearRetryingJob(jobId: String) {
+        _retryingJobs.update { it - jobId }
     }
 
     fun clearCompletedJobs() = repository.clearCompletedJobs()
     fun clearStatusBanner() { _statusBanner.value = null }
+
+    private companion object {
+        const val UNDO_WINDOW_MS = 8_000L
+    }
 }

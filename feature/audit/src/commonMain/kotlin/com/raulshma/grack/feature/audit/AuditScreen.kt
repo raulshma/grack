@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -48,8 +49,15 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -70,11 +78,17 @@ import com.raulshma.grack.core.model.AuditEntry
 import com.raulshma.grack.core.model.AuditOutcome
 import com.raulshma.grack.core.model.ConfirmationLevel
 import com.raulshma.grack.core.model.Formatters
+import com.raulshma.grack.core.model.TriggerSource
 import io.github.vinceglb.filekit.dialogs.FileKitDialogSettings
 import io.github.vinceglb.filekit.dialogs.compose.rememberFileSaverLauncher
 import io.github.vinceglb.filekit.writeString
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.koin.compose.viewmodel.koinViewModel
+
+internal const val AuditChainHeroTag = "audit-chain-hero"
+internal const val AuditVerificationAnnouncementTag = "audit-verification-announcement"
+internal const val AuditFeedbackCardTag = "audit-feedback-card"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -101,15 +115,24 @@ fun AuditScreen(
         dialogSettings = FileKitDialogSettings.createDefault(),
     ) { file ->
         if (file != null) {
+            val format = pendingExportFormat
             scope.launch {
-                val payload = viewModel.buildExportContent(pendingExportFormat)
-                file.writeString(payload)
-                viewModel.setFeedback("Exported audit ledger (${pendingExportFormat.uppercase()})")
+                viewModel.clearFeedback()
+                try {
+                    val payload = viewModel.buildExportContent(format)
+                    file.writeString(payload)
+                    viewModel.reportExportSuccess(format)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    viewModel.reportExportFailure()
+                }
             }
         }
     }
 
     Column(modifier = modifier.fillMaxSize()) {
+        AuditVerificationAnnouncement(state.verification)
         // Editorial Header
         Row(
             modifier = Modifier
@@ -143,55 +166,33 @@ fun AuditScreen(
                 }
             }
 
-            Box {
-                FilledTonalButton(
-                    onClick = { showExportMenu = true },
-                    shape = RoundedCornerShape(999.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                ) {
-                    Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Export")
-                }
-                DropdownMenu(
-                    expanded = showExportMenu,
-                    onDismissRequest = { showExportMenu = false },
-                ) {
-                    listOf("json" to "JSON", "csv" to "CSV", "md" to "Markdown").forEach { (ext, label) ->
-                        DropdownMenuItem(
-                            text = { Text("Export as $label") },
-                            onClick = {
-                                showExportMenu = false
-                                pendingExportFormat = ext
-                                saverLauncher.launch(suggestedName = "grack-audit", extension = ext)
-                            },
-                        )
-                    }
-                }
-            }
+            AuditExportMenu(
+                expanded = showExportMenu,
+                onExpandedChange = { showExportMenu = it },
+                onExportFormat = { format ->
+                    pendingExportFormat = format
+                    saverLauncher.launch(
+                        suggestedName = AuditExportContract.FILE_NAME,
+                        defaultExtension = format,
+                    )
+                },
+            )
         }
 
-        AnimatedVisibility(visible = state.exportFeedback != null) {
-            ExpressiveCard(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                tonalContainerColor = MaterialTheme.colorScheme.secondaryContainer,
-                shape = RoundedCornerShape(18.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = state.exportFeedback.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = { viewModel.setFeedback(null) }) { Text("Dismiss") }
-                }
+        AnimatedVisibility(visible = state.feedback != null) {
+            state.feedback?.let { feedback ->
+                AuditActionFeedbackCard(
+                    feedback = feedback,
+                    onRetry = {
+                        when (feedback.retryAction) {
+                            AuditRetryAction.VERIFY_CHAIN -> viewModel.verifyChain()
+                            AuditRetryAction.PRUNE -> showPruneConfirm = true
+                            AuditRetryAction.EXPORT -> showExportMenu = true
+                            null -> Unit
+                        }
+                    },
+                    onDismiss = viewModel::clearFeedback,
+                )
             }
         }
 
@@ -201,53 +202,10 @@ fun AuditScreen(
             verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
             item(key = "integrity-hero") {
-                val verification = state.verification
-                val isChainValid = verification?.isValid != false
-                val heroBg = if (isChainValid) {
-                    design.statusOkContainer
-                } else {
-                    MaterialTheme.colorScheme.errorContainer
-                }
-                val heroFg = if (isChainValid) {
-                    design.onStatusOkContainer
-                } else {
-                    MaterialTheme.colorScheme.onErrorContainer
-                }
-                val headline = if (isChainValid) "Chain Verified" else "Tamper Alert"
-                val subtitle = when {
-                    verification == null -> "Verifying cryptographic SHA-256 chain..."
-                    verification.isValid -> "${verification.totalEntries} SHA-256 chained events intact"
-                    else -> "Hash mismatch at entry ${verification.brokenEntryId ?: "unknown"} (${verification.totalEntries} scanned)"
-                }
-
-                ExpressiveHeroCard(
-                    eyebrow = "CRYPTOGRAPHIC LEDGER",
-                    headline = headline,
-                    subtitle = subtitle,
-                    containerColor = heroBg,
-                    contentColor = heroFg,
-                    badgeIcon = if (isChainValid) Icons.Rounded.VerifiedUser else Icons.Rounded.Warning,
-                    badgeShape = if (isChainValid) ExpressiveBadgeShape.Cookie9Sided else ExpressiveBadgeShape.SoftBurst,
-                    actions = {
-                        HeroConnectedPillAction(
-                            label = "Verify",
-                            icon = Icons.Rounded.VerifiedUser,
-                            shape = expressiveHorizontalGroupShape(0, 2),
-                            containerColor = heroFg.copy(alpha = 0.14f),
-                            contentColor = heroFg,
-                            onClick = viewModel::verifyChain,
-                            modifier = Modifier.weight(1f),
-                        )
-                        HeroConnectedPillAction(
-                            label = "Prune",
-                            icon = Icons.Rounded.DeleteSweep,
-                            shape = expressiveHorizontalGroupShape(1, 2),
-                            containerColor = heroFg.copy(alpha = 0.14f),
-                            contentColor = heroFg,
-                            onClick = { showPruneConfirm = true },
-                            modifier = Modifier.weight(1f),
-                        )
-                    },
+                AuditVerificationHero(
+                    state = state,
+                    onVerify = viewModel::verifyChain,
+                    onPrune = { showPruneConfirm = true },
                     modifier = Modifier.padding(bottom = 10.dp),
                 )
             }
@@ -263,6 +221,9 @@ fun AuditScreen(
                         query = state.searchQuery,
                         onQueryChange = viewModel::setSearch,
                         placeholder = "Search action, server, or sanitized command...",
+                        modifier = Modifier.semantics(mergeDescendants = true) {
+                            contentDescription = "Search audit events"
+                        },
                     )
                     Row(
                         modifier = Modifier
@@ -271,16 +232,19 @@ fun AuditScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         AuditFilterChip.entries.forEach { chip ->
-                            val selected = state.selectedFilter == chip
+                            val isSelected = state.selectedFilter == chip
                             Surface(
                                 onClick = { viewModel.setFilter(chip) },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .semantics { selected = isSelected },
                                 shape = RoundedCornerShape(999.dp),
-                                color = if (selected) {
+                                color = if (isSelected) {
                                     MaterialTheme.colorScheme.primary
                                 } else {
                                     MaterialTheme.colorScheme.surfaceContainerHigh
                                 },
-                                contentColor = if (selected) {
+                                contentColor = if (isSelected) {
                                     MaterialTheme.colorScheme.onPrimary
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant
@@ -289,7 +253,7 @@ fun AuditScreen(
                                 Text(
                                     text = chip.label,
                                     style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                                     modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
                                 )
                             }
@@ -305,7 +269,7 @@ fun AuditScreen(
                         icon = Icons.Rounded.History,
                         title = if (hasEntries) "No Matching Audit Events" else "No Audit Events Yet",
                         description = if (hasEntries) {
-                            "No logged events match your current search or category filter."
+                            "No logged events match your current search, category, or scheduled filter."
                         } else {
                             "Executed commands, container actions, and host key verifications are cryptographically logged here."
                         },
@@ -343,7 +307,7 @@ fun AuditScreen(
     if (showPruneConfirm) {
         ActionSafetyDialog(
             title = "Prune Expired Audit Events?",
-            description = "Removes audit log entries older than ${state.retentionDays} days and re-anchors the remaining SHA-256 chain.",
+            description = "Removes audit log entries older than ${state.retentionDays} days and re-anchors the remaining SHA-256 chain. This cannot be undone.",
             confirmationLevel = ConfirmationLevel.DIALOG,
             onConfirm = {
                 showPruneConfirm = false
@@ -382,7 +346,7 @@ fun AuditScreen(
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            text = "${entry.serverNameSnapshot} · ${entry.triggerSource.name} · ${Formatters.formatTimestamp(entry.timestampEpochMs)}",
+                            text = "${entry.serverNameSnapshot} · ${entry.triggerSource.displayLabel()} · ${Formatters.formatTimestamp(entry.timestampEpochMs)}",
                             style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -431,6 +395,7 @@ fun AuditScreen(
                     val hashRows = listOf(
                         "Entry ID" to entry.id,
                         "Duration" to Formatters.formatDuration(entry.durationMs),
+                        "Exit Code" to (entry.exitCode?.toString() ?: "Not reported"),
                         "Previous Hash" to entry.prevHash,
                         "Entry Hash" to entry.entryHash,
                     )
@@ -457,6 +422,217 @@ fun AuditScreen(
             }
         }
     }
+}
+
+@Composable
+internal fun AuditVerificationHero(
+    state: AuditUiState,
+    onVerify: () -> Unit,
+    onPrune: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val design = LocalGlassrackDesign.current
+    val verification = state.verification
+    val result = verification.result
+    // A missing result can never be presented as verified, even if a caller supplies an
+    // inconsistent VERIFIED state during restoration or previewing.
+    val verifiedResult = result?.takeIf {
+        verification.status == AuditVerificationStatus.VERIFIED && it.isValid
+    }
+    val verified = verifiedResult != null
+    val failed = verification.status == AuditVerificationStatus.FAILED
+    val failedResult = result?.takeIf { failed && !it.isValid }
+    val pending = !verified && !failed
+    val heroBg = when {
+        verified -> design.statusOkContainer
+        failed -> MaterialTheme.colorScheme.errorContainer
+        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val heroFg = when {
+        verified -> design.onStatusOkContainer
+        failed -> MaterialTheme.colorScheme.onErrorContainer
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    val headline = when {
+        verified -> "Chain Verified"
+        failed -> "Chain Verification Failed"
+        else -> "Verification Pending"
+    }
+    val subtitle = when {
+        pending && state.isPruning -> "Pruning expired events. The retained SHA-256 chain will be checked again."
+        pending -> "Checking the SHA-256 ledger. No integrity result yet."
+        verifiedResult != null -> {
+            val count = verifiedResult.totalEntries
+            val entryLabel = if (count == 1) "event" else "events"
+            "$count SHA-256 chained $entryLabel intact"
+        }
+        failedResult != null -> "Hash mismatch at entry ${failedResult.brokenEntryId ?: "unknown"} (${failedResult.totalEntries} scanned)"
+        else -> verification.failureMessage ?: "The ledger could not be validated. Try again."
+    }
+    val badgeIcon = when {
+        verified -> Icons.Rounded.VerifiedUser
+        failed -> Icons.Rounded.Warning
+        else -> Icons.Rounded.History
+    }
+    val badgeShape = when {
+        verified -> ExpressiveBadgeShape.Cookie9Sided
+        failed -> ExpressiveBadgeShape.SoftBurst
+        else -> ExpressiveBadgeShape.Circle
+    }
+
+    ExpressiveHeroCard(
+        eyebrow = "CRYPTOGRAPHIC LEDGER",
+        headline = headline,
+        subtitle = subtitle,
+        containerColor = heroBg,
+        contentColor = heroFg,
+        badgeIcon = badgeIcon,
+        badgeShape = badgeShape,
+        actions = {
+            HeroConnectedPillAction(
+                label = if (pending) "Verifying…" else "Verify",
+                icon = Icons.Rounded.VerifiedUser,
+                shape = expressiveHorizontalGroupShape(0, 2),
+                containerColor = heroFg.copy(alpha = 0.14f),
+                contentColor = heroFg,
+                onClick = onVerify,
+                enabled = !pending && !state.isPruning,
+                modifier = Modifier.weight(1f),
+            )
+            HeroConnectedPillAction(
+                label = if (state.isPruning) "Pruning…" else "Prune",
+                icon = Icons.Rounded.DeleteSweep,
+                shape = expressiveHorizontalGroupShape(1, 2),
+                containerColor = heroFg.copy(alpha = 0.14f),
+                contentColor = heroFg,
+                onClick = onPrune,
+                enabled = !pending && !state.isPruning,
+                modifier = Modifier.weight(1f),
+            )
+        },
+        modifier = modifier.testTag(AuditChainHeroTag),
+    )
+}
+
+@Composable
+internal fun AuditVerificationAnnouncement(
+    verification: AuditVerificationState,
+    modifier: Modifier = Modifier,
+) {
+    var announcedRevision by remember { mutableStateOf(-1) }
+    LaunchedEffect(verification.revision) {
+        announcedRevision = verification.revision
+    }
+    // Keep the live-region node mounted while pending, then change its text after the
+    // completion frame so repeated identical results still produce an accessibility event.
+    val announcement = if (announcedRevision == verification.revision) {
+        verification.completionAnnouncement.orEmpty()
+    } else {
+        ""
+    }
+    Text(
+        text = announcement,
+        modifier = modifier
+            .size(1.dp)
+            .clipToBounds()
+            .semantics { liveRegion = LiveRegionMode.Polite }
+            .testTag(AuditVerificationAnnouncementTag),
+    )
+}
+
+@Composable
+internal fun AuditExportMenu(
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
+    onExportFormat: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(modifier = modifier) {
+        FilledTonalButton(
+            onClick = { onExpandedChange(true) },
+            shape = RoundedCornerShape(999.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+        ) {
+            Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Export")
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { onExpandedChange(false) },
+        ) {
+            Text(
+                text = "FULL AUDIT LEDGER",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+            Text(
+                text = "Includes every event. Search and filters are not applied.",
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+            AuditExportContract.formats.forEach { format ->
+                DropdownMenuItem(
+                    text = { Text(AuditExportContract.menuLabel(format)) },
+                    onClick = {
+                        onExpandedChange(false)
+                        onExportFormat(format)
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun AuditActionFeedbackCard(
+    feedback: AuditActionFeedback,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val failed = feedback.severity == AuditFeedbackSeverity.FAILURE
+    ExpressiveCard(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .testTag(AuditFeedbackCardTag),
+        tonalContainerColor = if (failed) {
+            MaterialTheme.colorScheme.errorContainer
+        } else {
+            LocalGlassrackDesign.current.statusOkContainer
+        },
+        shape = RoundedCornerShape(18.dp),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = feedback.message,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier
+                    .weight(1f)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+            )
+            if (feedback.retryAction != null) {
+                TextButton(onClick = onRetry) { Text("Retry") }
+            }
+            TextButton(onClick = onDismiss) { Text("Dismiss") }
+        }
+    }
+}
+
+private fun TriggerSource.displayLabel(): String = when (this) {
+    TriggerSource.UI -> "User"
+    TriggerSource.WIDGET -> "Widget"
+    TriggerSource.QUICK_TILE -> "Quick tile"
+    TriggerSource.TERMINAL -> "Terminal"
+    TriggerSource.BACKGROUND_WORKER -> "Background worker"
+    TriggerSource.SCHEDULED -> "Scheduled"
 }
 
 @Composable
@@ -499,7 +675,7 @@ private fun AuditTimelineRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "${entry.serverNameSnapshot} · ${entry.triggerSource.name} · ${Formatters.formatTimestamp(entry.timestampEpochMs)}",
+                    text = "${entry.serverNameSnapshot} · ${entry.triggerSource.displayLabel()} · ${Formatters.formatTimestamp(entry.timestampEpochMs)}",
                     style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -553,9 +729,11 @@ private fun HeroConnectedPillAction(
     contentColor: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     Surface(
         onClick = onClick,
+        enabled = enabled,
         shape = shape,
         color = containerColor,
         contentColor = contentColor,
@@ -636,7 +814,7 @@ private fun outcomeVisuals(entry: AuditEntry): OutcomeVisual {
         )
         AuditOutcome.FAILED -> OutcomeVisual(
             icon = Icons.Rounded.Error,
-            label = entry.exitCode?.let { "EXIT $it" } ?: "FAILED",
+            label = "FAILED",
             containerColor = MaterialTheme.colorScheme.errorContainer,
             contentColor = MaterialTheme.colorScheme.onErrorContainer,
         )

@@ -28,15 +28,19 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Dns
@@ -45,25 +49,29 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FloatingToolbarDefaults
 import androidx.compose.material3.HorizontalFloatingToolbar
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -78,10 +86,19 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.navigation3.runtime.NavBackStack
+import androidx.navigation3.runtime.NavEntryDecorator
+import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
+import androidx.navigation3.runtime.rememberNavBackStack
+import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
+import androidx.savedstate.serialization.SavedStateConfiguration
 import com.raulshma.grack.core.database.GlassrackRepository
 import com.raulshma.grack.core.designsystem.ExpressiveBadgeShape
+import com.raulshma.grack.core.designsystem.ExpressiveEmptyState
+import com.raulshma.grack.core.designsystem.ExpressiveGroupedItem
+import com.raulshma.grack.core.designsystem.ExpressiveSectionHeader
 import com.raulshma.grack.core.designsystem.ExpressiveShapeBadge
 import com.raulshma.grack.core.designsystem.GlassrackTheme
 import com.raulshma.grack.core.designsystem.WindowWidths
@@ -90,33 +107,75 @@ import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.model.UserPreferences
 import com.raulshma.grack.core.security.BiometricGate
 import com.raulshma.grack.core.ssh.HomelabController
+import com.raulshma.grack.feature.audit.AuditFilterChip
 import com.raulshma.grack.feature.audit.AuditScreen
+import com.raulshma.grack.feature.audit.AuditViewModel
 import com.raulshma.grack.feature.overview.OverviewScreen
+import com.raulshma.grack.feature.overview.OverviewViewModel
 import com.raulshma.grack.feature.servers.ServersScreen
+import com.raulshma.grack.feature.servers.ServersViewModel
 import com.raulshma.grack.feature.servers.WidgetPendingContainerAction
 import com.raulshma.grack.feature.settings.SettingsScreen
+import com.raulshma.grack.feature.settings.SnippetScheduleHealth
 import com.raulshma.grack.feature.terminal.TerminalScreen
 import kotlinx.coroutines.launch
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.modules.SerializersModule
+import kotlinx.serialization.modules.polymorphic
+import kotlinx.serialization.modules.subclass
+import kotlinx.serialization.serializer
 import org.koin.compose.koinInject
+import org.koin.compose.viewmodel.koinViewModel
 
-sealed interface GlassrackRoute {
+@Serializable
+sealed interface GlassrackRoute : NavKey {
+    @Serializable
+    @SerialName("glassrack.overview")
     data object Overview : GlassrackRoute
+
+    @Serializable
+    @SerialName("glassrack.servers")
     data class Servers(
         val selectedServerId: String? = null,
     ) : GlassrackRoute
+
+    /**
+     * Only the safe node identity belongs in saved navigation state. A command is a one-shot,
+     * potentially sensitive execution intent and stays in ordinary memory outside this route.
+     */
+    @Serializable
+    @SerialName("glassrack.terminal")
     data class Terminal(
         val serverId: String? = null,
-        val initialCommand: String? = null,
     ) : GlassrackRoute
 
     /**
      * [searchQuery] seeds the audit search field — the last-run row on a runbook and the
      * AUTO update notification deep-link here filtered by node/snippet name.
      */
+    @Serializable
+    @SerialName("glassrack.audit")
     data class Audit(
         val searchQuery: String? = null,
     ) : GlassrackRoute
+
+    @Serializable
+    @SerialName("glassrack.settings")
     data object Settings : GlassrackRoute
+}
+
+/** Navigation3 requires an explicit polymorphic module for its open [NavKey] serializer. */
+internal val GlassrackRouteSavedStateConfiguration = SavedStateConfiguration {
+    serializersModule = SerializersModule {
+        polymorphic(NavKey::class) {
+            subclass(GlassrackRoute.Overview::class, serializer<GlassrackRoute.Overview>())
+            subclass(GlassrackRoute.Servers::class, serializer<GlassrackRoute.Servers>())
+            subclass(GlassrackRoute.Terminal::class, serializer<GlassrackRoute.Terminal>())
+            subclass(GlassrackRoute.Audit::class, serializer<GlassrackRoute.Audit>())
+            subclass(GlassrackRoute.Settings::class, serializer<GlassrackRoute.Settings>())
+        }
+    }
 }
 
 private enum class TopTab(
@@ -131,15 +190,15 @@ private enum class TopTab(
 }
 
 // NavDisplay uses route equality as its entry key, so revisit a destination without duplicating it.
-internal fun MutableList<GlassrackRoute>.navigateTo(route: GlassrackRoute) {
+internal fun MutableList<NavKey>.navigateTo(route: GlassrackRoute) {
     val existingIndex = indexOfLast(route::equals)
     if (existingIndex == lastIndex) return
     if (existingIndex >= 0) removeAt(existingIndex)
     add(route)
 }
 
-internal fun MutableList<GlassrackRoute>.selectServer(serverId: String?) {
-    val current = lastOrNull()
+internal fun MutableList<NavKey>.selectServer(serverId: String?) {
+    val current = lastOrNull() as? GlassrackRoute
     val route = GlassrackRoute.Servers(selectedServerId = serverId)
     when {
         current == route -> Unit
@@ -150,27 +209,83 @@ internal fun MutableList<GlassrackRoute>.selectServer(serverId: String?) {
     }
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalComposeUiApi::class)
+/** Back exits node detail before it leaves Nodes, and never substitutes another target. */
+internal fun MutableList<NavKey>.popForBack(): Boolean {
+    val current = lastOrNull() as? GlassrackRoute ?: return false
+    if (current is GlassrackRoute.Servers && current.selectedServerId != null) {
+        selectServer(null)
+        return true
+    }
+    if (size <= 1) return false
+    removeAt(lastIndex)
+    return true
+}
+
+/** Defaults are not evidence that app lock is disabled; unknown preferences fail closed. */
+internal fun canRenderAppContent(
+    preferencesLoaded: Boolean,
+    biometricAppLock: Boolean,
+    authenticated: Boolean,
+): Boolean = preferencesLoaded && (!biometricAppLock || authenticated)
+
+/** Some platforms report authentication success without supporting the prompt; never trust that. */
+internal suspend fun authenticateIfAvailable(
+    canAuthenticate: () -> Boolean,
+    authenticate: suspend (String, String) -> Boolean,
+): Boolean {
+    val available = canAuthenticate()
+    return available && authenticate("Unlock GRack", "Verify identity to access your homelab vault")
+}
+
+internal enum class NodeTargetStatus { NONE, LOADING, AVAILABLE, UNAVAILABLE }
+
+internal fun nodeTargetStatus(
+    serverId: String?,
+    servers: List<Server>,
+    serversLoaded: Boolean,
+): NodeTargetStatus = when {
+    serverId == null -> NodeTargetStatus.NONE
+    !serversLoaded -> NodeTargetStatus.LOADING
+    servers.any { it.id == serverId } -> NodeTargetStatus.AVAILABLE
+    else -> NodeTargetStatus.UNAVAILABLE
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun GlassrackApp(
     deepLinkServerId: String? = null,
     deepLinkDestination: String? = null,
+    deepLinkRequestId: Long = 0L,
     deepLinkQuery: String? = null,
     deepLinkPendingContainer: String? = null,
     deepLinkPendingAction: String? = null,
     dynamicSeedColor: Color? = null,
     onConsumeDeepLink: () -> Unit = {},
     onDarkThemeChanged: (Boolean) -> Unit = {},
+    scheduleHealth: Map<String, SnippetScheduleHealth> = emptyMap(),
+    onResumeSchedule: (String) -> Unit = {},
+    onClearTerminalHistory: (() -> Unit)? = null,
 ) {
     val repository: GlassrackRepository = koinInject()
     val controller: HomelabController = koinInject()
     val biometricGate: BiometricGate = koinInject()
-    val prefs by repository.preferences.collectAsState(initial = UserPreferences())
-    val servers by repository.servers.collectAsState(initial = emptyList())
+    val loadedPreferences by repository.preferences.collectAsState(initial = null)
+    val loadedServers by repository.servers.collectAsState(initial = null)
+    val prefs = loadedPreferences ?: UserPreferences()
+    val servers = loadedServers.orEmpty()
+    val preferencesLoaded = loadedPreferences != null
+    val serversLoaded = loadedServers != null
     val scope = rememberCoroutineScope()
 
+    // Authentication and every execution intent are deliberately memory-only.
     var unlocked by remember { mutableStateOf(false) }
+    var authenticationInProgress by remember { mutableStateOf(false) }
+    var authenticationUnavailable by remember { mutableStateOf(false) }
+    var previousLockEnabled by remember { mutableStateOf<Boolean?>(null) }
     var fabMenuOpen by remember { mutableStateOf(false) }
+    var quickAction by remember { mutableStateOf<QuickAction?>(null) }
+    var lastQuickSshServerId by rememberSaveable { mutableStateOf<String?>(null) }
+    var lastWakeServerId by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingAddNode by remember { mutableStateOf(false) }
     var pendingTermServerId by remember { mutableStateOf<String?>(null) }
     var pendingTermCmd by remember { mutableStateOf<String?>(null) }
@@ -194,7 +309,12 @@ fun GlassrackApp(
         }
     }
 
-    val backStack = remember { mutableStateListOf<GlassrackRoute>(GlassrackRoute.Overview) }
+    val backStack = rememberNavBackStack(
+        configuration = GlassrackRouteSavedStateConfiguration,
+        elements = arrayOf(GlassrackRoute.Overview),
+    )
+    // One holder shared by the rail and bottom-bar layouts keeps entry state across resize too.
+    val navEntryDecorator = rememberSaveableStateHolderNavEntryDecorator<NavKey>()
 
     val systemDark = isSystemInDarkTheme()
     val effectiveDark = prefs.darkModeOverride ?: systemDark
@@ -202,48 +322,134 @@ fun GlassrackApp(
         onDarkThemeChanged(effectiveDark)
     }
 
-    LaunchedEffect(prefs.biometricAppLock) {
-        if (prefs.biometricAppLock && !unlocked && biometricGate.canAuthenticate()) {
-            unlocked = biometricGate.authenticate("Unlock GRack", "Verify identity to access your homelab vault")
-        } else if (!prefs.biometricAppLock) {
-            unlocked = true
+    suspend fun requestUnlock() {
+        if (!preferencesLoaded || !prefs.biometricAppLock || unlocked || authenticationInProgress) return
+        authenticationInProgress = true
+        authenticationUnavailable = false
+        try {
+            val available = biometricGate.canAuthenticate()
+            unlocked = authenticateIfAvailable(
+                canAuthenticate = { available && biometricGate.canAuthenticate() },
+                authenticate = biometricGate::authenticate,
+            )
+            authenticationUnavailable = !available
+        } finally {
+            authenticationInProgress = false
         }
     }
 
-    LaunchedEffect(deepLinkDestination, deepLinkServerId, deepLinkQuery, deepLinkPendingContainer, deepLinkPendingAction) {
+    LaunchedEffect(preferencesLoaded, prefs.biometricAppLock) {
+        if (!preferencesLoaded) return@LaunchedEffect
+        if (!prefs.biometricAppLock) {
+            unlocked = true
+            authenticationUnavailable = false
+        } else {
+            if (previousLockEnabled != true) {
+                unlocked = false
+                authenticationUnavailable = false
+            }
+            if (!unlocked) requestUnlock()
+        }
+        previousLockEnabled = prefs.biometricAppLock
+    }
+
+    LaunchedEffect(
+        deepLinkRequestId,
+        deepLinkDestination,
+        deepLinkServerId,
+        deepLinkQuery,
+        deepLinkPendingContainer,
+        deepLinkPendingAction,
+        serversLoaded,
+    ) {
         when (deepLinkDestination) {
             "terminal" -> {
-                pendingTermServerId = deepLinkServerId ?: servers.firstOrNull()?.id
-                backStack.navigateTo(GlassrackRoute.Terminal(pendingTermServerId, null))
+                val status = nodeTargetStatus(deepLinkServerId, servers, serversLoaded)
+                if (status == NodeTargetStatus.LOADING) return@LaunchedEffect
+                // A missing target remains visible as an unavailable route, never a first-node fallback.
+                pendingTermServerId = deepLinkServerId.takeIf { status == NodeTargetStatus.AVAILABLE }
+                pendingTermCmd = null
+                backStack.navigateTo(GlassrackRoute.Terminal(deepLinkServerId))
                 onConsumeDeepLink()
             }
             "server" -> {
-                if (deepLinkServerId != null && backStack.singleOrNull() == GlassrackRoute.Overview) {
-                    backStack[0] = GlassrackRoute.Servers()
+                val status = nodeTargetStatus(deepLinkServerId, servers, serversLoaded)
+                if (status == NodeTargetStatus.LOADING) return@LaunchedEffect
+                if (status != NodeTargetStatus.AVAILABLE) {
+                    pendingWidgetServerId = null
+                    pendingWidgetContainer = null
+                    pendingWidgetAction = null
+                } else {
+                    if (deepLinkServerId != null && backStack.singleOrNull() == GlassrackRoute.Overview) {
+                        backStack[0] = GlassrackRoute.Servers()
+                    }
+                    // A destructive widget tap is staged only for a node that still exists.
+                    if (deepLinkPendingContainer != null && deepLinkPendingAction != null) {
+                        pendingWidgetServerId = deepLinkServerId
+                        pendingWidgetContainer = deepLinkPendingContainer
+                        pendingWidgetAction = deepLinkPendingAction
+                    }
                 }
                 backStack.navigateTo(GlassrackRoute.Servers(deepLinkServerId))
-                // Phase 8: a destructive widget tap arrives with the container action to
-                // stage; the node detail surfaces the confirmation dialog for it.
-                if (deepLinkServerId != null && deepLinkPendingContainer != null && deepLinkPendingAction != null) {
-                    pendingWidgetServerId = deepLinkServerId
-                    pendingWidgetContainer = deepLinkPendingContainer
-                    pendingWidgetAction = deepLinkPendingAction
-                }
                 onConsumeDeepLink()
             }
             "audit" -> {
                 backStack.navigateTo(GlassrackRoute.Audit(searchQuery = deepLinkQuery))
                 onConsumeDeepLink()
             }
+            "settings" -> {
+                backStack.navigateTo(GlassrackRoute.Settings)
+                onConsumeDeepLink()
+            }
+            null -> Unit
+            else -> onConsumeDeepLink()
+        }
+    }
+
+    // If a staged action's node disappears while the app is alive, drop only that action;
+    // the route remains available for explicit recovery.
+    LaunchedEffect(serversLoaded, servers, stagedWidgetAction) {
+        if (serversLoaded && stagedWidgetAction != null &&
+            servers.none { it.id == stagedWidgetAction.serverId }
+        ) {
+            pendingWidgetServerId = null
+            pendingWidgetContainer = null
+            pendingWidgetAction = null
+        }
+    }
+
+    LaunchedEffect(serversLoaded, servers, lastQuickSshServerId) {
+        if (serversLoaded && lastQuickSshServerId != null && servers.none { it.id == lastQuickSshServerId }) {
+            lastQuickSshServerId = null
+        }
+    }
+    LaunchedEffect(serversLoaded, servers, lastWakeServerId) {
+        val eligible = servers.filter { it.macAddress.isNotBlank() }
+        if (serversLoaded && lastWakeServerId != null && eligible.none { it.id == lastWakeServerId }) {
+            lastWakeServerId = null
         }
     }
 
     fun navigateTop(tab: TopTab) {
         fabMenuOpen = false
+        quickAction = null
+        val current = backStack.lastOrNull() as? GlassrackRoute
+        val currentTab = when (current) {
+            is GlassrackRoute.Overview -> TopTab.OVERVIEW
+            is GlassrackRoute.Servers -> TopTab.SERVERS
+            is GlassrackRoute.Terminal -> TopTab.TERMINAL
+            is GlassrackRoute.Audit -> TopTab.AUDIT
+            is GlassrackRoute.Settings -> TopTab.SETTINGS
+            null -> TopTab.OVERVIEW
+        }
+        if (currentTab == tab) {
+            if (tab == TopTab.SERVERS) backStack.selectServer(null)
+            return
+        }
         val route = when (tab) {
             TopTab.OVERVIEW -> GlassrackRoute.Overview
             TopTab.SERVERS -> GlassrackRoute.Servers(null)
-            TopTab.TERMINAL -> GlassrackRoute.Terminal(pendingTermServerId, pendingTermCmd)
+            TopTab.TERMINAL -> GlassrackRoute.Terminal()
             TopTab.AUDIT -> GlassrackRoute.Audit(null)
             TopTab.SETTINGS -> GlassrackRoute.Settings
         }
@@ -252,9 +458,10 @@ fun GlassrackApp(
 
     fun openTerminal(serverId: String?, command: String?) {
         fabMenuOpen = false
+        quickAction = null
         pendingTermServerId = serverId
         pendingTermCmd = command
-        backStack.navigateTo(GlassrackRoute.Terminal(serverId, command))
+        backStack.navigateTo(GlassrackRoute.Terminal(serverId))
     }
 
     fun openAddNodeSheet() {
@@ -271,16 +478,13 @@ fun GlassrackApp(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background,
         ) {
-            if (prefs.biometricAppLock && !unlocked && biometricGate.canAuthenticate()) {
+            if (!preferencesLoaded) {
+                VaultLoadingGate()
+            } else if (prefs.biometricAppLock && !unlocked) {
                 BiometricLockGate(
-                    onUnlock = {
-                        scope.launch {
-                            unlocked = biometricGate.authenticate(
-                                "Unlock GRack",
-                                "Verify identity to access your homelab vault",
-                            )
-                        }
-                    },
+                    onUnlock = { scope.launch { requestUnlock() } },
+                    unavailable = authenticationUnavailable,
+                    inProgress = authenticationInProgress,
                 )
             } else {
                 val motionScheme = MaterialTheme.motionScheme
@@ -289,7 +493,7 @@ fun GlassrackApp(
                 val effectsSpec = motionScheme.defaultEffectsSpec<Float>()
                 val fastEffectsSpec = motionScheme.fastEffectsSpec<Float>()
 
-                val current = backStack.lastOrNull() ?: GlassrackRoute.Overview
+                val current = backStack.lastOrNull() as? GlassrackRoute ?: GlassrackRoute.Overview
                 val activeTab = when (current) {
                     is GlassrackRoute.Overview -> TopTab.OVERVIEW
                     is GlassrackRoute.Servers -> TopTab.SERVERS
@@ -356,6 +560,15 @@ fun GlassrackApp(
                             ) {
                                 GlassrackNavDisplay(
                                     backStack = backStack,
+                                    entryDecorator = navEntryDecorator,
+                                    servers = servers,
+                                    serversLoaded = serversLoaded,
+                                    onOpenNodes = { backStack.navigateTo(GlassrackRoute.Servers()) },
+                                    onChooseTerminalNode = {
+                                        pendingTermServerId = null
+                                        pendingTermCmd = null
+                                        backStack.navigateTo(GlassrackRoute.Terminal())
+                                    },
                                     quickActionsOpen = fabMenuOpen,
                                     onDismissQuickActions = { fabMenuOpen = false },
                                     onOpenTerminal = ::openTerminal,
@@ -373,6 +586,14 @@ fun GlassrackApp(
                                         pendingWidgetServerId = null
                                         pendingWidgetContainer = null
                                         pendingWidgetAction = null
+                                    },
+                                    scheduleHealth = scheduleHealth,
+                                    onResumeSchedule = onResumeSchedule,
+                                    onClearTerminalHistory = onClearTerminalHistory,
+                                    onQuickSsh = {
+                                        pendingTermServerId = null
+                                        pendingTermCmd = null
+                                        quickAction = QuickAction.SSH
                                     },
                                 )
 
@@ -392,12 +613,14 @@ fun GlassrackApp(
                                         slideOutVertically(animationSpec = fastSpatialSpec) { -it / 3 },
                                 ) {
                                     SpeedDialActionsColumn(
-                                        servers = servers,
-                                        onWake = { target ->
+                                        onOpenWake = {
                                             fabMenuOpen = false
-                                            scope.launch { controller.sendWakeOnLan(target) }
+                                            quickAction = QuickAction.WAKE
                                         },
-                                        onQuickSsh = { serverId -> openTerminal(serverId, null) },
+                                        onOpenQuickSsh = {
+                                            fabMenuOpen = false
+                                            quickAction = QuickAction.SSH
+                                        },
                                         onAddNode = ::openAddNodeSheet,
                                         horizontalAlignment = Alignment.Start,
                                     )
@@ -429,6 +652,15 @@ fun GlassrackApp(
                         ) {
                             GlassrackNavDisplay(
                                 backStack = backStack,
+                                entryDecorator = navEntryDecorator,
+                                servers = servers,
+                                serversLoaded = serversLoaded,
+                                onOpenNodes = { backStack.navigateTo(GlassrackRoute.Servers()) },
+                                onChooseTerminalNode = {
+                                    pendingTermServerId = null
+                                    pendingTermCmd = null
+                                    backStack.navigateTo(GlassrackRoute.Terminal())
+                                },
                                 quickActionsOpen = fabMenuOpen,
                                 onDismissQuickActions = { fabMenuOpen = false },
                                 onOpenTerminal = ::openTerminal,
@@ -446,6 +678,14 @@ fun GlassrackApp(
                                     pendingWidgetServerId = null
                                     pendingWidgetContainer = null
                                     pendingWidgetAction = null
+                                },
+                                scheduleHealth = scheduleHealth,
+                                onResumeSchedule = onResumeSchedule,
+                                onClearTerminalHistory = onClearTerminalHistory,
+                                onQuickSsh = {
+                                    pendingTermServerId = null
+                                    pendingTermCmd = null
+                                    quickAction = QuickAction.SSH
                                 },
                             )
 
@@ -471,12 +711,14 @@ fun GlassrackApp(
                                         slideOutVertically(animationSpec = spatialSpec) { it / 3 },
                                 ) {
                                     SpeedDialActionsColumn(
-                                        servers = servers,
-                                        onWake = { target ->
+                                        onOpenWake = {
                                             fabMenuOpen = false
-                                            scope.launch { controller.sendWakeOnLan(target) }
+                                            quickAction = QuickAction.WAKE
                                         },
-                                        onQuickSsh = { serverId -> openTerminal(serverId, null) },
+                                        onOpenQuickSsh = {
+                                            fabMenuOpen = false
+                                            quickAction = QuickAction.SSH
+                                        },
                                         onAddNode = ::openAddNodeSheet,
                                         horizontalAlignment = Alignment.End,
                                         modifier = Modifier.padding(bottom = 12.dp),
@@ -517,7 +759,328 @@ fun GlassrackApp(
                         }
                     }
                 }
+
+                quickAction?.let { action ->
+                    QuickActionPickerSheet(
+                        action = action,
+                        servers = servers,
+                        serversLoaded = serversLoaded,
+                        lastSshServerId = lastQuickSshServerId,
+                        lastWakeServerId = lastWakeServerId,
+                        onDismiss = { quickAction = null },
+                        onOpenNodes = {
+                            quickAction = null
+                            backStack.navigateTo(GlassrackRoute.Servers())
+                        },
+                        onAddNode = {
+                            quickAction = null
+                            openAddNodeSheet()
+                        },
+                        onChooseSsh = { serverId ->
+                            lastQuickSshServerId = serverId
+                            openTerminal(serverId, null)
+                        },
+                        onChooseWake = { target ->
+                            lastWakeServerId = target.id
+                            quickAction = null
+                            scope.launch { controller.sendWakeOnLan(target) }
+                        },
+                    )
+                }
             }
+        }
+    }
+}
+
+private enum class QuickAction { SSH, WAKE }
+
+/** Bridge the existing node search/tag ViewModel state through safe saveable identities. */
+@Composable
+private fun RestorableServersScreen(
+    selectedServerId: String?,
+    onSelectServer: (String?) -> Unit,
+    onOpenTerminal: (String, String?) -> Unit,
+    initialOpenAddSheet: Boolean,
+    onConsumedOpenAddSheet: () -> Unit,
+    pendingWidgetContainerAction: WidgetPendingContainerAction?,
+    onConsumePendingWidgetAction: () -> Unit,
+) {
+    val viewModel: ServersViewModel = koinViewModel()
+    val state by viewModel.uiState.collectAsState()
+    var restoredQuery by rememberSaveable { mutableStateOf("") }
+    var restoredTag by rememberSaveable { mutableStateOf("All") }
+    var restorationReady by remember { mutableStateOf(false) }
+
+    LaunchedEffect(viewModel) {
+        viewModel.setSearch(restoredQuery)
+        viewModel.setSelectedTag(restoredTag)
+    }
+    LaunchedEffect(state.searchQuery, state.selectedTag, restorationReady) {
+        if (!restorationReady) {
+            if (state.searchQuery == restoredQuery && state.selectedTag == restoredTag) {
+                restorationReady = true
+            }
+        } else {
+            restoredQuery = state.searchQuery
+            restoredTag = state.selectedTag
+        }
+    }
+
+    ServersScreen(
+        selectedServerId = selectedServerId,
+        onSelectServer = onSelectServer,
+        onOpenTerminal = onOpenTerminal,
+        initialOpenAddSheet = initialOpenAddSheet,
+        onConsumedOpenAddSheet = onConsumedOpenAddSheet,
+        pendingWidgetContainerAction = pendingWidgetContainerAction,
+        onConsumePendingWidgetAction = onConsumePendingWidgetAction,
+        viewModel = viewModel,
+    )
+}
+
+/**
+ * Overview owns dashboard content; this bridge only restores the safe selection identity.
+ * Live runtime/session data remains owned by the existing ViewModel.
+ */
+@Composable
+private fun RestorableOverviewScreen(
+    onOpenServerDetail: (String) -> Unit,
+    onOpenTerminal: (String) -> Unit,
+    onQuickSsh: () -> Unit,
+    onAddNode: () -> Unit,
+    onOpenAudit: (String) -> Unit,
+) {
+    val viewModel: OverviewViewModel = koinViewModel()
+    val state by viewModel.uiState.collectAsState()
+    var restoredDashboardId by rememberSaveable { mutableStateOf<String?>(null) }
+    var restorationReady by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.dashboards, state.selectedDashboardId, restorationReady) {
+        if (state.dashboards.isEmpty()) return@LaunchedEffect
+        if (!restorationReady) {
+            val target = restoredDashboardId?.takeIf { id -> state.dashboards.any { it.id == id } }
+                ?: state.selectedDashboardId
+            restoredDashboardId = target
+            if (state.selectedDashboardId == target) {
+                restorationReady = true
+            } else {
+                viewModel.selectDashboard(target)
+            }
+        } else {
+            restoredDashboardId = state.selectedDashboardId
+        }
+    }
+
+    OverviewScreen(
+        onOpenServerDetail = onOpenServerDetail,
+        onOpenTerminal = onOpenTerminal,
+        onQuickSsh = onQuickSsh,
+        onAddNode = onAddNode,
+        onOpenAudit = onOpenAudit,
+        viewModel = viewModel,
+    )
+}
+
+/** Persist only the query and named filter; audit verification/export state stays transient. */
+@Composable
+private fun RestorableAuditScreen(initialSearchQuery: String?) {
+    val viewModel: AuditViewModel = koinViewModel()
+    val state by viewModel.uiState.collectAsState()
+    var restoredQuery by rememberSaveable { mutableStateOf(initialSearchQuery.orEmpty()) }
+    var restoredFilterName by rememberSaveable { mutableStateOf(AuditFilterChip.ALL.name) }
+    val restoredFilter = remember(restoredFilterName) {
+        runCatching { AuditFilterChip.valueOf(restoredFilterName) }.getOrDefault(AuditFilterChip.ALL)
+    }
+    var restorationReady by remember { mutableStateOf(false) }
+
+    LaunchedEffect(viewModel) {
+        viewModel.setSearch(restoredQuery)
+        viewModel.setFilter(restoredFilter)
+    }
+    LaunchedEffect(state.searchQuery, state.selectedFilter, restorationReady) {
+        if (!restorationReady) {
+            if (state.searchQuery == restoredQuery && state.selectedFilter == restoredFilter) {
+                restorationReady = true
+            }
+        } else {
+            restoredQuery = state.searchQuery
+            restoredFilterName = state.selectedFilter.name
+        }
+    }
+
+    AuditScreen(
+        initialSearchQuery = null,
+        viewModel = viewModel,
+    )
+}
+
+@Composable
+private fun NodeLoadingScreen() {
+    Box(
+        modifier = Modifier.fillMaxSize().padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            CircularProgressIndicator()
+            Text(
+                text = "Loading nodes…",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun NodeUnavailableScreen(
+    onBack: () -> Unit,
+    onOpenNodes: () -> Unit,
+    onChooseAnother: (() -> Unit)? = null,
+    chooseAnotherLabel: String? = null,
+) {
+    Box(
+        modifier = Modifier.fillMaxSize().padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            ExpressiveEmptyState(
+                icon = Icons.Rounded.CloudOff,
+                title = "Node unavailable",
+                description = "This node was deleted or is no longer available. Choose another node " +
+                    "or return to the node list without losing your place.",
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = onBack) { Text("Go Back") }
+                TextButton(onClick = onOpenNodes) { Text("Open Nodes") }
+            }
+            if (onChooseAnother != null && chooseAnotherLabel != null) {
+                Button(onClick = onChooseAnother) { Text(chooseAnotherLabel) }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun QuickActionPickerSheet(
+    action: QuickAction,
+    servers: List<Server>,
+    serversLoaded: Boolean,
+    lastSshServerId: String?,
+    lastWakeServerId: String?,
+    onDismiss: () -> Unit,
+    onOpenNodes: () -> Unit,
+    onAddNode: () -> Unit,
+    onChooseSsh: (String) -> Unit,
+    onChooseWake: (Server) -> Unit,
+) {
+    val eligible = remember(servers, action) {
+        if (action == QuickAction.SSH) servers else servers.filter { it.macAddress.isNotBlank() }
+    }
+    val lastSelectedId = if (action == QuickAction.SSH) lastSshServerId else lastWakeServerId
+    val isWake = action == QuickAction.WAKE
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 12.dp),
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = if (isWake) "Choose Wake Target" else "Choose SSH Node",
+                    style = MaterialTheme.typography.headlineSmall,
+                )
+                Text(
+                    text = if (isWake) {
+                        "Select a node with a configured MAC address. GRack never chooses the first node for you."
+                    } else {
+                        "Select the node to open in SSH. Your last explicit choice is marked when it is still available."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            when {
+                !serversLoaded -> Box(
+                    modifier = Modifier.fillMaxWidth().height(160.dp),
+                    contentAlignment = Alignment.Center,
+                ) { CircularProgressIndicator() }
+                eligible.isEmpty() -> ExpressiveEmptyState(
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                    icon = if (isWake) Icons.Rounded.Bolt else Icons.Rounded.Dns,
+                    title = if (servers.isEmpty()) "No nodes yet" else "No Wake targets",
+                    description = if (servers.isEmpty()) {
+                        "Add a node before starting SSH or sending a Wake-on-LAN packet."
+                    } else {
+                        "Configure a MAC address on at least one node, then choose a Wake target."
+                    },
+                    actionLabel = if (servers.isEmpty()) "Add Node" else "Manage Nodes",
+                    onAction = if (servers.isEmpty()) onAddNode else onOpenNodes,
+                )
+                else -> LazyColumn(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    item {
+                        ExpressiveSectionHeader(
+                            title = if (isWake) "Wake-capable nodes" else "Saved nodes",
+                            count = eligible.size,
+                        )
+                    }
+                    itemsIndexed(eligible, key = { _, server -> server.id }) { index, server ->
+                        ExpressiveGroupedItem(
+                            index = index,
+                            count = eligible.size,
+                            onClick = {
+                                if (isWake) onChooseWake(server) else onChooseSsh(server.id)
+                            },
+                        ) {
+                            Text(
+                                text = server.name,
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            Text(
+                                text = buildString {
+                                    append(server.primaryHost)
+                                    if (server.id == lastSelectedId) append(" · Last used")
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VaultLoadingGate() {
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            CircularProgressIndicator()
+            Text(
+                text = "Opening vault…",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
@@ -525,7 +1088,12 @@ fun GlassrackApp(
 @OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalComposeUiApi::class)
 @Composable
 private fun GlassrackNavDisplay(
-    backStack: MutableList<GlassrackRoute>,
+    backStack: NavBackStack<NavKey>,
+    entryDecorator: NavEntryDecorator<NavKey>,
+    servers: List<Server>,
+    serversLoaded: Boolean,
+    onOpenNodes: () -> Unit,
+    onChooseTerminalNode: () -> Unit,
     quickActionsOpen: Boolean,
     onDismissQuickActions: () -> Unit,
     onOpenTerminal: (String?, String?) -> Unit,
@@ -537,6 +1105,10 @@ private fun GlassrackNavDisplay(
     onConsumedOpenAddSheet: () -> Unit,
     pendingWidgetAction: WidgetPendingContainerAction?,
     onConsumePendingWidgetAction: () -> Unit,
+    scheduleHealth: Map<String, SnippetScheduleHealth>,
+    onResumeSchedule: (String) -> Unit,
+    onClearTerminalHistory: (() -> Unit)?,
+    onQuickSsh: () -> Unit,
 ) {
     val motionScheme = MaterialTheme.motionScheme
     val spatialSpec = motionScheme.defaultSpatialSpec<IntOffset>()
@@ -546,10 +1118,9 @@ private fun GlassrackNavDisplay(
     NavDisplay(
         backStack = backStack,
         onBack = {
-            if (backStack.size > 1) {
-                backStack.removeAt(backStack.lastIndex)
-            }
+            if (quickActionsOpen) onDismissQuickActions() else backStack.popForBack()
         },
+        entryDecorators = listOf(entryDecorator),
         transitionSpec = {
             (fadeIn(animationSpec = effectsSpec) +
                 slideInHorizontally(animationSpec = spatialSpec) { it / 12 })
@@ -567,40 +1138,67 @@ private fun GlassrackNavDisplay(
         },
         entryProvider = entryProvider {
             entry<GlassrackRoute.Overview> {
-                OverviewScreen(
+                RestorableOverviewScreen(
                     onOpenServerDetail = { srvId ->
                         backStack.navigateTo(GlassrackRoute.Servers(selectedServerId = srvId))
                     },
                     onOpenTerminal = { srvId -> onOpenTerminal(srvId, null) },
+                    onQuickSsh = onQuickSsh,
                     onAddNode = onAddNode,
+                    onOpenAudit = { query -> backStack.navigateTo(GlassrackRoute.Audit(searchQuery = query)) },
                 )
             }
             entry<GlassrackRoute.Servers> { route ->
-                ServersScreen(
-                    selectedServerId = route.selectedServerId,
-                    onSelectServer = backStack::selectServer,
-                    onOpenTerminal = onOpenTerminal,
-                    initialOpenAddSheet = pendingAddNode,
-                    onConsumedOpenAddSheet = onConsumedOpenAddSheet,
-                    pendingWidgetContainerAction = pendingWidgetAction,
-                    onConsumePendingWidgetAction = onConsumePendingWidgetAction,
-                )
+                when (nodeTargetStatus(route.selectedServerId, servers, serversLoaded)) {
+                    NodeTargetStatus.LOADING -> NodeLoadingScreen()
+                    NodeTargetStatus.UNAVAILABLE -> NodeUnavailableScreen(
+                        onBack = { backStack.popForBack() },
+                        onOpenNodes = onOpenNodes,
+                    )
+                    NodeTargetStatus.NONE, NodeTargetStatus.AVAILABLE -> RestorableServersScreen(
+                        selectedServerId = route.selectedServerId,
+                        onSelectServer = backStack::selectServer,
+                        onOpenTerminal = onOpenTerminal,
+                        initialOpenAddSheet = pendingAddNode,
+                        onConsumedOpenAddSheet = onConsumedOpenAddSheet,
+                        pendingWidgetContainerAction = pendingWidgetAction,
+                        onConsumePendingWidgetAction = onConsumePendingWidgetAction,
+                    )
+                }
             }
-            entry<GlassrackRoute.Terminal> {
-                TerminalScreen(
-                    pendingOpenServerId = pendingTermServerId,
-                    pendingInitialCommand = pendingTermCmd,
-                    onConsumedPendingLaunch = onConsumedPendingTerminal,
-                )
+            entry<GlassrackRoute.Terminal> { route ->
+                val targetStatus = nodeTargetStatus(route.serverId, servers, serversLoaded)
+                LaunchedEffect(route.serverId, targetStatus) {
+                    if (targetStatus == NodeTargetStatus.UNAVAILABLE) onConsumedPendingTerminal()
+                }
+                when (targetStatus) {
+                    NodeTargetStatus.LOADING -> NodeLoadingScreen()
+                    NodeTargetStatus.UNAVAILABLE -> NodeUnavailableScreen(
+                        onBack = { backStack.popForBack() },
+                        onOpenNodes = onOpenNodes,
+                        onChooseAnother = onChooseTerminalNode,
+                        chooseAnotherLabel = "Choose SSH Node",
+                    )
+                    NodeTargetStatus.NONE, NodeTargetStatus.AVAILABLE -> TerminalScreen(
+                        // Only the matching entry may consume a one-shot launch. Outgoing
+                        // animated entries must never replay a command intended for another route.
+                        pendingOpenServerId = pendingTermServerId?.takeIf { it == route.serverId },
+                        pendingInitialCommand = pendingTermCmd?.takeIf { pendingTermServerId == route.serverId },
+                        onConsumedPendingLaunch = onConsumedPendingTerminal,
+                    )
+                }
             }
             entry<GlassrackRoute.Audit> { route ->
-                AuditScreen(initialSearchQuery = route.searchQuery)
+                RestorableAuditScreen(initialSearchQuery = route.searchQuery)
             }
             entry<GlassrackRoute.Settings> {
                 SettingsScreen(
                     onOpenAudit = { query ->
                         backStack.navigateTo(GlassrackRoute.Audit(searchQuery = query))
                     },
+                    scheduleHealth = scheduleHealth,
+                    onResumeSchedule = onResumeSchedule,
+                    onClearTerminalHistory = onClearTerminalHistory,
                 )
             }
         },
@@ -614,6 +1212,8 @@ private fun GlassrackNavDisplay(
 @Composable
 private fun BiometricLockGate(
     onUnlock: () -> Unit,
+    unavailable: Boolean,
+    inProgress: Boolean,
 ) {
     Box(
         modifier = Modifier
@@ -646,7 +1246,13 @@ private fun BiometricLockGate(
                     textAlign = TextAlign.Center,
                 )
                 Text(
-                    text = "Verify your identity to unlock SSH credentials, telemetry, and node controls.",
+                    text = if (unavailable) {
+                        "Biometric authentication is unavailable. Check device lock and biometric " +
+                            "enrollment in system settings, then retry. GRack stays locked until " +
+                            "your identity is verified."
+                    } else {
+                        "Verify your identity to unlock SSH credentials, telemetry, and node controls."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
@@ -655,6 +1261,7 @@ private fun BiometricLockGate(
             Spacer(Modifier.height(4.dp))
             Button(
                 onClick = onUnlock,
+                enabled = !inProgress,
                 shape = RoundedCornerShape(999.dp),
                 contentPadding = PaddingValues(horizontal = 24.dp, vertical = 14.dp),
             ) {
@@ -665,7 +1272,11 @@ private fun BiometricLockGate(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "Unlock with Biometrics",
+                    text = when {
+                        inProgress -> "Authenticating…"
+                        unavailable -> "Retry Authentication"
+                        else -> "Unlock with Biometrics"
+                    },
                     style = MaterialTheme.typography.labelLarge,
                 )
             }
@@ -778,9 +1389,8 @@ private fun SpeedDialScrim(
 
 @Composable
 private fun SpeedDialActionsColumn(
-    servers: List<Server>,
-    onWake: (Server) -> Unit,
-    onQuickSsh: (String) -> Unit,
+    onOpenWake: () -> Unit,
+    onOpenQuickSsh: () -> Unit,
     onAddNode: () -> Unit,
     horizontalAlignment: Alignment.Horizontal,
     modifier: Modifier = Modifier,
@@ -790,24 +1400,20 @@ private fun SpeedDialActionsColumn(
         horizontalAlignment = horizontalAlignment,
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        servers.firstOrNull { it.macAddress.isNotBlank() }?.let { wolTarget ->
-            SpeedDialPill(
-                label = "Wake ${wolTarget.name.substringBefore('.')}",
-                icon = Icons.Rounded.Bolt,
-                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                onClick = { onWake(wolTarget) },
-            )
-        }
-        servers.firstOrNull()?.let { firstServer ->
-            SpeedDialPill(
-                label = "Quick SSH",
-                icon = Icons.Rounded.Terminal,
-                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                onClick = { onQuickSsh(firstServer.id) },
-            )
-        }
+        SpeedDialPill(
+            label = "Wake Node",
+            icon = Icons.Rounded.Bolt,
+            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            onClick = onOpenWake,
+        )
+        SpeedDialPill(
+            label = "Quick SSH",
+            icon = Icons.Rounded.Terminal,
+            containerColor = MaterialTheme.colorScheme.primaryContainer,
+            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            onClick = onOpenQuickSsh,
+        )
         SpeedDialPill(
             label = "Add Node",
             icon = Icons.Rounded.Add,

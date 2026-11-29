@@ -2,17 +2,27 @@ package com.raulshma.grack.feature.overview
 
 import com.raulshma.grack.core.model.ActiveJob
 import com.raulshma.grack.core.model.AppAlert
+import com.raulshma.grack.core.model.AuditEntry
+import com.raulshma.grack.core.model.AuditOutcome
 import com.raulshma.grack.core.model.ContainerAction
 import com.raulshma.grack.core.model.ContainerInfo
+import com.raulshma.grack.core.model.CustomProbeDefinition
 import com.raulshma.grack.core.model.DashboardProfile
 import com.raulshma.grack.core.model.DashboardTile
 import com.raulshma.grack.core.model.JobPhase
+import com.raulshma.grack.core.model.MetricKind
+import com.raulshma.grack.core.model.MetricSnapshot
 import com.raulshma.grack.core.model.Server
+import com.raulshma.grack.core.model.ServerHealth
 import com.raulshma.grack.core.model.ServerRuntimeState
 import com.raulshma.grack.core.model.TileType
+import com.raulshma.grack.core.model.TriggerSource
 import com.raulshma.grack.core.model.UserPreferences
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /**
  * Phase 8 combine split: the 14-flow monolithic combine in [OverviewViewModel] was replaced
@@ -147,7 +157,16 @@ class OverviewStateReducerTest {
             showActiveJobsSheet = true,
         )
         val transient = OverviewEditorTransient(
-            pinnedContainerStates = mapOf("srv-1:web" to ContainerInfo(id = "abc", shortId = "abc", name = "web", image = "nginx")),
+            pinnedContainerStates = mapOf(
+                "srv-1:web" to PinnedContainerSnapshot(
+                    container = ContainerInfo(id = "abc", shortId = "abc", name = "web", image = "nginx"),
+                    refreshedAtEpochMs = 1_000L,
+                ),
+            ),
+            pollProgress = ClusterPollProgress(total = 1, completed = 1, nodes = mapOf("srv-1" to NodePollProgress("srv-1", "node-a", PollStage.SUCCEEDED))),
+            refreshingPinnedServerIds = setOf("srv-1"),
+            pendingDeletion = DashboardDeletion(dashboards.first(), tiles.take(1), emptyMap()),
+            retryingJobIds = setOf("job-1"),
             statusBanner = "web: Stop (exit 0)",
             pendingTileContainerAction = pending,
         )
@@ -166,11 +185,129 @@ class OverviewStateReducerTest {
             showNewDashboardDialog = false,
             showActiveJobsSheet = true,
             pinnedContainerStates = transient.pinnedContainerStates,
+            pollProgress = transient.pollProgress,
+            refreshingPinnedServerIds = transient.refreshingPinnedServerIds,
+            pendingDeletion = transient.pendingDeletion,
+            retryingJobIds = transient.retryingJobIds,
             statusBanner = "web: Stop (exit 0)",
             pendingTileContainerAction = pending,
         )
 
         assertEquals(expected, assembleOverviewUiState(content, environment, flags, transient))
+    }
+
+    @Test
+    fun missingTelemetryIsUnknownAndFailedRefreshRetainsStaleAge() {
+        val server = servers.getValue("srv-1").server
+        val metric = MetricSnapshot(serverId = server.id, timestampEpochMs = 10_000L, cpuPct = 12f)
+        val unknown = ServerRuntimeState(server = server)
+        val stale = unknown.copy(
+            health = ServerHealth.OFFLINE,
+            latestMetric = metric,
+            lastError = "connection dropped",
+        )
+
+        assertEquals(TelemetryFreshness.UNKNOWN, telemetryFreshness(unknown))
+        assertEquals("Unknown", telemetryStatusLabel(unknown, 10_000L + 300_000L))
+        assertEquals(TelemetryFreshness.STALE, telemetryFreshness(stale))
+        assertEquals("Stale · Updated 5m ago", telemetryStatusLabel(stale, 10_000L + 300_000L))
+        MetricKind.entries.forEach { kind ->
+            assertEquals("Unknown", formatMetricValue(kind, null, server, UserPreferences()), kind.name)
+        }
+    }
+
+    @Test
+    fun pinnedLastGoodDataIsStaleWithAgeAndUnknownHasNoFakeContainer() {
+        val container = ContainerInfo(id = "abc", shortId = "abc", name = "web", image = "nginx")
+        val snapshot = PinnedContainerSnapshot(container, refreshedAtEpochMs = 1_000L, isStale = true)
+
+        assertEquals("Stale · Updated 2m ago", pinnedContainerStatus(snapshot, 121_000L))
+        assertEquals("Unknown", pinnedContainerStatus(null, 121_000L))
+        assertEquals("connection failed", pinnedContainerStatus(PinnedContainerSnapshot(error = "connection failed"), 121_000L))
+    }
+
+    @Test
+    fun tileValidationAndOwnedProbeCleanupAreConservative() {
+        assertEquals(
+            "Choose an available target server",
+            tileValidationError(TileType.COMPOSITE_NODE, null, setOf("srv-1"), null, null),
+        )
+        assertEquals(
+            "Enter the container name",
+            tileValidationError(TileType.PINNED_CONTAINER, "srv-1", setOf("srv-1"), " ", null),
+        )
+        assertEquals(
+            "Enter the shell command",
+            tileValidationError(TileType.CUSTOM_COMMAND, "srv-1", setOf("srv-1"), null, ""),
+        )
+        assertNull(tileValidationError(TileType.CLUSTER_AGGREGATE, null, emptySet(), null, null))
+
+        val tile = DashboardTile(
+            id = "tile-custom",
+            dashboardId = "dash-main",
+            serverId = "srv-1",
+            tileType = TileType.CUSTOM_COMMAND,
+            customCommand = "uptime",
+        )
+        val owned = CustomProbeDefinition(customProbeIdForTile(tile.id), "Custom Probe", "uptime")
+        val unrelated = CustomProbeDefinition("custom_user", "Mine", "df -h")
+        val server = servers.getValue("srv-1").server.copy(customProbes = listOf(owned, unrelated))
+        assertEquals(listOf(unrelated), removeOwnedCustomProbe(server, tile)?.customProbes)
+        assertNull(removeOwnedCustomProbe(server, tile.copy(customCommand = "uptime; edited")))
+    }
+
+    @Test
+    fun pollSummaryDistinguishesPartialAndFailedResults() {
+        val nodes = listOf(
+            NodePollProgress("a", "a", PollStage.SUCCEEDED),
+            NodePollProgress("b", "b", PollStage.PARTIAL, "container runtime unavailable"),
+            NodePollProgress("c", "c", PollStage.FAILED, "offline"),
+        ).associateBy { it.serverId }
+        val progress = ClusterPollProgress(total = 3, completed = 3, nodes = nodes)
+
+        assertFalse(progress.isRunning)
+        assertEquals(1, progress.succeededCount)
+        assertEquals(1, progress.partialCount)
+        assertEquals(1, progress.failedCount)
+        assertEquals("1/3 nodes refreshed · 1 failed · 1 partial", pollResultSummary(progress))
+    }
+
+    @Test
+    fun jobRecoveryCorrelatesAuditAndRetriesOnlyDefinitiveIdempotentFailures() {
+        val job = ActiveJob(
+            id = "job-1",
+            serverId = "srv-1",
+            serverName = "node-a",
+            title = "Container Start: web",
+            commandPreview = "docker start web",
+            phase = JobPhase.FAILED,
+            startedEpochMs = 1_000L,
+            elapsedMs = 500L,
+            exitCode = 1,
+        )
+        val audit = AuditEntry(
+            id = "aud-1",
+            timestampEpochMs = 1_400L,
+            serverId = "srv-1",
+            serverNameSnapshot = "node-a",
+            category = com.raulshma.grack.core.model.AuditCategory.CONTAINER,
+            actionTitle = job.title,
+            commandSanitized = job.commandPreview,
+            triggerSource = TriggerSource.UI,
+            outcome = AuditOutcome.FAILED,
+            exitCode = 1,
+            durationMs = 500L,
+        )
+
+        assertEquals(audit, findAuditEntryForJob(job, listOf(audit)))
+        assertEquals(ContainerAction.START, retryContainerAction(job))
+        assertEquals(ContainerAction.RESTART, retryContainerAction(job.copy(title = "Container Restart: web", commandPreview = "docker restart web")))
+        assertEquals(ContainerAction.STOP, retryContainerAction(job.copy(title = "Container Stop: web", commandPreview = "docker stop web")))
+        assertNull(retryContainerAction(job.copy(exitCode = -1)))
+        assertNull(retryContainerAction(job.copy(phase = JobPhase.CANCELLED)))
+        assertNull(retryContainerAction(job.copy(title = "Container Remove: web", commandPreview = "docker rm -f web")))
+        assertNull(retryContainerAction(job.copy(title = "Run backup", commandPreview = "bash backup.sh")))
+        assertNull(retryContainerAction(job.copy(phase = JobPhase.RUNNING, exitCode = null)))
     }
 
     @Test

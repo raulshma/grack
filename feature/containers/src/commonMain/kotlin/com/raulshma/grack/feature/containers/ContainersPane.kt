@@ -57,6 +57,7 @@ import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.material3.ToggleButtonShapes
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -68,6 +69,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -114,6 +117,12 @@ fun ContainersPane(
 
     LaunchedEffect(server.id) {
         viewModel.loadContainers(server)
+    }
+    DisposableEffect(viewModel) {
+        onDispose {
+            viewModel.cancelPendingActions()
+            viewModel.closeLogs()
+        }
     }
 
     val query = state.searchQuery.trim().lowercase()
@@ -194,31 +203,10 @@ fun ContainersPane(
             }
         }
 
-        AnimatedVisibility(visible = state.feedbackMessage != null) {
-            ExpressiveCard(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                tonalContainerColor = MaterialTheme.colorScheme.secondaryContainer,
-                shape = RoundedCornerShape(18.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = state.feedbackMessage.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = viewModel::clearFeedback) {
-                        Text("Dismiss")
-                    }
-                }
-            }
-        }
+        ContainerFeedbackBanner(
+            feedback = state.feedback,
+            onDismiss = viewModel::clearFeedback,
+        )
 
         if (state.isLoading) {
             LinearWavyProgressIndicator(
@@ -230,6 +218,7 @@ fun ContainersPane(
 
         when {
             totalContainers == 0 && !state.isLoading -> {
+                val unavailable = state.feedback?.refreshFailed == true
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -237,8 +226,12 @@ fun ContainersPane(
                 ) {
                     ExpressiveEmptyState(
                         icon = Icons.Rounded.Inventory2,
-                        title = "No Containers Found",
-                        description = "Docker or Podman containers detected on this node will appear here.",
+                        title = if (unavailable) "Containers unavailable" else "No Containers Found",
+                        description = if (unavailable) {
+                            "The last refresh did not complete. Retry to load containers from ${server.name}."
+                        } else {
+                            "Docker or Podman containers detected on this node will appear here."
+                        },
                         actionLabel = "Refresh",
                         onAction = { viewModel.loadContainers(server) },
                     )
@@ -403,57 +396,13 @@ fun ContainersPane(
         }
     }
 
-    state.pendingConfirmAction?.let { (container, action) ->
+    state.pendingConfirmation?.let { pending ->
         ActionSafetyDialog(
-            title = "${action.label} ${container.name}?",
-            description = "This will execute '${action.label}' on container '${container.name}' (${container.image}) on ${server.name}.",
+            title = pending.dialogTitle,
+            description = pending.dialogDescription,
             confirmationLevel = prefs.destructiveConfirmation,
-            onConfirm = { viewModel.confirmPendingAction(server) },
-            onDismiss = viewModel::dismissPendingAction,
-        )
-    }
-
-    state.pendingConfirmStackVerb?.let { (stack, verb) ->
-        ActionSafetyDialog(
-            title = "Compose $verb on ${stack.projectName}?",
-            description = "Runs '$verb' for the '${stack.projectName}' stack on ${server.name}. " +
-                "'down' stops and removes the stack's containers.",
-            confirmationLevel = prefs.destructiveConfirmation,
-            onConfirm = { viewModel.confirmStackVerb(server) },
-            onDismiss = viewModel::dismissStackVerb,
-        )
-    }
-
-    if (state.pendingConfirmPrune) {
-        ActionSafetyDialog(
-            title = "Prune unused resources?",
-            description = "Removes stopped containers, dangling images and unused networks on ${server.name}. " +
-                "Volumes are kept, but pruned data cannot be recovered.",
-            confirmationLevel = prefs.destructiveConfirmation,
-            onConfirm = { viewModel.confirmPrune(server) },
-            onDismiss = viewModel::dismissPrune,
-        )
-    }
-
-    state.pendingConfirmImageRemove?.let { image ->
-        ActionSafetyDialog(
-            title = "Remove image ${image.repoTag}?",
-            description = "Deletes '${image.repoTag}' (${image.id.take(12)}) from ${server.name}. " +
-                "Containers still using this image must be removed first; deleted image layers cannot be recovered.",
-            confirmationLevel = prefs.destructiveConfirmation,
-            onConfirm = { viewModel.confirmImageRemove(server) },
-            onDismiss = viewModel::dismissImageRemove,
-        )
-    }
-
-    if (state.pendingConfirmDanglingPrune) {
-        ActionSafetyDialog(
-            title = "Prune dangling images?",
-            description = "Removes all untagged (<none>) images on ${server.name}. " +
-                "Dangling layers left behind by rebuilds cannot be recovered.",
-            confirmationLevel = prefs.destructiveConfirmation,
-            onConfirm = { viewModel.confirmDanglingImagePrune(server) },
-            onDismiss = viewModel::dismissDanglingImagePrune,
+            onConfirm = viewModel::confirmPendingConfirmation,
+            onDismiss = viewModel::dismissPendingConfirmation,
         )
     }
 
@@ -584,6 +533,14 @@ fun ContainersPane(
                     }
                 }
 
+                if (state.isLoadingLogs) {
+                    LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                ContainerFeedbackBanner(
+                    feedback = state.logsFeedback,
+                    onDismiss = viewModel::clearLogsFeedback,
+                )
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -688,6 +645,54 @@ fun ContainersPane(
                     }
                 }
                 Spacer(Modifier.height(12.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ContainerFeedbackBanner(
+    feedback: OperationFeedback?,
+    onDismiss: () -> Unit,
+) {
+    AnimatedVisibility(visible = feedback != null) {
+        val current = feedback ?: return@AnimatedVisibility
+        val design = LocalGlassrackDesign.current
+        val containerColor = when (current.outcome) {
+            OperationOutcome.SUCCESS -> design.statusOkContainer
+            OperationOutcome.BLOCKED, OperationOutcome.CANCELLED,
+            OperationOutcome.TIMED_OUT, OperationOutcome.RETRYABLE_FAILURE -> design.statusWarnContainer
+            OperationOutcome.TERMINAL_FAILURE -> design.statusFaultContainer
+        }
+        val contentColor = when (current.outcome) {
+            OperationOutcome.SUCCESS -> design.onStatusOkContainer
+            OperationOutcome.BLOCKED, OperationOutcome.CANCELLED,
+            OperationOutcome.TIMED_OUT, OperationOutcome.RETRYABLE_FAILURE -> design.onStatusWarnContainer
+            OperationOutcome.TERMINAL_FAILURE -> design.onStatusFaultContainer
+        }
+        ExpressiveCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp)
+                .semantics { liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite },
+            tonalContainerColor = containerColor,
+            shape = RoundedCornerShape(18.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = current.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = contentColor,
+                    modifier = Modifier.weight(1f),
+                )
+                if (current.onRetry != null) {
+                    TextButton(onClick = current.onRetry) { Text("Retry") }
+                }
+                TextButton(onClick = onDismiss) { Text("Dismiss") }
             }
         }
     }

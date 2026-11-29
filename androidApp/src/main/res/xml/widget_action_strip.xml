@@ -6,4 +6,5 @@
     android:targetCellHeight="1"
     android:resizeMode="horizontal"
     android:updatePeriodMillis="1800000"
+    android:configure="com.raulshma.grack.widget.WidgetConfigurationActivity"
     android:widgetCategory="home_screen" />

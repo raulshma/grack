@@ -7,10 +7,12 @@ import android.content.pm.ServiceInfo
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.raulshma.grack.GlassrackApplication
-import com.raulshma.grack.MainActivity
 import com.raulshma.grack.R
 import com.raulshma.grack.core.terminal.SshSessionNotifier
 import com.raulshma.grack.core.terminal.TerminalSessionManager
+import com.raulshma.grack.notify.AndroidSshSessionNotifier
+import com.raulshma.grack.notify.NotificationIntents
+import com.raulshma.grack.notify.SshNotificationTarget
 import org.koin.core.context.GlobalContext
 
 /**
@@ -27,8 +29,10 @@ import org.koin.core.context.GlobalContext
  */
 class SshForegroundService : Service() {
 
-    /** Last known session names, so onTimeout can report what was interrupted. */
+    /** Last known session names and ids, so onTimeout reports exactly what was interrupted. */
     private var lastNodeNames: List<String> = emptyList()
+    private var lastServerIds: List<String> = emptyList()
+    private var lastTabIds: List<String> = emptyList()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -49,13 +53,19 @@ class SshForegroundService : Service() {
         val sessionCount = intent?.getIntExtra(EXTRA_COUNT, 1) ?: 1
         val nodeNames = intent?.getStringArrayExtra(EXTRA_NODE_NAMES)?.toList().orEmpty()
         lastNodeNames = nodeNames.ifEmpty { listOf("$sessionCount session(s)") }
+        lastServerIds = intent?.getStringArrayExtra(EXTRA_SERVER_IDS)?.toList().orEmpty()
+        lastTabIds = intent?.getStringArrayExtra(EXTRA_TAB_IDS)?.toList().orEmpty()
 
         val openIntent = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, MainActivity::class.java).apply {
-                putExtra(MainActivity.EXTRA_DEST, "terminal")
-            },
+            NotificationIntents.terminal(
+                context = this,
+                serverId = lastServerIds.singleOrNull(),
+                tabId = lastTabIds.singleOrNull(),
+                serverIds = lastServerIds,
+                tabIds = lastTabIds,
+            ),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val disconnectIntent = PendingIntent.getService(
@@ -95,7 +105,15 @@ class SshForegroundService : Service() {
      */
     override fun onTimeout(startId: Int) {
         runCatching {
-            sshSessionNotifier()?.notifyServiceTimedOut(lastNodeNames)
+            val notifier = sshSessionNotifier() as? AndroidSshSessionNotifier
+            val targets = lastServerIds.indices.map { index ->
+                SshNotificationTarget(
+                    serverId = lastServerIds.getOrNull(index),
+                    tabId = lastTabIds.getOrNull(index),
+                    serverName = lastNodeNames.getOrNull(index) ?: "SSH session",
+                )
+            }.ifEmpty { lastNodeNames.map { SshNotificationTarget(null, null, it) } }
+            if (notifier != null) notifier.notifyServiceTimedOutTargets(targets) else sshSessionNotifier()?.notifyServiceTimedOut(lastNodeNames)
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -112,6 +130,8 @@ class SshForegroundService : Service() {
         const val ACTION_DISCONNECT_ALL = "com.raulshma.grack.DISCONNECT_ALL_SSH_FG"
         const val EXTRA_COUNT = "session_count"
         const val EXTRA_NODE_NAMES = "session_node_names"
+        const val EXTRA_SERVER_IDS = "session_server_ids"
+        const val EXTRA_TAB_IDS = "session_tab_ids"
         const val NOTIFICATION_ID = 4401
     }
 }

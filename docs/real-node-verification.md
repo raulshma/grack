@@ -48,4 +48,16 @@ Claims from roadmap v5 (`6785f77..7d3d346`) that rest on code reading and hermet
 - [ ] POST_NOTIFICATIONS runtime prompt on first launch (Android 13+), once per install
 - [ ] Notification taps deep-link to the right node and screen
 
+## QoL enhancement pass (2026-11-29)
+
+- [ ] Android device: Back ordering, dirty-editor discard, rotation/process-death restoration, and deleted-node deep-link recovery
+- [ ] Android device: biometric lock/confirmation fails closed when authenticator hardware is unavailable, cancelled, or denied
+- [ ] Android device: TalkBack labels/focus order, 200% font reflow, reduced motion, and 780/840 dp tablet resize across core screens
+- [ ] Android device + node: Poll Now partial/all-node failures, Unknown versus Stale telemetry, pinned-container last-good retention, and safe retry
+- [ ] Android device + node: terminal intent/history review staging, PTY resize across reconnect, failed reattach recovery, and foreground-service lifecycle
+- [ ] Android device: per-widget node selection, Quick Settings Wake target chooser, stale/deleted widget targets, and destructive-widget BLOCKED audits
+- [ ] Android device: alert/lost-session notification taps route to the affected node/tab; notification denial remains recoverable
+- [ ] Android device: backup restore preview/confirmation, preference replacement/merge explanation, and malformed-preference recovery
+- [ ] iOS simulator/device: unsupported SSH/file/transfer/tunnel operations are explicitly unavailable and never render as empty/no-op success (simulator compilation is not device verification)
+
 Known feature deferrals (not verification items) live in the v0.0.2 release notes: SOCKS5 dynamic forwarding (JSch exposes no API) and the Podman update scan (a Podman node now reports every container as undetermined, with that reason, instead of a bare count).

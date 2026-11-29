@@ -21,6 +21,8 @@ dependencies {
     implementation(projects.core.terminal)
     // Phase 6: ContentResolver-backed transfer streams bound into Koin from the app module.
     implementation(projects.feature.servers)
+    // MainActivity builds the SnippetScheduleHealth map passed into the shared App shell.
+    implementation(projects.feature.settings)
 
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.appcompat)
@@ -37,6 +39,12 @@ dependencies {
 
     implementation(libs.compose.uiToolingPreview)
     debugImplementation(libs.compose.uiTooling)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlin.test)
+    testImplementation(libs.kotlin.testJunit)
+    testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.robolectric)
 }
 
 android {
@@ -110,5 +118,8 @@ android {
     }
     buildFeatures {
         compose = true
+    }
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
     }
 }

@@ -10,12 +10,22 @@ actual class PlatformSshClient actual constructor(
     private val vault: SecureVault,
     private val repository: GlassrackRepository,
 ) : SshSessionClient {
+    override val capabilities = SshPlatformCapabilities(
+        liveSsh = false,
+        interactiveShell = false,
+        sftp = false,
+        portForwarding = false,
+    )
+
+    private fun unsupported(operation: String): Nothing =
+        throw UnsupportedSshOperationException("$operation is not supported on iOS; use Android for live SSH.")
+
     override suspend fun testConnection(
         server: Server,
         allServers: List<Server>,
         trustFingerprintOnFirstConnect: Boolean,
         transientPassword: String?,
-    ): Result<HostKeyChallenge?> = Result.failure(UnsupportedOperationException("Native iOS SSH transport pending libssh2 integration"))
+    ): Result<HostKeyChallenge?> = Result.failure(unsupported("SSH connection testing"))
 
     override suspend fun execute(
         server: Server,
@@ -23,8 +33,7 @@ actual class PlatformSshClient actual constructor(
         command: String,
         timeoutMs: Long,
         stdinText: String?,
-    ): SshExecResult =
-        SshExecResult(1, "", "Live SSH is not yet supported on iOS; use Android for live SSH transport.", 0L)
+    ): SshExecResult = unsupported("Live SSH command execution")
 
     override suspend fun executeStreaming(
         server: Server,
@@ -36,21 +45,21 @@ actual class PlatformSshClient actual constructor(
     ): SshExecResult = execute(server, allServers, command, timeoutMs ?: 60_000L, stdinText)
 
     override suspend fun openShell(server: Server, allServers: List<Server>, cols: Int, rows: Int): SshShellSession =
-        throw UnsupportedOperationException("Live SSH is not yet supported on iOS; use Android for live SSH transport.")
+        unsupported("Interactive SSH terminals")
 
     override suspend fun listFiles(
         server: Server,
         allServers: List<Server>,
         remotePath: String,
         timeoutMs: Long,
-    ): List<RemoteFileEntry> = emptyList()
+    ): List<RemoteFileEntry> = unsupported("Remote file browsing")
 
     override suspend fun readFileText(
         server: Server,
         allServers: List<Server>,
         remotePath: String,
         timeoutMs: Long,
-    ): String = ""
+    ): String = unsupported("Remote text-file reading")
 
     override suspend fun writeFileTextWithBackup(
         server: Server,
@@ -58,7 +67,7 @@ actual class PlatformSshClient actual constructor(
         remotePath: String,
         newContent: String,
         timeoutMs: Long,
-    ): Boolean = false
+    ): Boolean = unsupported("Remote text-file editing")
 
     override suspend fun uploadFileText(
         server: Server,
@@ -66,7 +75,7 @@ actual class PlatformSshClient actual constructor(
         remotePath: String,
         content: String,
         timeoutMs: Long,
-    ) = Unit
+    ): Unit = unsupported("Remote text-file uploads")
 
     override suspend fun downloadFile(
         server: Server,
@@ -75,7 +84,7 @@ actual class PlatformSshClient actual constructor(
         destination: TransferSink,
         timeoutMs: Long?,
         onProgress: suspend (FileTransferProgress) -> Unit,
-    ): Long = throw UnsupportedOperationException("Binary SFTP transfers are not yet supported on iOS; use Android for live SSH transport.")
+    ): Long = unsupported("Binary SFTP transfers")
 
     override suspend fun uploadFile(
         server: Server,
@@ -85,14 +94,15 @@ actual class PlatformSshClient actual constructor(
         totalBytes: Long,
         timeoutMs: Long?,
         onProgress: suspend (FileTransferProgress) -> Unit,
-    ): Long = throw UnsupportedOperationException("Binary SFTP transfers are not yet supported on iOS; use Android for live SSH transport.")
+    ): Long = unsupported("Binary SFTP transfers")
 
     override suspend fun deployPublicKey(server: Server, allServers: List<Server>, publicKeyOpenSsh: String): SshExecResult =
         execute(server, allServers, "")
 
-    override suspend fun openLocalPortForward(tunnelId: String, server: Server, allServers: List<Server>, localPort: Int, remoteHost: String, remotePort: Int): Int = localPort
+    override suspend fun openLocalPortForward(tunnelId: String, server: Server, allServers: List<Server>, localPort: Int, remoteHost: String, remotePort: Int): Int =
+        unsupported("SSH port forwarding")
 
-    override suspend fun closePortForward(tunnelId: String) = Unit
+    override suspend fun closePortForward(tunnelId: String): Unit = unsupported("SSH port forwarding")
 
     override suspend fun disconnect(serverId: String) = Unit
 
@@ -100,5 +110,6 @@ actual class PlatformSshClient actual constructor(
 }
 
 actual object WakeOnLanSender {
-    actual suspend fun sendDirectMagicPacket(macAddress: String, broadcastIp: String, port: Int) = Unit
+    actual suspend fun sendDirectMagicPacket(macAddress: String, broadcastIp: String, port: Int): Unit =
+        throw UnsupportedSshOperationException("Direct Wake-on-LAN is not supported on iOS; configure a relay node on Android.")
 }

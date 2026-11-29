@@ -22,6 +22,7 @@ import com.raulshma.grack.core.ssh.ContainerStateCache
 import com.raulshma.grack.core.ssh.FileTransferProgress
 import com.raulshma.grack.core.ssh.HomelabController
 import com.raulshma.grack.core.ssh.SshExecResult
+import com.raulshma.grack.core.ssh.SshPlatformCapabilities
 import com.raulshma.grack.core.ssh.SshSessionClient
 import com.raulshma.grack.core.ssh.SshShellSession
 import com.raulshma.grack.core.ssh.TransferSink
@@ -68,6 +69,13 @@ class PendingWidgetActionTest {
 
     /** Records only what the flow under test needs; everything else is a stub. */
     private class StubSshClient : SshSessionClient {
+        override val capabilities = SshPlatformCapabilities(
+            liveSsh = true,
+            interactiveShell = true,
+            sftp = true,
+            portForwarding = true,
+        )
+
         override suspend fun execute(
             server: Server,
             allServers: List<Server>,
@@ -309,10 +317,10 @@ class PendingWidgetActionTest {
             assertEquals(AuditOutcome.BLOCKED, audit.outcome)
             assertTrue(audit.outputSnippet.contains("Safe Read-Only Mode"), audit.outputSnippet)
             // The status banner tells the user why nothing happened.
-            assertTrue(h.viewModel.netFilesState.value.statusMessage == null)
+            assertTrue(h.viewModel.networkFilesState(server.id).statusMessage == null)
             assertTrue(
-                h.viewModel.uiState.value.testStatusMessage?.contains("Safe Read-Only Mode") == true,
-                h.viewModel.uiState.value.testStatusMessage ?: "",
+                h.viewModel.uiState.value.serverStatusMessages?.get(server.id)?.contains("Safe Read-Only Mode") == true,
+                h.viewModel.uiState.value.serverStatusMessages?.get(server.id) ?: "",
             )
         }
     }
@@ -328,8 +336,8 @@ class PendingWidgetActionTest {
 
             assertNull(h.pending())
             assertTrue(
-                h.viewModel.uiState.value.testStatusMessage?.contains("no longer in the cached state") == true,
-                h.viewModel.uiState.value.testStatusMessage ?: "",
+                h.viewModel.uiState.value.serverStatusMessages?.get(server.id)?.contains("no longer in the cached state") == true,
+                h.viewModel.uiState.value.serverStatusMessages?.get(server.id) ?: "",
             )
         }
     }

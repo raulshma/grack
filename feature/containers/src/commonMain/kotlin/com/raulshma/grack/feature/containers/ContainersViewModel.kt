@@ -10,7 +10,6 @@ import com.raulshma.grack.core.model.ConfirmationLevel
 import com.raulshma.grack.core.model.ContainerAction
 import com.raulshma.grack.core.model.ContainerImageInfo
 import com.raulshma.grack.core.model.ContainerInfo
-import com.raulshma.grack.core.model.ContainerState
 import com.raulshma.grack.core.model.NodeUpdateReport
 import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.model.UserPreferences
@@ -21,14 +20,20 @@ import com.raulshma.grack.core.security.BiometricGate
 import com.raulshma.grack.core.ssh.HomelabController
 import com.raulshma.grack.core.ssh.TelemetryParsers
 import com.raulshma.grack.core.ssh.binaryName
+import com.raulshma.grack.core.ssh.shellQuote
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class ContainerFilter {
     ALL,
@@ -36,6 +41,17 @@ enum class ContainerFilter {
     STOPPED,
     STACKS_ONLY,
 }
+
+/** A consumed confirmation owns its originating server and audit metadata, never the UI's current server. */
+data class PendingActionConfirmation(
+    val server: Server,
+    val category: AuditCategory,
+    val actionTitle: String,
+    val command: String,
+    val dialogTitle: String,
+    val dialogDescription: String,
+    internal val execute: suspend () -> Unit,
+)
 
 data class ContainersUiState(
     val isLoading: Boolean = false,
@@ -47,23 +63,48 @@ data class ContainersUiState(
     val activeTransitionIds: Set<String> = emptySet(),
     val logsContainer: ContainerInfo? = null,
     val logsText: String = "",
+    val isLoadingLogs: Boolean = false,
+    val logsFeedback: OperationFeedback? = null,
     val isFollowingLogs: Boolean = false,
     val logsRegexEnabled: Boolean = false,
     val logsWrapLines: Boolean = true,
     val inspectContainer: ContainerInfo? = null,
-    val pendingConfirmAction: Pair<ContainerInfo, ContainerAction>? = null,
-    val pendingConfirmStackVerb: Pair<ComposeStack, String>? = null,
-    val pendingConfirmPrune: Boolean = false,
-    val pendingConfirmImageRemove: ContainerImageInfo? = null,
-    val pendingConfirmDanglingPrune: Boolean = false,
-    val feedbackMessage: String? = null,
+    val pendingConfirmation: PendingActionConfirmation? = null,
+    val isAuthenticating: Boolean = false,
+    val feedback: OperationFeedback? = null,
 )
 
-class ContainersViewModel(
+private interface ContainerBiometrics {
+    fun canAuthenticate(): Boolean
+    suspend fun authenticate(title: String, subtitle: String): Boolean
+}
+
+class ContainersViewModel private constructor(
     private val controller: HomelabController,
     private val repository: GlassrackRepository,
-    private val biometricGate: BiometricGate,
+    private val biometrics: ContainerBiometrics,
 ) : ViewModel() {
+
+    constructor(
+        controller: HomelabController,
+        repository: GlassrackRepository,
+        biometricGate: BiometricGate,
+    ) : this(controller, repository, object : ContainerBiometrics {
+        override fun canAuthenticate(): Boolean = biometricGate.canAuthenticate()
+        override suspend fun authenticate(title: String, subtitle: String): Boolean =
+            biometricGate.authenticate(title, subtitle)
+    })
+
+    internal constructor(
+        controller: HomelabController,
+        repository: GlassrackRepository,
+        canAuthenticate: () -> Boolean,
+        authenticate: suspend (String, String) -> Boolean,
+    ) : this(controller, repository, object : ContainerBiometrics {
+        override fun canAuthenticate(): Boolean = canAuthenticate()
+        override suspend fun authenticate(title: String, subtitle: String): Boolean =
+            authenticate(title, subtitle)
+    })
 
     val preferences: StateFlow<UserPreferences> = repository.preferences
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
@@ -71,29 +112,72 @@ class ContainersViewModel(
     private val _uiState = MutableStateFlow(ContainersUiState())
     val uiState: StateFlow<ContainersUiState> = _uiState.asStateFlow()
 
-    /** Live `logs -f` follow stream; cancelled when the pill toggles off or the sheet closes. */
     private var followJob: Job? = null
+    private var logsLoadJob: Job? = null
+    private var biometricJob: Job? = null
 
     fun loadContainers(server: Server) {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
-            runCatching {
-                // The persisted Phase-3B report drives the "Update" badge on re-polls
-                // (fetchContainers itself never knows the verdicts).
-                val report = NodeUpdateReport.fromJson(server.updateReportJson)
-                val all = controller.fetchContainers(server).withUpdateFlags(report)
-                val (stacks, standalone) = TelemetryParsers.groupComposeStacks(all)
-                // A failed image listing must not blank the container list.
-                val images = runCatching { controller.fetchImages(server) }
-                    .onFailure { Logger.w(it) { "Image listing failed" } }
-                    .getOrDefault(_uiState.value.images)
-                _uiState.update {
-                    it.copy(isLoading = false, stacks = stacks, standalone = standalone, images = images)
+            try {
+                val imageFailure = refreshContainerSnapshot(server)
+                _uiState.update { state ->
+                    state.copy(
+                        isLoading = false,
+                        feedback = imageFailure?.copy(
+                            message = imageFailure.message + if (state.images.isEmpty()) {
+                                "\nNo last-known images are available."
+                            } else {
+                                "\nShowing last-known images until a refresh succeeds."
+                            },
+                            refreshFailed = true,
+                        ),
+                    )
                 }
-            }.onFailure { err ->
-                _uiState.update { it.copy(isLoading = false, feedbackMessage = err.message) }
+            } catch (cancel: CancellationException) {
+                _uiState.update { it.copy(isLoading = false) }
+                throw cancel
+            } catch (error: Throwable) {
+                val hasLastGood = _uiState.value.stacks.isNotEmpty() || _uiState.value.standalone.isNotEmpty()
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        feedback = error.toOperationFeedback("refresh containers on ${server.name}", onRetry = { loadContainers(server) })
+                            .let { failure ->
+                                failure.copy(
+                                    message = failure.message + if (hasLastGood) {
+                                        "\nShowing last-known containers until a refresh succeeds."
+                                    } else {
+                                        "\nNo last-known containers are available."
+                                    },
+                                    refreshFailed = true,
+                                )
+                            },
+                    )
+                }
             }
         }
+    }
+
+    /** Updates lists without replacing the action banner; returns a secondary image-list failure, if any. */
+    private suspend fun refreshContainerSnapshot(server: Server): OperationFeedback? {
+        val report = NodeUpdateReport.fromJson(server.updateReportJson)
+        val all = controller.fetchContainers(server).withUpdateFlags(report)
+        val (stacks, standalone) = TelemetryParsers.groupComposeStacks(all)
+        var images = _uiState.value.images
+        val imageFailure = try {
+            images = controller.fetchImages(server)
+            null
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Throwable) {
+            Logger.w(error) { "Image listing failed" }
+            error.toOperationFeedback("refresh images on ${server.name}", onRetry = { loadContainers(server) })
+        }
+        _uiState.update {
+            it.copy(stacks = stacks, standalone = standalone, images = images)
+        }
+        return imageFailure
     }
 
     fun setSearch(query: String) {
@@ -105,292 +189,490 @@ class ContainersViewModel(
     }
 
     fun requestContainerAction(server: Server, container: ContainerInfo, action: ContainerAction) {
-        val prefs = preferences.value
-        if (prefs.safeReadOnlyMode) {
-            viewModelScope.launch {
-                controller.recordBlockedAction(
-                    server = server,
-                    category = AuditCategory.CONTAINER,
-                    actionTitle = "Blocked ${action.label} on ${container.name}",
-                    command = "${container.runtime.binaryName} ${action.name.lowercase()} ${container.name}",
-                    reason = "Safe Read-Only Mode is active",
-                )
-            }
-            _uiState.update { it.copy(feedbackMessage = "Blocked: Safe Read-Only Mode is enabled") }
-            return
-        }
-
-        val requiresGate = requiresConfirmation(
-            actionIsDestructive = action.isDestructive || container.isCritical,
-            prefs = prefs,
+        val command = containerActionCommand(container, action)
+        requestConfirmation(
+            PendingActionConfirmation(
+                server = server,
+                category = AuditCategory.CONTAINER,
+                actionTitle = "Container ${action.label}: ${container.name}",
+                command = command,
+                dialogTitle = "${action.label} ${container.name}?",
+                dialogDescription = "This will execute '${action.label}' on container '${container.name}' " +
+                    "(${container.image}) on ${server.name}.",
+                execute = { executeContainerAction(server, container, action) },
+            ),
+            destructive = action.isDestructive || container.isCritical,
         )
-
-        if (requiresGate) {
-            if (prefs.destructiveConfirmation == ConfirmationLevel.BIOMETRIC && biometricGate.canAuthenticate()) {
-                viewModelScope.launch {
-                    val ok = biometricGate.authenticate(
-                        title = "${action.label} ${container.name}",
-                        subtitle = "Confirm container operation on ${server.name}",
-                    )
-                    if (ok) {
-                        executeContainerAction(server, container, action)
-                    } else {
-                        controller.recordBlockedAction(
-                            server = server,
-                            category = AuditCategory.CONTAINER,
-                            actionTitle = "Cancelled ${action.label} on ${container.name}",
-                            command = "${container.runtime.binaryName} ${action.name.lowercase()} ${container.name}",
-                            reason = "Biometric confirmation cancelled",
-                        )
-                        _uiState.update { it.copy(feedbackMessage = "Biometric confirmation cancelled") }
-                    }
-                }
-            } else {
-                _uiState.update { it.copy(pendingConfirmAction = container to action) }
-            }
-        } else {
-            executeContainerAction(server, container, action)
-        }
     }
 
-    fun confirmPendingAction(server: Server) {
-        val pending = _uiState.value.pendingConfirmAction ?: return
-        _uiState.update { it.copy(pendingConfirmAction = null) }
-        executeContainerAction(server, pending.first, pending.second)
+    fun confirmPendingConfirmation() {
+        val pending = _uiState.getAndUpdate { state ->
+            if (state.pendingConfirmation == null) state else state.copy(pendingConfirmation = null)
+        }.pendingConfirmation ?: return
+        executeConfirmed(pending)
     }
 
-    fun dismissPendingAction() {
-        _uiState.update { it.copy(pendingConfirmAction = null) }
+    fun dismissPendingConfirmation() {
+        val pending = _uiState.getAndUpdate { state ->
+            if (state.pendingConfirmation == null) state else state.copy(
+                pendingConfirmation = null,
+                feedback = cancelledOperationFeedback(pendingActionDescription(state.pendingConfirmation.actionTitle)),
+            )
+        }.pendingConfirmation ?: return
+        recordPendingBlocked(pending, "Destructive confirmation dismissed")
     }
 
-    private fun executeContainerAction(server: Server, container: ContainerInfo, action: ContainerAction) {
-        viewModelScope.launch {
-            _uiState.update { it.copy(activeTransitionIds = it.activeTransitionIds + container.id) }
-            val result = controller.performContainerAction(server, container, action)
-            val updated = controller.fetchContainers(server)
-            val (stacks, standalone) = TelemetryParsers.groupComposeStacks(updated)
-            _uiState.update {
-                it.copy(
-                    activeTransitionIds = it.activeTransitionIds - container.id,
-                    stacks = stacks,
-                    standalone = standalone,
-                    feedbackMessage = if (result.exitCode == 0) {
-                        "${container.name}: ${action.label} succeeded (${result.durationMs}ms)"
-                    } else {
-                        "${container.name}: ${result.stderr.ifBlank { "Exit ${result.exitCode}" }}"
-                    },
-                )
-            }
-        }
+    /** Called when the pane leaves composition so a visible confirmation is not left silently pending. */
+    fun cancelPendingActions() {
+        val pending = _uiState.getAndUpdate { state ->
+            if (state.pendingConfirmation == null) state else state.copy(
+                pendingConfirmation = null,
+                feedback = cancelledOperationFeedback(pendingActionDescription(state.pendingConfirmation.actionTitle)),
+            )
+        }.pendingConfirmation
+        pending?.let { recordPendingBlocked(it, "Confirmation screen closed before approval") }
+        biometricJob?.takeIf { it.isActive }?.cancel()
     }
 
     fun performComposeStackVerb(server: Server, stack: ComposeStack, verb: String) {
+        requestConfirmation(
+            PendingActionConfirmation(
+                server = server,
+                category = AuditCategory.CONTAINER,
+                actionTitle = "Compose $verb: ${stack.projectName}",
+                command = composeStackCommand(server, stack, verb),
+                dialogTitle = "Compose $verb on ${stack.projectName}?",
+                dialogDescription = "Runs '$verb' for the '${stack.projectName}' stack on ${server.name}. " +
+                    "'down' stops and removes the stack's containers.",
+                execute = { executeStackVerb(server, stack, verb) },
+            ),
+            destructive = isDestructiveComposeVerb(verb),
+        )
+    }
+
+    fun pruneUnused(server: Server) {
+        val bin = controller.containerRuntimeFor(server).binaryName
+        requestConfirmation(
+            PendingActionConfirmation(
+                server = server,
+                category = AuditCategory.CONTAINER,
+                actionTitle = "${bin.replaceFirstChar { it.uppercase() }} System Prune",
+                command = "$bin system prune -f",
+                dialogTitle = "Prune unused resources?",
+                dialogDescription = "Removes stopped containers, dangling images and unused networks on ${server.name}. " +
+                    "Volumes are kept, but pruned data cannot be recovered.",
+                execute = { executePrune(server) },
+            ),
+            destructive = true,
+        )
+    }
+
+    fun requestImageRemove(server: Server, image: ContainerImageInfo) {
+        requestConfirmation(
+            PendingActionConfirmation(
+                server = server,
+                category = AuditCategory.CONTAINER,
+                actionTitle = "Remove image: ${image.repoTag}",
+                command = "${controller.containerRuntimeFor(server).binaryName} rmi ${shellQuote(image.id)}",
+                dialogTitle = "Remove image ${image.repoTag}?",
+                dialogDescription = "Deletes '${image.repoTag}' (${image.id.take(12)}) from ${server.name}. " +
+                    "Containers still using this image must be removed first; deleted image layers cannot be recovered.",
+                execute = { executeImageRemove(server, image) },
+            ),
+            destructive = true,
+        )
+    }
+
+    fun requestDanglingImagePrune(server: Server) {
+        val bin = controller.containerRuntimeFor(server).binaryName
+        requestConfirmation(
+            PendingActionConfirmation(
+                server = server,
+                category = AuditCategory.CONTAINER,
+                actionTitle = "Prune dangling images",
+                command = "$bin image prune -f",
+                dialogTitle = "Prune dangling images?",
+                dialogDescription = "Removes all untagged (<none>) images on ${server.name}. " +
+                    "Dangling layers left behind by rebuilds cannot be recovered.",
+                execute = { executeDanglingImagePrune(server) },
+            ),
+            destructive = true,
+        )
+    }
+
+    private fun requestConfirmation(request: PendingActionConfirmation, destructive: Boolean) {
         val prefs = preferences.value
         if (prefs.safeReadOnlyMode) {
-            _uiState.update { it.copy(feedbackMessage = "Blocked: Safe Read-Only Mode is enabled") }
+            blockConfirmation(request, "Safe Read-Only Mode is active")
             return
         }
-        if (requiresConfirmation(actionIsDestructive = isDestructiveComposeVerb(verb), prefs = prefs)) {
-            _uiState.update { it.copy(pendingConfirmStackVerb = stack to verb) }
+        if (_uiState.value.pendingConfirmation != null || biometricJob?.isActive == true) return
+        if (!requiresConfirmation(actionIsDestructive = destructive, prefs = prefs)) {
+            executeConfirmed(request)
             return
         }
-        executeStackVerb(server, stack, verb)
+        if (prefs.destructiveConfirmation == ConfirmationLevel.BIOMETRIC) {
+            authenticateConfirmation(request)
+        } else {
+            _uiState.update { it.copy(pendingConfirmation = request) }
+        }
     }
 
-    fun confirmStackVerb(server: Server) {
-        val pending = _uiState.value.pendingConfirmStackVerb ?: return
-        _uiState.update { it.copy(pendingConfirmStackVerb = null) }
-        executeStackVerb(server, pending.first, pending.second)
+    private fun authenticateConfirmation(request: PendingActionConfirmation) {
+        val available = try {
+            biometrics.canAuthenticate()
+        } catch (_: Throwable) {
+            false
+        }
+        if (!available) {
+            blockConfirmation(request, "Biometric confirmation is unavailable on this device")
+            return
+        }
+        _uiState.update { it.copy(isAuthenticating = true, feedback = null) }
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
+            try {
+                val approved = biometrics.authenticate(request.actionTitle, "Confirm operation on ${request.server.name}")
+                if (approved) {
+                    executeConfirmed(request)
+                } else {
+                    blockConfirmation(request, "Biometric confirmation cancelled")
+                }
+            } catch (cancel: CancellationException) {
+                withContext(NonCancellable) {
+                    recordBlocked(request, "Biometric confirmation cancelled")
+                }
+                _uiState.update {
+                    it.copy(
+                        isAuthenticating = false,
+                        feedback = cancelledOperationFeedback("biometric confirmation for ${request.actionTitle}"),
+                    )
+                }
+                throw cancel
+            } catch (_: Throwable) {
+                blockConfirmation(request, "Biometric confirmation failed")
+            } finally {
+                if (biometricJob === currentJob) biometricJob = null
+                _uiState.update { it.copy(isAuthenticating = false) }
+            }
+        }
+        biometricJob = job
+        job.start()
     }
 
-    fun dismissStackVerb() {
-        _uiState.update { it.copy(pendingConfirmStackVerb = null) }
-    }
-
-    private fun executeStackVerb(server: Server, stack: ComposeStack, verb: String) {
+    private fun executeConfirmed(request: PendingActionConfirmation) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true) }
-            val res = controller.performComposeStackAction(
+            if (preferences.value.safeReadOnlyMode) {
+                blockConfirmation(request, "Safe Read-Only Mode was enabled before execution")
+                return@launch
+            }
+            request.execute()
+        }
+    }
+
+    private fun blockConfirmation(request: PendingActionConfirmation, reason: String) {
+        _uiState.update {
+            it.copy(
+                pendingConfirmation = null,
+                feedback = if (reason.contains("cancelled", ignoreCase = true)) {
+                    cancelledOperationFeedback("confirmation for ${request.actionTitle}")
+                } else {
+                    OperationFeedback(OperationOutcome.BLOCKED, "Blocked: ${request.actionTitle}. $reason.")
+                },
+            )
+        }
+        recordPendingBlocked(request, reason)
+    }
+
+    private fun recordPendingBlocked(request: PendingActionConfirmation, reason: String) {
+        viewModelScope.launch {
+            // A refusal is already a fact; clearing the screen must not drop its audit entry.
+            withContext(NonCancellable) { recordBlocked(request, reason) }
+        }
+    }
+
+    private suspend fun recordBlocked(request: PendingActionConfirmation, reason: String) {
+        controller.recordBlockedAction(
+            server = request.server,
+            category = request.category,
+            actionTitle = "Blocked ${request.actionTitle}",
+            command = request.command,
+            reason = reason,
+        )
+    }
+
+    private suspend fun executeContainerAction(server: Server, container: ContainerInfo, action: ContainerAction) {
+        _uiState.update { it.copy(activeTransitionIds = it.activeTransitionIds + container.id) }
+        try {
+            val result = controller.performContainerAction(server, container, action)
+            val outcome = result.toOperationFeedback(
+                successMessage = "Completed: ${action.label} on container ${container.name}.",
+                actionDescription = "${action.label.lowercase()} container ${container.name}",
+            )
+            val refreshFailure = if (result.exitCode == 0) {
+                try {
+                    refreshContainerSnapshot(server)
+                } catch (_: CancellationException) {
+                    cancelledOperationFeedback("refresh containers on ${server.name}")
+                } catch (error: Throwable) {
+                    error.toOperationFeedback("refresh containers on ${server.name}", onRetry = { loadContainers(server) })
+                }
+            } else {
+                null
+            }
+            _uiState.update { state ->
+                state.copy(
+                    feedback = refreshFailure?.let { outcome.withRefreshFailure(it, state.stacks.isNotEmpty() || state.standalone.isNotEmpty()) }
+                        ?: outcome,
+                )
+            }
+        } catch (cancel: CancellationException) {
+            _uiState.update { it.copy(feedback = cancelledOperationFeedback("${action.label} on ${container.name}")) }
+            throw cancel
+        } catch (error: Throwable) {
+            _uiState.update {
+                it.copy(feedback = error.toOperationFeedback("${action.label.lowercase()} container ${container.name}"))
+            }
+        } finally {
+            _uiState.update { it.copy(activeTransitionIds = it.activeTransitionIds - container.id) }
+        }
+    }
+
+    private suspend fun executeStackVerb(server: Server, stack: ComposeStack, verb: String) {
+        _uiState.update { it.copy(isLoading = true) }
+        try {
+            val result = controller.performComposeStackAction(
                 server = server,
                 projectName = stack.projectName,
                 workingDir = stack.workingDir,
                 verb = verb,
                 configFiles = stack.configFiles,
             )
-            val updated = controller.fetchContainers(server)
-            val (stacks, standalone) = TelemetryParsers.groupComposeStacks(updated)
-            _uiState.update {
-                it.copy(
-                    isLoading = false,
-                    stacks = stacks,
-                    standalone = standalone,
-                    feedbackMessage = "Stack ${stack.projectName} ($verb): exit ${res.exitCode}",
+            val outcome = result.toOperationFeedback(
+                successMessage = "Completed: Compose $verb on ${stack.projectName}.",
+                actionDescription = "run Compose $verb on ${stack.projectName}",
+            )
+            val refreshFailure = if (result.exitCode == 0) {
+                try {
+                    refreshContainerSnapshot(server)
+                } catch (_: CancellationException) {
+                    cancelledOperationFeedback("refresh containers on ${server.name}")
+                } catch (error: Throwable) {
+                    error.toOperationFeedback("refresh containers on ${server.name}", onRetry = { loadContainers(server) })
+                }
+            } else null
+            _uiState.update { state ->
+                state.copy(
+                    feedback = refreshFailure?.let {
+                        outcome.withRefreshFailure(it, state.stacks.isNotEmpty() || state.standalone.isNotEmpty())
+                    } ?: outcome,
                 )
             }
+        } catch (cancel: CancellationException) {
+            _uiState.update { it.copy(feedback = cancelledOperationFeedback("Compose $verb on ${stack.projectName}")) }
+            throw cancel
+        } catch (error: Throwable) {
+            _uiState.update { it.copy(feedback = error.toOperationFeedback("run Compose $verb on ${stack.projectName}")) }
+        } finally {
+            _uiState.update { it.copy(isLoading = false) }
         }
     }
 
-    fun pruneUnused(server: Server) {
-        val prefs = preferences.value
-        if (prefs.safeReadOnlyMode) {
-            _uiState.update { it.copy(feedbackMessage = "Blocked: Safe Read-Only Mode is enabled") }
-            return
-        }
-        if (requiresConfirmation(actionIsDestructive = true, prefs = prefs)) {
-            _uiState.update { it.copy(pendingConfirmPrune = true) }
-            return
-        }
-        executePrune(server)
-    }
-
-    fun confirmPrune(server: Server) {
-        _uiState.update { it.copy(pendingConfirmPrune = false) }
-        executePrune(server)
-    }
-
-    fun dismissPrune() {
-        _uiState.update { it.copy(pendingConfirmPrune = false) }
-    }
-
-    private fun executePrune(server: Server) {
-        viewModelScope.launch {
-            // Prune the runtime the node actually uses instead of a hardcoded docker.
-            val bin = controller.containerRuntimeFor(server).binaryName
-            val res = controller.executeAuditedAction(
+    private suspend fun executePrune(server: Server) {
+        _uiState.update { it.copy(isLoading = true) }
+        try {
+            val result = controller.executeAuditedAction(
                 server = server,
                 category = AuditCategory.CONTAINER,
-                actionTitle = "${bin.replaceFirstChar { it.uppercase() }} System Prune",
-                command = "$bin system prune -f",
+                actionTitle = pruneTitle(server),
+                command = pruneCommand(server),
             )
-            _uiState.update { it.copy(feedbackMessage = "Prune completed (exit ${res.exitCode})") }
-        }
-    }
-
-    fun requestImageRemove(server: Server, image: ContainerImageInfo) {
-        val prefs = preferences.value
-        if (prefs.safeReadOnlyMode) {
-            _uiState.update { it.copy(feedbackMessage = "Blocked: Safe Read-Only Mode is enabled") }
-            return
-        }
-        if (requiresConfirmation(actionIsDestructive = true, prefs = prefs)) {
-            _uiState.update { it.copy(pendingConfirmImageRemove = image) }
-            return
-        }
-        executeImageRemove(server, image)
-    }
-
-    fun confirmImageRemove(server: Server) {
-        val pending = _uiState.value.pendingConfirmImageRemove ?: return
-        _uiState.update { it.copy(pendingConfirmImageRemove = null) }
-        executeImageRemove(server, pending)
-    }
-
-    fun dismissImageRemove() {
-        _uiState.update { it.copy(pendingConfirmImageRemove = null) }
-    }
-
-    private fun executeImageRemove(server: Server, image: ContainerImageInfo) {
-        viewModelScope.launch {
-            val res = controller.performImageRemove(server, image)
-            val images = runCatching { controller.fetchImages(server) }.getOrDefault(_uiState.value.images)
-            _uiState.update {
-                it.copy(
-                    images = images,
-                    feedbackMessage = if (res.exitCode == 0) {
-                        "Removed image ${image.repoTag}"
-                    } else {
-                        "Remove ${image.repoTag}: ${res.stderr.ifBlank { "Exit ${res.exitCode}" }}"
-                    },
+            val outcome = result.toOperationFeedback("Completed: unused container resources pruned.", "prune unused container resources")
+            val refreshFailure = if (result.exitCode == 0) {
+                try {
+                    refreshContainerSnapshot(server)
+                } catch (_: CancellationException) {
+                    cancelledOperationFeedback("refresh containers on ${server.name}")
+                } catch (error: Throwable) {
+                    error.toOperationFeedback("refresh containers on ${server.name}", onRetry = { loadContainers(server) })
+                }
+            } else null
+            _uiState.update { state ->
+                state.copy(
+                    feedback = refreshFailure?.let { outcome.withRefreshFailure(it, state.stacks.isNotEmpty() || state.standalone.isNotEmpty()) }
+                        ?: outcome,
                 )
             }
+        } catch (cancel: CancellationException) {
+            _uiState.update { it.copy(feedback = cancelledOperationFeedback("prune unused container resources")) }
+            throw cancel
+        } catch (error: Throwable) {
+            _uiState.update { it.copy(feedback = error.toOperationFeedback("prune unused container resources")) }
+        } finally {
+            _uiState.update { it.copy(isLoading = false) }
         }
     }
 
-    fun requestDanglingImagePrune(server: Server) {
-        val prefs = preferences.value
-        if (prefs.safeReadOnlyMode) {
-            _uiState.update { it.copy(feedbackMessage = "Blocked: Safe Read-Only Mode is enabled") }
-            return
-        }
-        if (requiresConfirmation(actionIsDestructive = true, prefs = prefs)) {
-            _uiState.update { it.copy(pendingConfirmDanglingPrune = true) }
-            return
-        }
-        executeDanglingImagePrune(server)
-    }
-
-    fun confirmDanglingImagePrune(server: Server) {
-        _uiState.update { it.copy(pendingConfirmDanglingPrune = false) }
-        executeDanglingImagePrune(server)
-    }
-
-    fun dismissDanglingImagePrune() {
-        _uiState.update { it.copy(pendingConfirmDanglingPrune = false) }
-    }
-
-    private fun executeDanglingImagePrune(server: Server) {
-        viewModelScope.launch {
-            val res = controller.performDanglingImagePrune(server)
-            val images = runCatching { controller.fetchImages(server) }.getOrDefault(_uiState.value.images)
-            _uiState.update {
-                it.copy(
-                    images = images,
-                    feedbackMessage = if (res.exitCode == 0) {
-                        "Dangling images pruned"
-                    } else {
-                        "Dangling prune: ${res.stderr.ifBlank { "Exit ${res.exitCode}" }}"
-                    },
-                )
+    private suspend fun executeImageRemove(server: Server, image: ContainerImageInfo) {
+        try {
+            val result = controller.performImageRemove(server, image)
+            val outcome = result.toOperationFeedback("Completed: removed image ${image.repoTag}.", "remove image ${image.repoTag}")
+            val refreshFailure = if (result.exitCode == 0) refreshImagesAfterMutation(server) else null
+            _uiState.update { state ->
+                state.copy(feedback = refreshFailure?.let { outcome.withRefreshFailure(it, state.images.isNotEmpty()) } ?: outcome)
             }
+        } catch (cancel: CancellationException) {
+            _uiState.update { it.copy(feedback = cancelledOperationFeedback("remove image ${image.repoTag}")) }
+            throw cancel
+        } catch (error: Throwable) {
+            _uiState.update { it.copy(feedback = error.toOperationFeedback("remove image ${image.repoTag}")) }
         }
+    }
+
+    private suspend fun executeDanglingImagePrune(server: Server) {
+        try {
+            val result = controller.performDanglingImagePrune(server)
+            val outcome = result.toOperationFeedback("Completed: dangling images pruned.", "prune dangling images")
+            val refreshFailure = if (result.exitCode == 0) refreshImagesAfterMutation(server) else null
+            _uiState.update { state ->
+                state.copy(feedback = refreshFailure?.let { outcome.withRefreshFailure(it, state.images.isNotEmpty()) } ?: outcome)
+            }
+        } catch (cancel: CancellationException) {
+            _uiState.update { it.copy(feedback = cancelledOperationFeedback("prune dangling images")) }
+            throw cancel
+        } catch (error: Throwable) {
+            _uiState.update { it.copy(feedback = error.toOperationFeedback("prune dangling images")) }
+        }
+    }
+
+    private suspend fun refreshImagesAfterMutation(server: Server): OperationFeedback? = try {
+        val images = controller.fetchImages(server)
+        _uiState.update { it.copy(images = images) }
+        null
+    } catch (_: CancellationException) {
+        cancelledOperationFeedback("refresh images on ${server.name}")
+    } catch (error: Throwable) {
+        error.toOperationFeedback("refresh images on ${server.name}", onRetry = { loadContainers(server) })
     }
 
     fun openLogs(server: Server, container: ContainerInfo) {
-        followJob?.cancel()
-        followJob = null
-        viewModelScope.launch {
-            _uiState.update { it.copy(logsContainer = container, logsText = "Streaming logs for ${container.name}...", isFollowingLogs = false) }
-            val logs = controller.fetchContainerLogs(server, container)
-            _uiState.update { it.copy(logsText = logs.ifBlank { "(no log output)" }) }
+        stopLogJobs()
+        _uiState.update { state ->
+            state.copy(
+                logsContainer = container,
+                logsText = if (state.logsContainer?.id == container.id && state.logsText.isNotBlank()) {
+                    state.logsText
+                } else {
+                    "Loading logs for ${container.name}..."
+                },
+                isLoadingLogs = true,
+                logsFeedback = null,
+                isFollowingLogs = false,
+            )
         }
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
+            try {
+                val logs = controller.fetchContainerLogs(server, container)
+                _uiState.update { state ->
+                    if (state.logsContainer?.id != container.id) state else state.copy(
+                        logsText = logs.ifBlank { "(no log output)" },
+                        logsFeedback = null,
+                    )
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Throwable) {
+                _uiState.update { state ->
+                    if (state.logsContainer?.id != container.id) state else state.copy(
+                        logsText = state.logsText.takeUnless {
+                            it.isBlank() || it.startsWith("Loading logs for ")
+                        } ?: "(logs unavailable)",
+                        logsFeedback = error.toOperationFeedback("load logs for ${container.name}", onRetry = { openLogs(server, container) }),
+                    )
+                }
+            } finally {
+                if (logsLoadJob === currentJob) {
+                    logsLoadJob = null
+                    _uiState.update { state ->
+                        if (state.logsContainer?.id == container.id) state.copy(isLoadingLogs = false) else state
+                    }
+                }
+            }
+        }
+        logsLoadJob = job
+        job.start()
     }
 
     /** Toggles the untimed `logs -f` follow stream for the open logs sheet. */
     fun toggleFollowLogs(server: Server, container: ContainerInfo) {
+        if (_uiState.value.logsContainer?.id != container.id) return
         val current = followJob
         if (current?.isActive == true) {
             current.cancel()
+            _uiState.update { it.copy(isFollowingLogs = false) }
             return
         }
-        var job: Job? = null
-        job = viewModelScope.launch {
-            _uiState.update { it.copy(isFollowingLogs = true) }
+        _uiState.update { it.copy(logsFeedback = null) }
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
+            _uiState.update { state ->
+                if (state.logsContainer?.id == container.id) state.copy(isFollowingLogs = true) else state
+            }
             try {
-                controller.followContainerLogs(server, container) { chunk ->
+                val result = controller.followContainerLogs(server, container) { chunk ->
                     _uiState.update { state ->
+                        if (state.logsContainer?.id != container.id) return@update state
                         val combined = state.logsText + chunk
-                        // Keep the follow buffer bounded; the transport already caps retention.
-                        val bounded = if (combined.length > MAX_FOLLOW_BUFFER_CHARS) {
-                            combined.takeLast(MAX_FOLLOW_BUFFER_CHARS)
-                        } else {
-                            combined
-                        }
-                        state.copy(logsText = bounded)
+                        state.copy(
+                            logsText = if (combined.length > MAX_FOLLOW_BUFFER_CHARS) {
+                                combined.takeLast(MAX_FOLLOW_BUFFER_CHARS)
+                            } else combined,
+                        )
                     }
                 }
+                if (result.exitCode != 0) {
+                    _uiState.update { state ->
+                        if (state.logsContainer?.id != container.id) state else state.copy(
+                            logsFeedback = result.toOperationFeedback(
+                                successMessage = "Completed: log follow for ${container.name}.",
+                                actionDescription = "follow logs for ${container.name}",
+                            ),
+                        )
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Throwable) {
+                _uiState.update { state ->
+                    if (state.logsContainer?.id != container.id) state else state.copy(
+                        logsFeedback = error.toOperationFeedback("follow logs for ${container.name}"),
+                    )
+                }
             } finally {
-                // Only clear when this job is still the active follow (a new follow may
-                // have started while this one was being cancelled).
-                if (followJob === job) followJob = null
-                _uiState.update { it.copy(isFollowingLogs = false) }
+                val stillCurrent = followJob === currentJob
+                if (stillCurrent) followJob = null
+                if (stillCurrent) {
+                    _uiState.update { state ->
+                        if (state.logsContainer?.id == container.id) state.copy(isFollowingLogs = false) else state
+                    }
+                }
             }
         }
+        followJob = job
+        job.start()
+    }
+
+    private fun stopLogJobs() {
+        followJob?.cancel()
+        logsLoadJob?.cancel()
+        followJob = null
+        logsLoadJob = null
     }
 
     fun closeLogs() {
-        followJob?.cancel()
-        followJob = null
-        _uiState.update { it.copy(logsContainer = null, logsText = "", isFollowingLogs = false) }
+        stopLogJobs()
+        _uiState.update { it.copy(logsContainer = null, logsText = "", isLoadingLogs = false, logsFeedback = null, isFollowingLogs = false) }
     }
 
     fun setLogsRegexEnabled(enabled: Boolean) {
@@ -410,15 +692,64 @@ class ContainersViewModel(
     }
 
     fun clearFeedback() {
-        _uiState.update { it.copy(feedbackMessage = null) }
+        _uiState.update { it.copy(feedback = null) }
+    }
+
+    fun clearLogsFeedback() {
+        _uiState.update { it.copy(logsFeedback = null) }
     }
 
     fun setFeedback(message: String) {
-        _uiState.update { it.copy(feedbackMessage = message) }
+        _uiState.update { it.copy(feedback = OperationFeedback(OperationOutcome.SUCCESS, message)) }
     }
 
+    override fun onCleared() {
+        stopLogJobs()
+        biometricJob?.cancel()
+        super.onCleared()
+    }
+
+    private fun containerActionCommand(container: ContainerInfo, action: ContainerAction): String {
+        val bin = container.runtime.binaryName
+        return when (action) {
+            ContainerAction.START -> "$bin start ${container.name}"
+            ContainerAction.STOP -> "$bin stop ${container.name}"
+            ContainerAction.RESTART -> "$bin restart ${container.name}"
+            ContainerAction.PAUSE -> "$bin pause ${container.name}"
+            ContainerAction.UNPAUSE -> "$bin unpause ${container.name}"
+            ContainerAction.KILL -> "$bin kill ${container.name}"
+            ContainerAction.REMOVE -> "$bin rm -f ${container.name}"
+            ContainerAction.PULL_RECREATE -> if (!container.composeWorkingDir.isNullOrBlank() && !container.composeService.isNullOrBlank()) {
+                "cd '${container.composeWorkingDir}' && $bin compose pull '${container.composeService}' && $bin compose up -d '${container.composeService}'"
+            } else {
+                "$bin pull '${container.image}'"
+            }
+        }
+    }
+
+    private fun composeStackCommand(server: Server, stack: ComposeStack, verb: String): String {
+        val bin = controller.containerRuntimeFor(server).binaryName
+        val files = stack.configFiles?.split(',')?.map(String::trim)?.filter(String::isNotEmpty)
+            .orEmpty().joinToString(" ") { "-f ${shellQuote(it)}" }
+        val cdPrefix = if (!stack.workingDir.isNullOrBlank()) "cd '${stack.workingDir}' && " else ""
+        val base = buildString {
+            append("$bin compose")
+            if (stack.workingDir.isNullOrBlank()) append(" -p ").append(shellQuote(stack.projectName))
+            if (files.isNotEmpty()) append(" ").append(files)
+        }
+        return if (verb.trim().equals("update", ignoreCase = true)) {
+            "$cdPrefix$base pull && $base up -d"
+        } else {
+            "$cdPrefix$base $verb"
+        }
+    }
+
+    private fun pruneCommand(server: Server) = "${controller.containerRuntimeFor(server).binaryName} system prune -f"
+    private fun pruneTitle(server: Server) = "${controller.containerRuntimeFor(server).binaryName.replaceFirstChar { it.uppercase() }} System Prune"
+
+    private fun pendingActionDescription(title: String) = title
+
     private companion object {
-        /** Bound for the accumulated follow-log text kept in UI state. */
         const val MAX_FOLLOW_BUFFER_CHARS: Int = 400_000
     }
 }

@@ -25,6 +25,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 actual class TerminalController actual constructor(
@@ -55,6 +56,11 @@ actual class TerminalController actual constructor(
     actual fun reattach(shellSession: SshShellSession) {
         this.shellSession = shellSession
         collectOutput(shellSession)
+    }
+
+    actual fun reconcileDimensions(cols: Int, rows: Int) {
+        if (cols <= 0 || rows <= 0) return
+        scope.launch { shellSession.resizePty(cols, rows) }
     }
 
     actual fun sendExtraKey(key: ExtraKeyCode) {
@@ -93,6 +99,7 @@ actual class TerminalController actual constructor(
 
     actual fun close() {
         scope.launch { shellSession.close() }
+        scope.cancel()
     }
 }
 

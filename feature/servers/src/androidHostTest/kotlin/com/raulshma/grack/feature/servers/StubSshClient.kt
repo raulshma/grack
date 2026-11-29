@@ -5,6 +5,7 @@ import com.raulshma.grack.core.model.RemoteFileEntry
 import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.ssh.FileTransferProgress
 import com.raulshma.grack.core.ssh.SshExecResult
+import com.raulshma.grack.core.ssh.SshPlatformCapabilities
 import com.raulshma.grack.core.ssh.SshSessionClient
 import com.raulshma.grack.core.ssh.SshShellSession
 import com.raulshma.grack.core.ssh.TransferSink
@@ -12,6 +13,13 @@ import com.raulshma.grack.core.ssh.TransferSource
 
 /** Answer-everything [SshSessionClient] for view-model tests that never reach a node. */
 internal class StubSshClient : SshSessionClient {
+    override val capabilities = SshPlatformCapabilities(
+        liveSsh = true,
+        interactiveShell = true,
+        sftp = true,
+        portForwarding = true,
+    )
+
     override suspend fun execute(server: Server, allServers: List<Server>, command: String, timeoutMs: Long, stdinText: String?): SshExecResult =
         SshExecResult(0, "", "", 1L)
 

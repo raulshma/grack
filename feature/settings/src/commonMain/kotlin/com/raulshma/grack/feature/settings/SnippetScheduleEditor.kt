@@ -27,6 +27,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.raulshma.grack.core.designsystem.LocalGlassrackDesign
+import com.raulshma.grack.core.designsystem.OperationAction
+import com.raulshma.grack.core.designsystem.OperationFeedback
+import com.raulshma.grack.core.designsystem.OperationFeedbackBanner
+import com.raulshma.grack.core.designsystem.OperationFeedbackKind
 import com.raulshma.grack.core.designsystem.monoNumericStyle
 import com.raulshma.grack.core.model.ScheduleSpec
 import com.raulshma.grack.core.model.ScheduleValidation
@@ -36,6 +40,12 @@ import com.raulshma.grack.core.model.parseScheduleSpec
 import com.raulshma.grack.core.model.snippetTargetServers
 import com.raulshma.grack.core.model.serializeScheduleSpec
 import com.raulshma.grack.core.model.validateSnippetSchedule
+
+data class SnippetScheduleHealth(
+    val status: String,
+    val reason: String,
+    val resumable: Boolean,
+)
 
 /**
  * Schedule editor for a Command Runbook (Phase 4). The interval pill row maps directly to
@@ -50,6 +60,8 @@ fun SnippetScheduleEditorDialog(
     servers: List<Server>,
     onSave: (specRaw: String?, targets: List<String>) -> Unit,
     onDismiss: () -> Unit,
+    health: SnippetScheduleHealth? = null,
+    onResume: () -> Unit = {},
 ) {
     val design = LocalGlassrackDesign.current
     var specDraft by remember { mutableStateOf(parseScheduleSpec(snippet.scheduleSpec)) }
@@ -126,6 +138,24 @@ fun SnippetScheduleEditorDialog(
                         )
                     }
                     ScheduleValidation.Valid -> Unit
+                }
+
+                health?.let { scheduleHealth ->
+                    OperationFeedbackBanner(
+                        feedback = OperationFeedback(
+                            kind = if (scheduleHealth.resumable) {
+                                OperationFeedbackKind.RETRYABLE_FAILURE
+                            } else {
+                                OperationFeedbackKind.BLOCKED
+                            },
+                            message = "${scheduleHealth.status}: ${scheduleHealth.reason}",
+                            retry = if (scheduleHealth.resumable) {
+                                OperationAction("Resume schedule", onResume)
+                            } else {
+                                null
+                            },
+                        ),
+                    )
                 }
 
                 Text(

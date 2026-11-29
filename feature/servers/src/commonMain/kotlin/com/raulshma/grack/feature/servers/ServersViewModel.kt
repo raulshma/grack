@@ -54,8 +54,9 @@ data class ServersUiState(
     val selectedTag: String = "All",
     val hostKeyChallenge: HostKeyChallenge? = null,
     val dismissedHostKeyChallenge: HostKeyChallenge? = null,
-    val testStatusMessage: String? = null,
-    val isTestingConnection: Boolean = false,
+    /** Feedback is addressed to its node, so a failed action cannot surface under another node. */
+    val serverStatusMessages: Map<String, String> = emptyMap(),
+    val testingServerIds: Set<String> = emptySet(),
     /** Node ids that have a dedicated sudo password stored at `srv_sudo_<serverId>`. */
     val sudoSecretServerIds: Set<String> = emptySet(),
     /** A destructive widget tap awaiting in-app confirmation on the node detail (Phase 8). */
@@ -86,19 +87,36 @@ data class WidgetPendingContainerAction(
     val action: ContainerAction,
 )
 
+data class ContentLoadState(
+    val isLoading: Boolean = false,
+    val hasLoaded: Boolean = false,
+    val error: String? = null,
+)
+
 data class NetworkAndFilesState(
+    val serverId: String,
     val interfaces: List<NetworkInterfaceInfo> = emptyList(),
     val ports: List<NetworkPortInfo> = emptyList(),
+    val networkLoad: ContentLoadState = ContentLoadState(),
+    val filesLoad: ContentLoadState = ContentLoadState(),
     val currentPath: String = "/",
     val files: List<RemoteFileEntry> = emptyList(),
     val openedFilePath: String? = null,
     val openedFileOriginal: String = "",
     val openedFileDraft: String = "",
+    val openedFileLoading: Boolean = false,
+    val openedFileError: String? = null,
+    val isSavingFile: Boolean = false,
     val statusMessage: String? = null,
     /** Currently running streamed binary transfers (progress rows + per-row cancel). */
     val activeTransfers: List<ActiveFileTransfer> = emptyList(),
     /** Set when a transfer above the size threshold awaits explicit confirmation. */
     val pendingTransferConfirmation: PendingTransferConfirmation? = null,
+    /** Live-only tunnel progress/errors, keyed by durable tunnel definition id. */
+    val tunnelStates: Map<String, TunnelRuntimeState> = emptyMap(),
+    internal val networkRequestId: Long = 0L,
+    internal val filesRequestId: Long = 0L,
+    internal val openFileRequestId: Long = 0L,
 )
 
 enum class FileTransferDirection { DOWNLOAD, UPLOAD }
@@ -106,6 +124,7 @@ enum class FileTransferDirection { DOWNLOAD, UPLOAD }
 /** One running streamed binary transfer, rendered as a progress row with a Cancel pill. */
 data class ActiveFileTransfer(
     val id: String,
+    val serverId: String,
     val direction: FileTransferDirection,
     val remotePath: String,
     val localFileName: String,
@@ -122,6 +141,7 @@ data class ActiveFileTransfer(
 
 /** A transfer above [LARGE_TRANSFER_CONFIRM_BYTES] the user must confirm before it starts. */
 data class PendingTransferConfirmation(
+    val serverId: String,
     val direction: FileTransferDirection,
     val remotePath: String,
     val localName: String,
@@ -184,8 +204,8 @@ class ServersViewModel(
     private val _search = MutableStateFlow("")
     private val _selectedTag = MutableStateFlow("All")
     private val _challenge = MutableStateFlow<HostKeyChallenge?>(null)
-    private val _testMsg = MutableStateFlow<String?>(null)
-    private val _testing = MutableStateFlow(false)
+    private val _testMsg = MutableStateFlow<Map<String, String>>(emptyMap())
+    private val _testing = MutableStateFlow<Set<String>>(emptySet())
 
     /** Servers whose host-key challenge the user explicitly blocked ("Block" button). */
     private val _dismissedHostKeyServerIds = MutableStateFlow<Set<String>>(emptySet())
@@ -196,17 +216,25 @@ class ServersViewModel(
     /** Destructive widget tap staged for in-app confirmation (Phase 8); null when none. */
     private val _pendingWidgetAction = MutableStateFlow<WidgetPendingContainerAction?>(null)
 
-    private val _netFiles = MutableStateFlow(NetworkAndFilesState())
-    val netFilesState: StateFlow<NetworkAndFilesState> = _netFiles.asStateFlow()
+    private val _netFiles = MutableStateFlow<Map<String, NetworkAndFilesState>>(emptyMap())
+    val networkFilesStates: StateFlow<Map<String, NetworkAndFilesState>> = _netFiles.asStateFlow()
 
-    /** Live transfer jobs by transfer id; cancel disconnects the channel via the transport. */
-    private val transferJobs = mutableMapOf<String, Job>()
+    fun networkFilesState(serverId: String): NetworkAndFilesState =
+        _netFiles.value[serverId] ?: NetworkAndFilesState(serverId = serverId)
 
-    /** Stashed picks waiting on the large-transfer confirmation dialog. */
-    private var pendingDownloadServer: Server? = null
-    private var pendingDownloadDestination: PlatformFile? = null
-    private var pendingUploadServer: Server? = null
-    private var pendingUploadSource: PlatformFile? = null
+    private val networkRequestIds = mutableMapOf<String, Long>()
+    private val filesRequestIds = mutableMapOf<String, Long>()
+    private val openFileRequestIds = mutableMapOf<String, Long>()
+
+    /** Live transfer jobs by transfer id; the server id prevents cross-node cancellation. */
+    private val transferJobs = mutableMapOf<String, Pair<String, Job>>()
+
+    private data class PendingDownloadPick(val server: Server, val destination: PlatformFile)
+    private data class PendingUploadPick(val server: Server, val source: PlatformFile)
+
+    /** Stashed picks waiting on the large-transfer confirmation dialog, keyed by server. */
+    private val pendingDownloads = mutableMapOf<String, PendingDownloadPick>()
+    private val pendingUploads = mutableMapOf<String, PendingUploadPick>()
     private var nextTransferSeq = 0
 
     val uiState: StateFlow<ServersUiState> = combine(
@@ -236,8 +264,10 @@ class ServersViewModel(
         val search = arr[5] as String
         val tag = arr[6] as String
         val challenge = arr[7] as HostKeyChallenge?
-        val testMsg = arr[8] as String?
-        val testing = arr[9] as Boolean
+        @Suppress("UNCHECKED_CAST")
+        val testMessages = arr[8] as Map<String, String>
+        @Suppress("UNCHECKED_CAST")
+        val testingIds = arr[9] as Set<String>
         val dismissedIds = arr[10] as Set<String>
         val sudoSecretIds = arr[11] as Set<String>
         val pendingWidgetAction = arr[12] as WidgetPendingContainerAction?
@@ -258,8 +288,8 @@ class ServersViewModel(
             selectedTag = tag,
             hostKeyChallenge = visibleChallenge,
             dismissedHostKeyChallenge = dismissedChallenge,
-            testStatusMessage = testMsg,
-            isTestingConnection = testing,
+            serverStatusMessages = testMessages,
+            testingServerIds = testingIds,
             sudoSecretServerIds = sudoSecretIds,
             pendingWidgetContainerAction = pendingWidgetAction,
         )
@@ -282,43 +312,74 @@ class ServersViewModel(
     fun setSearch(q: String) { _search.value = q }
     fun setSelectedTag(t: String) { _selectedTag.value = t }
 
-    fun saveServer(draft: Server, secrets: ServerSecretEdits = ServerSecretEdits()) {
+    private fun setServerMessage(serverId: String, message: String?) {
+        _testMsg.update { current ->
+            if (message == null) current - serverId else current + (serverId to message)
+        }
+    }
+
+    private fun updateNetworkFiles(serverId: String, transform: (NetworkAndFilesState) -> NetworkAndFilesState) {
+        _netFiles.update { current ->
+            val state = current[serverId] ?: NetworkAndFilesState(serverId = serverId)
+            current + (serverId to transform(state))
+        }
+    }
+
+    fun setNetworkFilesMessage(serverId: String, message: String?) {
+        updateNetworkFiles(serverId) { it.copy(statusMessage = message) }
+    }
+
+    fun saveServer(
+        draft: Server,
+        secrets: ServerSecretEdits = ServerSecretEdits(),
+        onResult: (Result<Unit>) -> Unit = {},
+    ) {
         viewModelScope.launch {
-            var updated = draft
-            // Capabilities describe the login user (root or not, passwordless sudo, docker
-            // access). When the SSH user changes, the stored snapshot is about someone else —
-            // a node switched from root to a normal user would keep running privileged actions
-            // bare, one switched the other way would keep wrapping them in sudo — so drop it;
-            // the poll at the end re-probes as the new user.
-            val stored = repository.getServerById(draft.id)
-            if (stored != null && stored.username != draft.username) {
-                updated = updated.copy(capabilities = OsCapabilities())
+            try {
+                var updated = draft
+                // Capabilities describe the login user (root or not, passwordless sudo, docker
+                // access). When the SSH user changes, the stored snapshot is about someone else —
+                // a node switched from root to a normal user would keep running privileged actions
+                // bare, one switched the other way would keep wrapping them in sudo — so drop it;
+                // the poll at the end re-probes as the new user.
+                val stored = repository.getServerById(draft.id)
+                if (stored != null && stored.username != draft.username) {
+                    updated = updated.copy(capabilities = OsCapabilities())
+                }
+                val vaultId = draft.credentialVaultId ?: "srv_pw_${draft.id}"
+                if (draft.authType == AuthType.PASSWORD && secrets.clearLoginPassword) {
+                    vault.deleteSecret(vaultId)
+                    updated = updated.copy(credentialVaultId = null)
+                } else if (draft.authType == AuthType.PASSWORD && !secrets.loginPassword.isNullOrEmpty()) {
+                    // Set (new node) or change (rotate): the Save action is what persists it.
+                    vault.putSecret(vaultId, secrets.loginPassword)
+                    updated = updated.copy(credentialVaultId = vaultId)
+                }
+                // Dedicated sudo password lives at srv_sudo_<id>; there is no column — the
+                // secret's existence is the state. Clearing (or leaving the mode) removes it
+                // so no stale credential outlives its selection.
+                val sudoVaultId = sudoSecretVaultId(draft.id)
+                when {
+                    draft.sudoAuth == SudoAuth.SEPARATE_PASSWORD && secrets.clearSudoPassword ->
+                        vault.deleteSecret(sudoVaultId)
+                    draft.sudoAuth == SudoAuth.SEPARATE_PASSWORD && !secrets.sudoPassword.isNullOrEmpty() ->
+                        vault.putSecret(sudoVaultId, secrets.sudoPassword)
+                    draft.sudoAuth != SudoAuth.SEPARATE_PASSWORD ->
+                        vault.deleteSecret(sudoVaultId)
+                }
+                repository.upsertServer(updated)
+                // The node was edited: a previously blocked host-key challenge is relevant again.
+                _dismissedHostKeyServerIds.update { it - draft.id }
+                setServerMessage(draft.id, "Saved ${draft.name.ifBlank { draft.primaryHost }}")
+                // Persistence is complete; the editor may close now. Probing is follow-up work,
+                // not a reason to keep plaintext drafts alive or report a failed save.
+                onResult(Result.success(Unit))
+                controller.pollServerOnce(updated)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failed: Throwable) {
+                onResult(Result.failure(failed))
             }
-            val vaultId = draft.credentialVaultId ?: "srv_pw_${draft.id}"
-            if (draft.authType == AuthType.PASSWORD && secrets.clearLoginPassword) {
-                vault.deleteSecret(vaultId)
-                updated = updated.copy(credentialVaultId = null)
-            } else if (draft.authType == AuthType.PASSWORD && !secrets.loginPassword.isNullOrEmpty()) {
-                // Set (new node) or change (rotate): the Save action is what persists it.
-                vault.putSecret(vaultId, secrets.loginPassword)
-                updated = updated.copy(credentialVaultId = vaultId)
-            }
-            // Dedicated sudo password lives at srv_sudo_<id>; there is no column — the
-            // secret's existence is the state. Clearing (or leaving the mode) removes it
-            // so no stale credential outlives its selection.
-            val sudoVaultId = sudoSecretVaultId(draft.id)
-            when {
-                draft.sudoAuth == SudoAuth.SEPARATE_PASSWORD && secrets.clearSudoPassword ->
-                    vault.deleteSecret(sudoVaultId)
-                draft.sudoAuth == SudoAuth.SEPARATE_PASSWORD && !secrets.sudoPassword.isNullOrEmpty() ->
-                    vault.putSecret(sudoVaultId, secrets.sudoPassword)
-                draft.sudoAuth != SudoAuth.SEPARATE_PASSWORD ->
-                    vault.deleteSecret(sudoVaultId)
-            }
-            repository.upsertServer(updated)
-            // The node was edited: a previously blocked host-key challenge is relevant again.
-            _dismissedHostKeyServerIds.update { it - draft.id }
-            controller.pollServerOnce(updated)
         }
     }
 
@@ -344,25 +405,28 @@ class ServersViewModel(
 
     fun testConnection(server: Server, passwordPlain: String?, trustFirst: Boolean = false) {
         viewModelScope.launch {
-            _testing.value = true
-            _testMsg.value = "Handshaking with ${server.primaryHost}:${server.port}..."
-            // The typed password is used for this handshake only; it is persisted when the
-            // node is saved, never by testing.
-            val result = controller.testServerConnection(server, trustFirst, transientPassword = passwordPlain)
-            _testing.value = false
-            result.fold(
-                onSuccess = { challenge ->
-                    if (challenge != null) {
-                        _challenge.value = challenge
-                        _testMsg.value = "Host key fingerprint check required"
-                    } else {
-                        _testMsg.value = "Connection verified cleanly!"
-                    }
-                },
-                onFailure = { err ->
-                    _testMsg.value = "Failed: ${err.message}"
-                },
-            )
+            _testing.update { it + server.id }
+            setServerMessage(server.id, "Handshaking with ${server.primaryHost}:${server.port}...")
+            try {
+                // The typed password is used for this handshake only; it is persisted when the
+                // node is saved, never by testing.
+                val result = controller.testServerConnection(server, trustFirst, transientPassword = passwordPlain)
+                result.fold(
+                    onSuccess = { challenge ->
+                        if (challenge != null) {
+                            _challenge.value = challenge
+                            setServerMessage(server.id, "Host key fingerprint check required")
+                        } else {
+                            setServerMessage(server.id, "Connection verified cleanly!")
+                        }
+                    },
+                    onFailure = { err ->
+                        setServerMessage(server.id, "Failed: ${err.message}")
+                    },
+                )
+            } finally {
+                _testing.update { it - server.id }
+            }
         }
     }
 
@@ -371,7 +435,7 @@ class ServersViewModel(
             controller.acceptHostKeyChallenge(challenge)
             _challenge.value = null
             _dismissedHostKeyServerIds.update { it - challenge.serverId }
-            _testMsg.value = "Trusted fingerprint ${challenge.fingerprintSha256}"
+            setServerMessage(challenge.serverId, "Trusted fingerprint ${challenge.fingerprintSha256}")
         }
     }
 
@@ -392,9 +456,12 @@ class ServersViewModel(
     fun wakeServer(server: Server) {
         viewModelScope.launch {
             val res = controller.sendWakeOnLan(server)
-            _testMsg.value = res.fold(
-                onSuccess = { "Magic packet sent for ${server.macAddress}" },
-                onFailure = { "WoL error: ${it.message}" },
+            setServerMessage(
+                server.id,
+                res.fold(
+                    onSuccess = { "Magic packet sent for ${server.macAddress}" },
+                    onFailure = { "WoL error: ${it.message}" },
+                ),
             )
         }
     }
@@ -405,24 +472,55 @@ class ServersViewModel(
             // Surface the outcome on the detail screen (status banner), not just inside
             // the edit sheet — pollServerOnce records failures on the runtime state.
             val state = controller.runtimeStates.value[server.id]
-            _testMsg.value = if (state?.lastError != null) {
-                "Poll failed for ${server.name}: ${state.lastError}"
-            } else {
-                "Poll finished — ${server.name} is ${state?.health?.name ?: "UNKNOWN"}"
-            }
+            setServerMessage(
+                server.id,
+                if (state?.lastError != null) {
+                    "Poll failed for ${server.name}: ${state.lastError}"
+                } else {
+                    "Poll finished — ${server.name} is ${state?.health?.name ?: "UNKNOWN"}"
+                },
+            )
         }
     }
 
     fun rebootOrShutdown(server: Server, reboot: Boolean) {
         viewModelScope.launch {
             val prefs = uiState.value.preferences
+            val command = if (reboot) "reboot" else "shutdown -h now"
             if (prefs.safeReadOnlyMode) {
-                _testMsg.value = "Blocked: Safe Read-Only Mode active"
+                controller.recordBlockedAction(
+                    server,
+                    AuditCategory.POWER,
+                    if (reboot) "Blocked System Reboot" else "Blocked System Shutdown",
+                    command,
+                    "Blocked: Safe Read-Only Mode is active",
+                )
+                setServerMessage(server.id, "Blocked: Safe Read-Only Mode active")
                 return@launch
             }
-            // The biometric prompt is part of the confirmation gate: only when the user
-            // actually chose BIOMETRIC, not on every power action regardless of the setting.
-            if (prefs.destructiveConfirmation == ConfirmationLevel.BIOMETRIC && biometricGate.canAuthenticate()) {
+            val biometricConfirmation = prefs.destructiveConfirmation == ConfirmationLevel.BIOMETRIC
+            val biometricAppLock = prefs.biometricAppLock
+            if (biometricConfirmation || biometricAppLock) {
+                // An enabled-but-unavailable biometric gate must never fall through to the
+                // destructive command. This covers both the app-lock requirement and the
+                // per-action BIOMETRIC confirmation setting.
+                val available = runCatching { biometricGate.canAuthenticate() }.getOrDefault(false)
+                if (!available) {
+                    val reason = "Biometric confirmation is required but unavailable on this device"
+                    controller.recordBlockedAction(
+                        server,
+                        AuditCategory.POWER,
+                        if (reboot) "Blocked System Reboot" else "Blocked System Shutdown",
+                        command,
+                        reason,
+                    )
+                    setServerMessage(server.id, "Blocked: $reason")
+                    return@launch
+                }
+            }
+            // The prompt is part of the confirmation gate: only when the user actually chose
+            // BIOMETRIC, not on every power action regardless of the setting.
+            if (biometricConfirmation) {
                 val ok = biometricGate.authenticate(
                     title = if (reboot) "Reboot ${server.name}" else "Shutdown ${server.name}",
                     subtitle = "Hardware confirmation required for power control",
@@ -432,77 +530,218 @@ class ServersViewModel(
                         server,
                         AuditCategory.POWER,
                         "Power action cancelled",
-                        if (reboot) "reboot" else "shutdown -h now",
+                        command,
                         "Biometric check cancelled",
                     )
+                    setServerMessage(server.id, "Blocked: Biometric confirmation cancelled")
                     return@launch
                 }
             }
             val res = controller.rebootOrShutdown(server, reboot, vault)
-            _testMsg.value = "Power command sent (exit ${res.exitCode})"
+            setServerMessage(server.id, "Power command sent (exit ${res.exitCode})")
         }
     }
 
-    fun loadNetworkAndFiles(server: Server, path: String = _netFiles.value.currentPath) {
+    /** Convenience for an explicit refresh of both independent panes. */
+    fun loadNetworkAndFiles(server: Server, path: String = networkFilesState(server.id).currentPath) {
+        loadNetwork(server)
+        loadFiles(server, path)
+    }
+
+    fun loadNetwork(server: Server) {
+        val requestId = (networkRequestIds[server.id] ?: 0L) + 1L
+        networkRequestIds[server.id] = requestId
+        updateNetworkFiles(server.id) {
+            it.copy(
+                networkLoad = it.networkLoad.copy(isLoading = true, error = null),
+                networkRequestId = requestId,
+            )
+        }
         viewModelScope.launch {
-            runCatching {
+            try {
                 val (ifaces, ports) = controller.fetchNetworkDetails(server)
-                val files = controller.listFiles(server, path)
-                _netFiles.update {
-                    it.copy(interfaces = ifaces, ports = ports, currentPath = path, files = files)
+                updateNetworkFiles(server.id) { current ->
+                    if (current.networkRequestId != requestId) current else current.copy(
+                        interfaces = ifaces,
+                        ports = ports,
+                        networkLoad = ContentLoadState(hasLoaded = true),
+                    )
                 }
-            }.onFailure { err ->
-                _netFiles.update { it.copy(statusMessage = err.message) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failed: Throwable) {
+                updateNetworkFiles(server.id) { current ->
+                    if (current.networkRequestId != requestId) current else current.copy(
+                        networkLoad = ContentLoadState(
+                            hasLoaded = current.networkLoad.hasLoaded,
+                            error = failed.message ?: "Network details could not be loaded",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun loadFiles(server: Server, path: String = networkFilesState(server.id).currentPath) {
+        val normalized = normalizeRemotePath(path)
+        if (normalized == null) {
+            updateNetworkFiles(server.id) {
+                it.copy(filesLoad = it.filesLoad.copy(error = "Enter an absolute remote path beginning with /"))
+            }
+            return
+        }
+        val requestId = (filesRequestIds[server.id] ?: 0L) + 1L
+        filesRequestIds[server.id] = requestId
+        val changingDirectory = networkFilesState(server.id).currentPath != normalized
+        updateNetworkFiles(server.id) { current ->
+            current.copy(
+                currentPath = normalized,
+                // Never render the previous directory's rows under a newly entered path.
+                files = if (changingDirectory) emptyList() else current.files,
+                filesLoad = ContentLoadState(
+                    isLoading = true,
+                    hasLoaded = !changingDirectory && current.filesLoad.hasLoaded,
+                ),
+                filesRequestId = requestId,
+            )
+        }
+        viewModelScope.launch {
+            try {
+                val files = controller.listFiles(server, normalized)
+                updateNetworkFiles(server.id) { current ->
+                    if (current.filesRequestId != requestId || current.currentPath != normalized) current else current.copy(
+                        files = files,
+                        filesLoad = ContentLoadState(hasLoaded = true),
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failed: Throwable) {
+                updateNetworkFiles(server.id) { current ->
+                    if (current.filesRequestId != requestId || current.currentPath != normalized) current else current.copy(
+                        filesLoad = ContentLoadState(
+                            hasLoaded = current.filesLoad.hasLoaded,
+                            error = failed.message ?: "Directory could not be listed",
+                        ),
+                    )
+                }
             }
         }
     }
 
     fun openRemoteFile(server: Server, path: String) {
+        val requestId = (openFileRequestIds[server.id] ?: 0L) + 1L
+        openFileRequestIds[server.id] = requestId
+        // Opening another file immediately drops the previous plaintext draft. A late read
+        // for the old request is ignored by the generation check below.
+        updateNetworkFiles(server.id) {
+            it.copy(
+                openedFilePath = null,
+                openedFileOriginal = "",
+                openedFileDraft = "",
+                openedFileLoading = true,
+                openedFileError = null,
+                openFileRequestId = requestId,
+            )
+        }
         viewModelScope.launch {
-            runCatching {
+            try {
                 val text = controller.readFileText(server, path)
-                _netFiles.update {
-                    it.copy(openedFilePath = path, openedFileOriginal = text, openedFileDraft = text)
+                updateNetworkFiles(server.id) { current ->
+                    if (current.openFileRequestId != requestId) current else current.copy(
+                        openedFilePath = path,
+                        openedFileOriginal = text,
+                        openedFileDraft = text,
+                        openedFileLoading = false,
+                        openedFileError = null,
+                    )
                 }
-            }.onFailure { err ->
-                _netFiles.update { it.copy(statusMessage = err.message) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failed: Throwable) {
+                updateNetworkFiles(server.id) { current ->
+                    if (current.openFileRequestId != requestId) current else current.copy(
+                        openedFilePath = null,
+                        openedFileOriginal = "",
+                        openedFileDraft = "",
+                        openedFileLoading = false,
+                        openedFileError = failed.message ?: "File could not be opened",
+                        statusMessage = "Open failed: ${failed.message}",
+                    )
+                }
             }
         }
     }
 
-    fun updateFileDraft(text: String) {
-        _netFiles.update { it.copy(openedFileDraft = text) }
+    fun updateFileDraft(serverId: String, text: String) {
+        updateNetworkFiles(serverId) {
+            if (it.openedFilePath == null) it else it.copy(openedFileDraft = text)
+        }
     }
 
     fun saveRemoteFile(server: Server) {
-        val path = _netFiles.value.openedFilePath ?: return
-        val draft = _netFiles.value.openedFileDraft
+        val snapshot = networkFilesState(server.id)
+        val path = snapshot.openedFilePath ?: return
+        val draft = snapshot.openedFileDraft
         // Fail fast on binary-looking or oversized drafts before any SSH round-trip; the
         // transport enforces the same guard so the editor can never corrupt a file.
         runCatching { TextFileGuard.validateText(draft, path) }
             .onFailure { err ->
-                _netFiles.update { it.copy(statusMessage = err.message) }
+                updateNetworkFiles(server.id) {
+                    it.copy(openedFileError = err.message, statusMessage = err.message)
+                }
                 return
             }
+        updateNetworkFiles(server.id) { it.copy(isSavingFile = true, openedFileError = null) }
         viewModelScope.launch {
-            runCatching {
+            try {
                 // Vault supplied so a permission-denied SFTP write escalates to the
                 // privileged save (temp upload + cp -p backup + install) when possible.
                 controller.saveFileWithBackup(server, path, draft, vault)
-                _netFiles.update {
-                    it.copy(
-                        openedFileOriginal = draft,
-                        openedFilePath = null,
+                updateNetworkFiles(server.id) { current ->
+                    val stillOpen = current.openedFilePath == path
+                    current.copy(
+                        openedFileOriginal = if (stillOpen) draft else current.openedFileOriginal,
+                        openedFilePath = if (stillOpen) null else current.openedFilePath,
+                        openedFileDraft = if (stillOpen) "" else current.openedFileDraft,
+                        isSavingFile = false,
                         statusMessage = "Saved $path (backup at $path.bak)",
                     )
                 }
-            }.onFailure { err ->
-                _netFiles.update { it.copy(statusMessage = "Save failed: ${err.message}") }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failed: Throwable) {
+                updateNetworkFiles(server.id) { current ->
+                    current.copy(
+                        isSavingFile = false,
+                        openedFileError = if (current.openedFilePath == path) {
+                            "Save failed: ${failed.message}"
+                        } else current.openedFileError,
+                        statusMessage = "Save failed: ${failed.message}",
+                    )
+                }
             }
         }
     }
 
-    fun closeRemoteFile() = _netFiles.update { it.copy(openedFilePath = null) }
+    fun closeRemoteFile(serverId: String) {
+        openFileRequestIds[serverId] = (openFileRequestIds[serverId] ?: 0L) + 1L
+        updateNetworkFiles(serverId) {
+            it.copy(
+                openedFilePath = null,
+                openedFileOriginal = "",
+                openedFileDraft = "",
+                openedFileLoading = false,
+                openedFileError = null,
+                openFileRequestId = openFileRequestIds.getValue(serverId),
+            )
+        }
+    }
+
+    /** Lock/background privacy: drop remote plaintext and invalidate any in-flight reads. */
+    fun clearSensitiveEditorDrafts() {
+        openFileRequestIds.keys.toList().forEach { closeRemoteFile(it) }
+    }
 
     /**
      * Phase 6 binary transfers. Files above [LARGE_TRANSFER_CONFIRM_BYTES] park in
@@ -515,11 +754,11 @@ class ServersViewModel(
     /** Streams [entry] into the FileKit-saver destination [destination]. */
     fun prepareFileDownload(server: Server, entry: RemoteFileEntry, destination: PlatformFile) {
         if (requiresTransferConfirmation(entry.sizeBytes)) {
-            pendingDownloadServer = server
-            pendingDownloadDestination = destination
-            _netFiles.update {
+            pendingDownloads[server.id] = PendingDownloadPick(server, destination)
+            updateNetworkFiles(server.id) {
                 it.copy(
                     pendingTransferConfirmation = PendingTransferConfirmation(
+                        serverId = server.id,
                         direction = FileTransferDirection.DOWNLOAD,
                         remotePath = entry.fullPath,
                         localName = entry.name,
@@ -536,76 +775,88 @@ class ServersViewModel(
     fun prepareFileUpload(server: Server, source: PlatformFile) {
         val streams = transferStreams
         if (streams == null) {
-            _netFiles.update { it.copy(statusMessage = "File transfers are not supported on this platform") }
+            setNetworkFilesMessage(server.id, "File transfers are not supported on this platform")
             return
         }
+        // Capture the directory before asynchronous FileKit metadata lookup. A later node or
+        // directory selection must not redirect this upload.
+        val remotePath = remotePathForUpload(networkFilesState(server.id).currentPath, "")
         viewModelScope.launch {
             try {
                 val name = withContext(ioDispatcher) { streams.displayName(source) }
                 val size = withContext(ioDispatcher) { streams.sizeOf(source) }
-                val remotePath = remotePathForUpload(_netFiles.value.currentPath, name)
+                val destinationPath = remotePathForUpload(remotePath, name)
                 if (requiresTransferConfirmation(size)) {
-                    pendingUploadServer = server
-                    pendingUploadSource = source
-                    _netFiles.update {
+                    pendingUploads[server.id] = PendingUploadPick(server, source)
+                    updateNetworkFiles(server.id) {
                         it.copy(
                             pendingTransferConfirmation = PendingTransferConfirmation(
+                                serverId = server.id,
                                 direction = FileTransferDirection.UPLOAD,
-                                remotePath = remotePath,
+                                remotePath = destinationPath,
                                 localName = name,
                                 totalBytes = size,
                             ),
                         )
                     }
                 } else {
-                    startFileUpload(server, source, name, remotePath, size)
+                    startFileUpload(server, source, name, destinationPath, size)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failed: Throwable) {
-                _netFiles.update { it.copy(statusMessage = "Upload failed: ${failed.message}") }
+                setNetworkFilesMessage(server.id, "Upload failed: ${failed.message}")
             }
         }
     }
 
-    /** "Confirm" on the large-transfer dialog: starts the stashed transfer. */
-    fun confirmPendingTransfer() {
-        val pending = _netFiles.value.pendingTransferConfirmation ?: return
-        _netFiles.update { it.copy(pendingTransferConfirmation = null) }
+    /** "Confirm" on this node's large-transfer dialog: starts its stashed transfer. */
+    fun confirmPendingTransfer(serverId: String) {
+        val pending = networkFilesState(serverId).pendingTransferConfirmation ?: return
+        if (pending.serverId != serverId) return
+        updateNetworkFiles(serverId) { it.copy(pendingTransferConfirmation = null) }
         when (pending.direction) {
             FileTransferDirection.DOWNLOAD -> {
-                val server = pendingDownloadServer
-                val destination = pendingDownloadDestination
-                pendingDownloadServer = null
-                pendingDownloadDestination = null
-                if (server != null && destination != null) {
-                    startFileDownload(server, pending.remotePath, destination, pending.localName, pending.totalBytes)
+                val pick = pendingDownloads.remove(serverId)
+                if (pick != null) {
+                    startFileDownload(
+                        server = pick.server,
+                        remotePath = pending.remotePath,
+                        destination = pick.destination,
+                        localName = pending.localName,
+                        totalBytes = pending.totalBytes,
+                    )
                 }
             }
             FileTransferDirection.UPLOAD -> {
-                val server = pendingUploadServer
-                val source = pendingUploadSource
-                pendingUploadServer = null
-                pendingUploadSource = null
-                if (server != null && source != null) {
-                    startFileUpload(server, source, pending.localName, pending.remotePath, pending.totalBytes)
+                val pick = pendingUploads.remove(serverId)
+                if (pick != null) {
+                    startFileUpload(
+                        server = pick.server,
+                        source = pick.source,
+                        localName = pending.localName,
+                        remotePath = pending.remotePath,
+                        totalBytes = pending.totalBytes,
+                    )
                 }
             }
         }
     }
 
-    /** "Cancel" on the large-transfer dialog: drops the stashed pick, transfers nothing. */
-    fun dismissPendingTransfer() {
-        pendingDownloadServer = null
-        pendingDownloadDestination = null
-        pendingUploadServer = null
-        pendingUploadSource = null
-        _netFiles.update { it.copy(pendingTransferConfirmation = null) }
+    /** "Cancel" on the large-transfer dialog: drops this node's stashed pick. */
+    fun dismissPendingTransfer(serverId: String) {
+        pendingDownloads.remove(serverId)
+        pendingUploads.remove(serverId)
+        updateNetworkFiles(serverId) { it.copy(pendingTransferConfirmation = null) }
     }
 
-    /** Cancels a running transfer; the transport disconnects the channel, audit says CANCELLED. */
-    fun cancelFileTransfer(transferId: String) {
-        transferJobs.remove(transferId)?.cancel()
+    /** Cancels only a running transfer owned by this node. */
+    fun cancelFileTransfer(serverId: String, transferId: String) {
+        val (owner, job) = transferJobs[transferId] ?: return
+        if (owner == serverId) {
+            transferJobs.remove(transferId)
+            job.cancel()
+        }
     }
 
     private fun startFileDownload(
@@ -616,33 +867,33 @@ class ServersViewModel(
         totalBytes: Long,
     ) {
         val streams = transferStreams ?: run {
-            _netFiles.update { it.copy(statusMessage = "File transfers are not supported on this platform") }
+            setNetworkFilesMessage(server.id, "File transfers are not supported on this platform")
             return
         }
         val id = newTransferId()
-        addActiveTransfer(ActiveFileTransfer(id, FileTransferDirection.DOWNLOAD, remotePath, localName, 0L, totalBytes))
+        addActiveTransfer(server.id, ActiveFileTransfer(id, server.id, FileTransferDirection.DOWNLOAD, remotePath, localName, 0L, totalBytes))
         val job = viewModelScope.launch {
             try {
                 val sink = withContext(ioDispatcher) { streams.openSink(destination) }
                 val bytes = controller.downloadFile(server, remotePath, sink) { progress ->
-                    updateTransferProgress(id, progress)
+                    updateTransferProgress(server.id, id, progress)
                 }
-                removeActiveTransfer(id)
-                _netFiles.update { it.copy(statusMessage = "Downloaded $localName ($bytes bytes)") }
+                removeActiveTransfer(server.id, id)
+                setNetworkFilesMessage(server.id, "Downloaded $localName ($bytes bytes)")
             } catch (timeout: TimeoutCancellationException) {
-                removeActiveTransfer(id)
-                _netFiles.update { it.copy(statusMessage = "Download timed out: $localName") }
+                removeActiveTransfer(server.id, id)
+                setNetworkFilesMessage(server.id, "Download timed out: $localName")
             } catch (cancelled: CancellationException) {
                 // Scope teardown rethrows; an explicit per-row cancel surfaces as a status.
                 if (!viewModelScope.isActive) throw cancelled
-                removeActiveTransfer(id)
-                _netFiles.update { it.copy(statusMessage = "Download cancelled: $localName") }
+                removeActiveTransfer(server.id, id)
+                setNetworkFilesMessage(server.id, "Download cancelled: $localName")
             } catch (failed: Throwable) {
-                removeActiveTransfer(id)
-                _netFiles.update { it.copy(statusMessage = "Download failed: ${failed.message}") }
+                removeActiveTransfer(server.id, id)
+                setNetworkFilesMessage(server.id, "Download failed: ${failed.message}")
             }
         }
-        registerTransferJob(id, job)
+        registerTransferJob(id, server.id, job)
     }
 
     private fun startFileUpload(
@@ -653,51 +904,53 @@ class ServersViewModel(
         totalBytes: Long,
     ) {
         val streams = transferStreams ?: run {
-            _netFiles.update { it.copy(statusMessage = "File transfers are not supported on this platform") }
+            setNetworkFilesMessage(server.id, "File transfers are not supported on this platform")
             return
         }
         val id = newTransferId()
-        addActiveTransfer(ActiveFileTransfer(id, FileTransferDirection.UPLOAD, remotePath, localName, 0L, totalBytes))
+        addActiveTransfer(server.id, ActiveFileTransfer(id, server.id, FileTransferDirection.UPLOAD, remotePath, localName, 0L, totalBytes))
         val job = viewModelScope.launch {
             try {
                 val transferSource = withContext(ioDispatcher) { streams.openSource(source) }
                 val bytes = controller.uploadFile(server, transferSource, remotePath, totalBytes) { progress ->
-                    updateTransferProgress(id, progress)
+                    updateTransferProgress(server.id, id, progress)
                 }
-                removeActiveTransfer(id)
-                _netFiles.update { it.copy(statusMessage = "Uploaded $localName to $remotePath ($bytes bytes)") }
+                removeActiveTransfer(server.id, id)
+                setNetworkFilesMessage(server.id, "Uploaded $localName to $remotePath ($bytes bytes)")
             } catch (timeout: TimeoutCancellationException) {
-                removeActiveTransfer(id)
-                _netFiles.update { it.copy(statusMessage = "Upload timed out: $localName") }
+                removeActiveTransfer(server.id, id)
+                setNetworkFilesMessage(server.id, "Upload timed out: $localName")
             } catch (cancelled: CancellationException) {
                 if (!viewModelScope.isActive) throw cancelled
-                removeActiveTransfer(id)
-                _netFiles.update { it.copy(statusMessage = "Upload cancelled: $localName") }
+                removeActiveTransfer(server.id, id)
+                setNetworkFilesMessage(server.id, "Upload cancelled: $localName")
             } catch (failed: Throwable) {
-                removeActiveTransfer(id)
-                _netFiles.update { it.copy(statusMessage = "Upload failed: ${failed.message}") }
+                removeActiveTransfer(server.id, id)
+                setNetworkFilesMessage(server.id, "Upload failed: ${failed.message}")
             }
         }
-        registerTransferJob(id, job)
+        registerTransferJob(id, server.id, job)
     }
 
     private fun newTransferId(): String = "xfer-${nextTransferSeq++}"
 
-    private fun registerTransferJob(id: String, job: Job) {
-        transferJobs[id] = job
+    private fun registerTransferJob(id: String, serverId: String, job: Job) {
+        transferJobs[id] = serverId to job
         job.invokeOnCompletion { transferJobs.remove(id) }
     }
 
-    private fun addActiveTransfer(transfer: ActiveFileTransfer) {
-        _netFiles.update { it.copy(activeTransfers = it.activeTransfers + transfer) }
+    private fun addActiveTransfer(serverId: String, transfer: ActiveFileTransfer) {
+        updateNetworkFiles(serverId) { it.copy(activeTransfers = it.activeTransfers + transfer) }
     }
 
-    private fun removeActiveTransfer(id: String) {
-        _netFiles.update { state -> state.copy(activeTransfers = state.activeTransfers.filterNot { it.id == id }) }
+    private fun removeActiveTransfer(serverId: String, id: String) {
+        updateNetworkFiles(serverId) { state ->
+            state.copy(activeTransfers = state.activeTransfers.filterNot { it.id == id })
+        }
     }
 
-    private fun updateTransferProgress(id: String, progress: FileTransferProgress) {
-        _netFiles.update { state ->
+    private fun updateTransferProgress(serverId: String, id: String, progress: FileTransferProgress) {
+        updateNetworkFiles(serverId) { state ->
             state.copy(
                 activeTransfers = state.activeTransfers.map { current ->
                     if (current.id == id) {
@@ -713,21 +966,37 @@ class ServersViewModel(
     /** Deletes a saved tunnel, closing its live forward first. */
     fun deleteTunnel(tunnel: PortForwardTunnel, server: Server) {
         viewModelScope.launch {
-            if (tunnel.id in uiState.value.activeTunnelIds) {
+            if (tunnel.id in controller.activeTunnels.value) {
                 val closed = runCatching {
                     controller.toggleTunnel(tunnel.id, server, tunnel.localPort, tunnel.remoteHost, tunnel.remotePort)
                 }
                 closed.onFailure { err ->
-                    _netFiles.update { it.copy(statusMessage = "Tunnel error: ${err.message}") }
+                    updateNetworkFiles(server.id) { state ->
+                        state.copy(
+                            statusMessage = "Tunnel error: ${err.message}",
+                            tunnelStates = state.tunnelStates + (tunnel.id to TunnelRuntimeState(
+                                lastError = tunnelFailureExplanation(err, tunnel),
+                            )),
+                        )
+                    }
                     return@launch
                 }
             }
             repository.deleteTunnel(tunnel.id)
-            _netFiles.update { it.copy(statusMessage = "Deleted tunnel ${tunnel.label}") }
+            updateNetworkFiles(server.id) { state ->
+                state.copy(
+                    statusMessage = "Deleted tunnel ${tunnel.label}",
+                    tunnelStates = state.tunnelStates - tunnel.id,
+                )
+            }
         }
     }
 
     fun createTunnel(serverId: String, label: String, localPort: Int, remoteHost: String, remotePort: Int) {
+        if (localPort !in 1..65535 || remotePort !in 1..65535 || remoteHost.isBlank()) {
+            setNetworkFilesMessage(serverId, "Tunnel needs a remote host and ports from 1 to 65535")
+            return
+        }
         viewModelScope.launch {
             repository.upsertTunnel(
                 PortForwardTunnel(
@@ -735,23 +1004,61 @@ class ServersViewModel(
                     serverId = serverId,
                     label = label.ifBlank { "Port $remotePort" },
                     localPort = localPort,
-                    remoteHost = remoteHost.ifBlank { "127.0.0.1" },
+                    remoteHost = remoteHost.trim(),
                     remotePort = remotePort,
                 ),
             )
+            setNetworkFilesMessage(serverId, "Saved tunnel definition. Start it explicitly when needed.")
         }
     }
 
     fun toggleTunnel(tunnel: PortForwardTunnel, server: Server) {
+        val isOpen = controller.activeTunnels.value.contains(tunnel.id)
+        updateNetworkFiles(server.id) { state ->
+            state.copy(
+                tunnelStates = state.tunnelStates + (tunnel.id to TunnelRuntimeState(
+                    operation = if (isOpen) TunnelOperation.CLOSING else TunnelOperation.OPENING,
+                    lastError = state.tunnelStates[tunnel.id]?.lastError,
+                    boundLocalPort = state.tunnelStates[tunnel.id]?.boundLocalPort,
+                )),
+            )
+        }
         viewModelScope.launch {
             val res = controller.toggleTunnel(tunnel.id, server, tunnel.localPort, tunnel.remoteHost, tunnel.remotePort)
-            res.onFailure { err -> _netFiles.update { it.copy(statusMessage = "Tunnel error: ${err.message}") } }
+            res.fold(
+                onSuccess = { opened ->
+                    updateNetworkFiles(server.id) { state ->
+                        state.copy(
+                            statusMessage = if (opened) {
+                                "Tunnel ${tunnel.label} is active at localhost:${tunnel.localPort}"
+                            } else {
+                                "Tunnel ${tunnel.label} stopped"
+                            },
+                            tunnelStates = state.tunnelStates + (tunnel.id to TunnelRuntimeState(
+                                boundLocalPort = tunnel.localPort.takeIf { opened },
+                            )),
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    val explanation = tunnelFailureExplanation(err, tunnel)
+                    updateNetworkFiles(server.id) { state ->
+                        state.copy(
+                            statusMessage = explanation,
+                            tunnelStates = state.tunnelStates + (tunnel.id to TunnelRuntimeState(
+                                lastError = explanation,
+                                boundLocalPort = tunnel.localPort.takeIf { isOpen },
+                            )),
+                        )
+                    }
+                },
+            )
         }
     }
 
-    fun clearMessage() {
-        _testMsg.value = null
-        _netFiles.update { it.copy(statusMessage = null) }
+    fun clearMessage(serverId: String) {
+        setServerMessage(serverId, null)
+        setNetworkFilesMessage(serverId, null)
     }
 
     /**
@@ -780,7 +1087,7 @@ class ServersViewModel(
                     reason = "Blocked: Safe Read-Only Mode is active",
                     triggerSource = TriggerSource.WIDGET,
                 )
-                _testMsg.value = "Blocked: Safe Read-Only Mode is active"
+                setServerMessage(server.id, "Blocked: Safe Read-Only Mode is active")
                 return@launch
             }
             // The widget rendered its rows from the last-known cache, so the target is
@@ -788,11 +1095,11 @@ class ServersViewModel(
             val container = containerStateCache?.containersFor(server.id)
                 ?.firstOrNull { it.name == pending.containerName }
             if (container == null) {
-                _testMsg.value = "${pending.containerName} is no longer in the cached state; reopen the widget"
+                setServerMessage(server.id, "${pending.containerName} is no longer in the cached state; reopen the widget")
                 return@launch
             }
             val res = controller.performContainerAction(server, container, pending.action, TriggerSource.WIDGET)
-            _testMsg.value = "${container.name}: ${pending.action.label} (exit ${res.exitCode})"
+            setServerMessage(server.id, "${container.name}: ${pending.action.label} (exit ${res.exitCode})")
         }
     }
 

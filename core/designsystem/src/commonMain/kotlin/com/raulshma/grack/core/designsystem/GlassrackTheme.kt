@@ -67,6 +67,7 @@ data class GlassrackDesignTokens(
     val cardPadding: Dp,
     val cardSpacing: Dp,
     val isAmoled: Boolean,
+    val reduceMotion: Boolean = false,
 )
 
 /**
@@ -100,6 +101,7 @@ val LocalGlassrackDesign = staticCompositionLocalOf {
         cardPadding = 16.dp,
         cardSpacing = 12.dp,
         isAmoled = false,
+        reduceMotion = false,
     )
 }
 
@@ -297,6 +299,7 @@ fun GlassrackTheme(
         ThemeVariant.AMOLED_OBSIDIAN -> PaletteStyle.TonalSpot
         ThemeVariant.DYNAMIC_SYSTEM -> PaletteStyle.Expressive
     }
+    val reduceMotion = !preferences.useExpressiveMotion
     val motionScheme = if (preferences.useExpressiveMotion) {
         MotionScheme.expressive()
     } else {
@@ -311,7 +314,7 @@ fun GlassrackTheme(
         style = style,
         shapes = GlassrackShapes,
         typography = GlassrackTypography,
-        animate = true,
+        animate = !reduceMotion,
     ) {
         val scheme = MaterialTheme.colorScheme
         val surfaceContainerBase = if (isAmoled) Color(0xFF0E121A) else scheme.surfaceContainer
@@ -346,6 +349,7 @@ fun GlassrackTheme(
             cardPadding = pad,
             cardSpacing = gap,
             isAmoled = isAmoled,
+            reduceMotion = reduceMotion,
         )
         CompositionLocalProvider(LocalGlassrackDesign provides tokens) {
             content()

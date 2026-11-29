@@ -1,13 +1,9 @@
 package com.raulshma.grack.notify
 
-import android.Manifest
 import android.app.PendingIntent
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
-import androidx.core.content.ContextCompat
 import com.raulshma.grack.GlassrackApplication
 import com.raulshma.grack.MainActivity
 import com.raulshma.grack.core.model.AppAlert
@@ -30,19 +26,12 @@ interface AlertNotifier {
 
 class AndroidAlertNotifier(private val context: Context) : AlertNotifier {
 
-    private fun canPost(): Boolean =
-        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
-            PackageManager.PERMISSION_GRANTED &&
-            NotificationManagerCompat.from(context).areNotificationsEnabled()
+    private fun canPost(): Boolean = SurfaceNotifications.canPost(context)
 
-    private fun deepLinkToServer(serverId: String): PendingIntent = PendingIntent.getActivity(
+    private fun deepLinkToServer(serverId: String): PendingIntent = NotificationIntents.pendingIntent(
         context,
         serverId.hashCode(),
-        Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(MainActivity.EXTRA_SERVER_ID, serverId)
-        },
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        NotificationIntents.server(context, serverId),
     )
 
     private fun post(

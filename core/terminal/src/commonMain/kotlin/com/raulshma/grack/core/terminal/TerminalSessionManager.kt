@@ -5,6 +5,7 @@ import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.model.TerminalAppearance
 import com.raulshma.grack.core.model.UserPreferences
 import com.raulshma.grack.core.ssh.SshShellSession
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -71,6 +72,9 @@ interface TerminalTabHandle {
     /** Swaps the underlying shell after a successful reconnect, keeping the emulator. */
     fun reattach(shell: SshShellSession)
 
+    /** Reconciles the retained PTY size after [reattach]. */
+    fun reconcileDimensions(cols: Int, rows: Int)
+
     /** Closes the emulator and the underlying SSH shell channel. */
     fun close()
 }
@@ -88,6 +92,8 @@ class DefaultTerminalTabHandle(
     override fun pasteText(text: String) = controller.pasteText(text)
 
     override fun reattach(shell: SshShellSession) = controller.reattach(shell)
+
+    override fun reconcileDimensions(cols: Int, rows: Int) = controller.reconcileDimensions(cols, rows)
 
     override fun close() = controller.close()
 }
@@ -120,6 +126,9 @@ object TerminalReconnectPolicy {
 fun tmuxAttachCommand(sessionName: String = "grack"): String =
     "command -v tmux >/dev/null 2>&1 && tmux new -A -s $sessionName || true"
 
+private const val DEFAULT_TERMINAL_COLS = 80
+private const val DEFAULT_TERMINAL_ROWS = 24
+
 /**
  * One interactive shell tab owned by [TerminalSessionManager]; survives leaving the SSH
  * tab. Plain class (not a data class): [handle] is a heavyweight runtime reference that
@@ -133,6 +142,15 @@ class ManagedTerminalTab(
     val state: TerminalConnectionState = TerminalConnectionState.CONNECTING,
     /** 1-based attempt index while [state] is RECONNECTING, null otherwise. */
     val reconnectAttempt: Int? = null,
+    /** Last open/reattach failure, retained across retries so the UI never invents a cause. */
+    val failureReason: String? = null,
+    /** Last measured emulator/PTY size; never persisted or restored from a route. */
+    val cols: Int = DEFAULT_TERMINAL_COLS,
+    val rows: Int = DEFAULT_TERMINAL_ROWS,
+    /** Memory-only command review draft; dropped when this live tab closes. */
+    val reviewCommand: String = "",
+    /** False after user/history editing so a later intent cannot overwrite the draft. */
+    val reviewCommandFromIntent: Boolean = false,
 ) {
     /** Rendered by [TerminalSurface]; backed by the tab's platform controller. */
     val controller: TerminalController
@@ -141,7 +159,15 @@ class ManagedTerminalTab(
     internal fun with(
         state: TerminalConnectionState = this.state,
         reconnectAttempt: Int? = this.reconnectAttempt,
-    ): ManagedTerminalTab = ManagedTerminalTab(tabId, server, title, handle, state, reconnectAttempt)
+        failureReason: String? = this.failureReason,
+        cols: Int = this.cols,
+        rows: Int = this.rows,
+        reviewCommand: String = this.reviewCommand,
+        reviewCommandFromIntent: Boolean = this.reviewCommandFromIntent,
+    ): ManagedTerminalTab = ManagedTerminalTab(
+        tabId, server, title, handle, state, reconnectAttempt, failureReason, cols, rows,
+        reviewCommand, reviewCommandFromIntent,
+    )
 }
 
 internal class TabRuntime(
@@ -223,24 +249,34 @@ class TerminalSessionManager(
     }
 
     /**
-     * Opens a shell for [server] (reusing an existing tab for the same node). Sends the
-     * tmux attach command first when the pref is on, then [initialCommand]. Nothing here
-     * is tied to the terminal ViewModel's lifecycle: leaving the SSH tab afterwards keeps
-     * the shell open.
+     * Opens a shell for [server] (reusing an existing tab for the same node). A new tab may
+     * receive an explicit one-shot [initialCommand] after start; an existing tab always selects
+     * and stages that command in its memory-only review draft instead. The draft is never sent
+     * or cleared by reconnect.
      */
     fun openSession(server: Server, initialCommand: String? = null) {
         scope.launch {
             tabMutex.withLock {
                 _tabs.value.firstOrNull { it.server.id == server.id }?.let { existing ->
                     _activeTabId.value = existing.tabId
+                    if (!initialCommand.isNullOrBlank() &&
+                        (existing.reviewCommand.isBlank() || existing.reviewCommandFromIntent)
+                    ) {
+                        updateTab(existing.tabId) {
+                            it.with(reviewCommand = initialCommand.trim(), reviewCommandFromIntent = true)
+                        }
+                    }
                     return@withLock
                 }
                 val prefs = latestPreferences
                 val shell = try {
-                    shellOpener.open(server, DEFAULT_COLS, DEFAULT_ROWS)
+                    val opened = shellOpener.open(server, DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS)
+                    check(opened.isConnected.value) { "SSH shell closed before terminal attach" }
+                    opened
                 } catch (err: Exception) {
                     Logger.w(err) { "Interactive shell failed for ${server.name}" }
                     _errors.value = "SSH Shell failed: ${err.message}"
+                    if (err is CancellationException) throw err
                     return@withLock
                 }
                 val handle = handleFactory.create(shell, prefs.terminalAppearance)
@@ -259,7 +295,7 @@ class TerminalSessionManager(
                     handle.sendText(tmuxAttachCommand() + "\n")
                 }
                 if (!initialCommand.isNullOrBlank()) {
-                    sendText(tabId, initialCommand)
+                    sendText(tabId, initialCommand.trim() + "\n")
                 }
                 scheduleWatcher(tabId)
             }
@@ -267,7 +303,42 @@ class TerminalSessionManager(
     }
 
     fun selectTab(tabId: String) {
+        if (_tabs.value.none { it.tabId == tabId }) return
         _activeTabId.value = tabId
+    }
+
+    /** Updates the active tab's memory-only review draft; never sends or records it. */
+    fun updateReviewCommand(tabId: String, command: String) {
+        if (_tabs.value.none { it.tabId == tabId }) return
+        updateTab(tabId) { it.with(reviewCommand = command, reviewCommandFromIntent = false) }
+    }
+
+    fun clearReviewCommand(tabId: String) {
+        if (_tabs.value.none { it.tabId == tabId }) return
+        updateTab(tabId) { it.with(reviewCommand = "", reviewCommandFromIntent = false) }
+    }
+
+    /**
+     * Explicitly sends the reviewed command. Only this path (or direct terminal input) can
+     * execute a draft; reconnect and history/intent staging never call it.
+     */
+    fun submitReviewCommand(tabId: String): Boolean {
+        val tab = _tabs.value.firstOrNull { it.tabId == tabId } ?: return false
+        if (tab.state != TerminalConnectionState.CONNECTED) {
+            _errors.value = "Reconnect ${tab.title} before running this command."
+            return false
+        }
+        val command = tab.reviewCommand
+        if (command.isBlank()) return false
+        updateTab(tabId) { it.with(reviewCommand = "", reviewCommandFromIntent = false) }
+        sendText(tabId, "$command\n")
+        return true
+    }
+
+    /** Retains the last emulator measurement for open and every subsequent reattach. */
+    fun resizePty(tabId: String, cols: Int, rows: Int) {
+        if (cols <= 0 || rows <= 0 || _tabs.value.none { it.tabId == tabId }) return
+        updateTab(tabId) { it.with(cols = cols, rows = rows) }
     }
 
     /** Explicit Disconnect: closes the shell channel and drops the tab; idempotent. */
@@ -306,6 +377,10 @@ class TerminalSessionManager(
     fun sendText(tabId: String, text: String) {
         scope.launch {
             val tab = _tabs.value.firstOrNull { it.tabId == tabId } ?: return@launch
+            if (tab.state != TerminalConnectionState.CONNECTED) {
+                _errors.value = "Reconnect ${tab.title} before sending terminal input."
+                return@launch
+            }
             tab.handle.sendText(text)
             if (latestPreferences.recordTerminalCommands && text.endsWith('\n')) {
                 val command = text.trim()
@@ -322,19 +397,33 @@ class TerminalSessionManager(
 
     fun sendExtraKey(tabId: String, key: ExtraKeyCode) {
         scope.launch {
-            _tabs.value.firstOrNull { it.tabId == tabId }?.handle?.sendExtraKey(key)
+            val tab = _tabs.value.firstOrNull { it.tabId == tabId } ?: return@launch
+            if (tab.state != TerminalConnectionState.CONNECTED) {
+                _errors.value = "Reconnect ${tab.title} before sending terminal input."
+                return@launch
+            }
+            tab.handle.sendExtraKey(key)
         }
     }
 
     /** Clipboard paste routed through the emulator's `pasteText` (bracketed-paste aware). */
     fun pasteText(tabId: String, text: String) {
         scope.launch {
-            _tabs.value.firstOrNull { it.tabId == tabId }?.handle?.pasteText(text)
+            val tab = _tabs.value.firstOrNull { it.tabId == tabId } ?: return@launch
+            if (tab.state != TerminalConnectionState.CONNECTED) {
+                _errors.value = "Reconnect ${tab.title} before pasting terminal input."
+                return@launch
+            }
+            tab.handle.pasteText(text)
         }
     }
 
     fun clearError() {
         _errors.value = null
+    }
+
+    fun clearCommandHistory() {
+        _commandHistory.value = emptyMap()
     }
 
     /** App teardown / tests: closes every session and stops the manager scope. */
@@ -368,6 +457,9 @@ class TerminalSessionManager(
         }
     }
 
+    private fun failureReason(err: Throwable): String =
+        err.message?.takeIf { it.isNotBlank() } ?: err::class.simpleName.orEmpty().ifBlank { "Unknown failure" }
+
     private suspend fun runReconnectCycle(tabId: String, serverName: String) {
         val runtime = runtimes[tabId] ?: return
         val server = _tabs.value.firstOrNull { it.tabId == tabId }?.server ?: return
@@ -375,18 +467,58 @@ class TerminalSessionManager(
         for (attempt in 1..TerminalReconnectPolicy.MAX_ATTEMPTS) {
             updateTab(tabId) { it.with(reconnectAttempt = attempt) }
             delay(TerminalReconnectPolicy.delayBeforeAttemptMs(attempt))
-            val opened = runCatching { shellOpener.open(server, DEFAULT_COLS, DEFAULT_ROWS) }
-                .onFailure { Logger.d(it) { "Reconnect attempt $attempt failed for $serverName" } }
-                .getOrNull()
-            if (opened != null && opened.isConnected.value) {
-                runCatching { runtime.handle.reattach(opened) }
-                    .onFailure { Logger.w(it) { "Reattach failed for $serverName" } }
-                runtime.shell = opened
-                updateTab(tabId) { it.with(state = TerminalConnectionState.CONNECTED, reconnectAttempt = null) }
-                scheduleWatcher(tabId)
-                return
+            val dims = _tabs.value.firstOrNull { it.tabId == tabId }?.let { it.cols to it.rows }
+                ?: (DEFAULT_TERMINAL_COLS to DEFAULT_TERMINAL_ROWS)
+            // Ownership of the replacement shell stays local until CONNECTED is published;
+            // the finally block closes it on every other exit, including cancellation.
+            var replacement: SshShellSession? = null
+            try {
+                val opened = try {
+                    shellOpener.open(server, dims.first, dims.second).also {
+                        check(it.isConnected.value) { "SSH shell closed before terminal reattach" }
+                    }
+                } catch (err: CancellationException) {
+                    throw err
+                } catch (err: Exception) {
+                    Logger.d(err) { "Reconnect attempt $attempt failed for $serverName" }
+                    updateTab(tabId) { it.with(failureReason = failureReason(err)) }
+                    null
+                }
+                replacement = opened
+                if (opened != null) {
+                    val reattached = runCatching { runtime.handle.reattach(opened) }
+                        .onFailure { err ->
+                            Logger.w(err) { "Reattach failed for $serverName" }
+                            updateTab(tabId) { it.with(failureReason = "Terminal reattach failed: ${failureReason(err)}") }
+                        }
+                    if (reattached.isSuccess) {
+                        // Reconcile before publishing CONNECTED. A failed resize leaves the tab
+                        // non-connected even though the shell exists, so the user can explicitly
+                        // retry rather than trusting a PTY/emulator size mismatch.
+                        val resized = runCatching { runtime.handle.reconcileDimensions(dims.first, dims.second) }
+                            .onFailure { err ->
+                                Logger.w(err) { "PTY resize reconciliation failed for $serverName" }
+                                updateTab(tabId) { it.with(failureReason = "Terminal reattached, but PTY resize failed") }
+                            }
+                        if (resized.isFailure) {
+                            runCatching { runtime.handle.reattach(runtime.shell) }
+                                .onFailure { Logger.w(it) { "Terminal runtime rollback failed for $serverName" } }
+                            continue
+                        }
+                        runtime.shell = opened
+                        replacement = null // ownership transferred to the live runtime
+                        updateTab(tabId) {
+                            it.with(state = TerminalConnectionState.CONNECTED, reconnectAttempt = null, failureReason = null)
+                        }
+                        scheduleWatcher(tabId)
+                        return
+                    }
+                    // Reattach failed: the old runtime remains the dead shell and the tab stays
+                    // non-connected. The finally block closes the unused replacement.
+                }
+            } finally {
+                replacement?.let { runCatching { it.close() } }
             }
-            opened?.let { dead -> runCatching { dead.close() } }
         }
         updateTab(tabId) { it.with(state = TerminalConnectionState.DISCONNECTED, reconnectAttempt = null) }
         runCatching { notifier?.notifySessionLost(serverName) }
@@ -399,8 +531,6 @@ class TerminalSessionManager(
     }
 
     private companion object {
-        const val DEFAULT_COLS = 80
-        const val DEFAULT_ROWS = 24
         const val DEFAULT_COMMAND_HISTORY_SIZE = 50
     }
 }

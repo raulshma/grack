@@ -73,9 +73,13 @@ object TelemetryProbes {
         val bin = if (usePodman) "podman" else "docker"
         return """
             echo "===PS==="
-            $bin ps -a --no-trunc --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}|{{.Status}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.project.working_dir"}}|{{.Label "com.docker.compose.project.config_files"}}|{{.Ports}}' 2>/dev/null || true
+            $bin ps -a --no-trunc --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}|{{.Status}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.project.working_dir"}}|{{.Label "com.docker.compose.project.config_files"}}|{{.Ports}}'
+            ps_status=${'$'}?
             echo "===STATS==="
-            $bin stats --no-stream --format '{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}' 2>/dev/null || true
+            $bin stats --no-stream --format '{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}'
+            stats_status=${'$'}?
+            if [ "${'$'}ps_status" -ne 0 ]; then exit "${'$'}ps_status"; fi
+            exit "${'$'}stats_status"
         """.trimIndent()
     }
 
@@ -88,26 +92,44 @@ object TelemetryProbes {
         val bin = if (usePodman) "podman" else "docker"
         return """
             echo "===IMAGES==="
-            $bin images --format '{{.ID}}|{{.Repository}}|{{.Tag}}|{{.Digest}}|{{.Size}}|{{.CreatedSince}}' 2>/dev/null || true
+            $bin images --format '{{.ID}}|{{.Repository}}|{{.Tag}}|{{.Digest}}|{{.Size}}|{{.CreatedSince}}'
+            images_status=${'$'}?
+            exit "${'$'}images_status"
         """.trimIndent()
     }
 
     fun systemdUnitsScript(): String = """
+        units=${'$'}(systemctl list-units --type=service --all --no-pager --no-legend --plain)
+        units_status=${'$'}?
         echo "===UNITS==="
-        systemctl list-units --type=service --all --no-pager --no-legend --plain 2>/dev/null | head -n 120 || true
+        printf '%s\n' "${'$'}units" | head -n 120
         echo "===CRON==="
         crontab -l 2>/dev/null | grep -v '^#' | grep -v '^$' || true
+        exit "${'$'}units_status"
     """.trimIndent()
 
-    fun processesScript(): String =
-        "ps -eo pid,user:20,%cpu,%mem,rss,stat,etime,args --sort=-%cpu 2>/dev/null | head -n 100"
+    fun processesScript(): String = """
+        processes=${'$'}(ps -eo pid,user:20,%cpu,%mem,rss,stat,etime,args --sort=-%cpu)
+        processes_status=${'$'}?
+        printf '%s\n' "${'$'}processes" | head -n 100
+        exit "${'$'}processes_status"
+    """.trimIndent()
 
     fun networkDetailScript(): String = """
+        ifaces=${'$'}(ip -o -4 addr show)
+        ifaces_status=${'$'}?
+        netdev=${'$'}(tail -n +3 /proc/net/dev)
+        netdev_status=${'$'}?
+        ports=${'$'}(ss -tulnp)
+        ports_status=${'$'}?
         echo "===IFACE==="
-        ip -o -4 addr show 2>/dev/null || true
+        printf '%s\n' "${'$'}ifaces"
         echo "===NETDEV==="
-        tail -n +3 /proc/net/dev 2>/dev/null || true
+        printf '%s\n' "${'$'}netdev"
         echo "===PORTS==="
-        ss -tulnp 2>/dev/null | tail -n +2 | head -n 60 || true
+        printf '%s\n' "${'$'}ports" | tail -n +2 | head -n 60
+        if [ "${'$'}ifaces_status" -ne 0 ]; then exit "${'$'}ifaces_status"; fi
+        if [ "${'$'}netdev_status" -ne 0 ]; then exit "${'$'}netdev_status"; fi
+        exit "${'$'}ports_status"
     """.trimIndent()
 }
