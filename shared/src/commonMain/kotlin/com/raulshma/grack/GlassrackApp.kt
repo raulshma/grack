@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -57,7 +58,6 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FloatingToolbarDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.HorizontalFloatingToolbar
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -92,6 +92,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -1388,7 +1389,11 @@ private fun BiometricLockGate(
     }
 }
 
-/** Expressive drawer holding the destinations that no longer fit on the floating nav. */
+/**
+ * Expressive drawer holding the destinations that no longer fit on the floating nav.
+ * Tonal, connected item containers and geometric icon badges follow the same shape language
+ * as the rest of the app instead of the flat stock drawer look.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun GlassrackDrawerSheet(
@@ -1397,8 +1402,9 @@ private fun GlassrackDrawerSheet(
     onClose: () -> Unit,
 ) {
     val isAmoled = LocalGlassrackDesign.current.isAmoled
+    val itemCount = DrawerDestination.entries.size
     ModalDrawerSheet(
-        drawerShape = RoundedCornerShape(topEnd = 28.dp, bottomEnd = 28.dp),
+        drawerShape = RoundedCornerShape(topEnd = 32.dp, bottomEnd = 32.dp),
         drawerContainerColor = if (isAmoled) {
             AmoledPalette.ContainerSurface
         } else {
@@ -1408,65 +1414,102 @@ private fun GlassrackDrawerSheet(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .padding(horizontal = 20.dp, vertical = 20.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                ExpressiveShapeBadge(
-                    shape = ExpressiveBadgeShape.Cookie12Sided,
-                    size = 40.dp,
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    icon = Icons.Rounded.Dashboard,
-                    contentDescription = "GRack navigation",
+            ExpressiveShapeBadge(
+                shape = ExpressiveBadgeShape.SoftBurst,
+                size = 64.dp,
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                icon = Icons.Rounded.Dashboard,
+                contentDescription = null,
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "GRack",
+                    style = MaterialTheme.typography.headlineLarge,
+                    fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "More",
-                    style = MaterialTheme.typography.headlineSmall,
+                    text = "Homelab control",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            FilledTonalIconButton(onClick = onClose) {
+            FilledTonalIconButton(
+                onClick = onClose,
+                shape = CircleShape,
+            ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = "Close navigation menu",
                 )
             }
         }
-        HorizontalDivider(
-            color = if (isAmoled) AmoledPalette.Border else MaterialTheme.colorScheme.outlineVariant,
+
+        Spacer(Modifier.height(8.dp))
+        ExpressiveSectionHeader(
+            title = "Destinations",
+            count = itemCount,
+            modifier = Modifier.padding(horizontal = 16.dp),
         )
-        Spacer(Modifier.height(12.dp))
-        ExpressiveSectionHeader(title = "Destinations")
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(8.dp))
         Column(modifier = Modifier.padding(horizontal = 12.dp)) {
             DrawerDestination.entries.forEachIndexed { index, destination ->
+                val itemSelected = selected == destination
                 NavigationDrawerItem(
                     label = {
                         Text(
                             text = destination.label,
-                            style = MaterialTheme.typography.labelLarge,
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = if (itemSelected) FontWeight.Bold else FontWeight.Medium,
                         )
                     },
-                    icon = { Icon(destination.icon, contentDescription = null) },
-                    selected = selected == destination,
+                    icon = {
+                        ExpressiveShapeBadge(
+                            shape = if (itemSelected) {
+                                ExpressiveBadgeShape.Cookie9Sided
+                            } else {
+                                ExpressiveBadgeShape.Circle
+                            },
+                            size = 36.dp,
+                            containerColor = when {
+                                itemSelected -> MaterialTheme.colorScheme.secondary
+                                isAmoled -> AmoledPalette.ElevatedSurface
+                                else -> MaterialTheme.colorScheme.surfaceContainerHighest
+                            },
+                            contentColor = if (itemSelected) {
+                                MaterialTheme.colorScheme.onSecondary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            icon = destination.icon,
+                            contentDescription = null,
+                        )
+                    },
+                    selected = itemSelected,
                     onClick = { onDestinationClick(destination) },
                     shape = expressiveGroupItemShape(
                         index = index,
-                        count = DrawerDestination.entries.size,
+                        count = itemCount,
                         outerRadius = 28.dp,
+                        innerRadius = 8.dp,
                     ),
                     colors = NavigationDrawerItemDefaults.colors(
                         selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
-                        unselectedContainerColor = Color.Transparent,
+                        unselectedContainerColor = if (isAmoled) {
+                            AmoledPalette.ElevatedSurface
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
                         selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
                         unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
                         selectedTextColor = MaterialTheme.colorScheme.onSecondaryContainer,
                         unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     ),
+                    modifier = Modifier.height(64.dp),
                 )
             }
         }
