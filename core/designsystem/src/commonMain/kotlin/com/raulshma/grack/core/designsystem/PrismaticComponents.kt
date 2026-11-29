@@ -10,6 +10,7 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -371,6 +372,13 @@ fun ExpressiveCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val contentColor = MaterialTheme.colorScheme.contentColorFor(tonalContainerColor)
+    val design = LocalGlassrackDesign.current
+    // On Obsidian the card is true black, so a hairline border replaces tonal elevation.
+    val cardBorder = if (design.isAmoled && tonalContainerColor == AmoledPalette.Surface) {
+        BorderStroke(1.dp, design.glassBorder)
+    } else {
+        null
+    }
     if (onClick != null) {
         Surface(
             onClick = onClick,
@@ -378,6 +386,7 @@ fun ExpressiveCard(
             shape = shape,
             color = tonalContainerColor,
             contentColor = contentColor,
+            border = cardBorder,
         ) {
             Column(
                 modifier = Modifier
@@ -392,6 +401,7 @@ fun ExpressiveCard(
             shape = shape,
             color = tonalContainerColor,
             contentColor = contentColor,
+            border = cardBorder,
         ) {
             Column(
                 modifier = Modifier

@@ -453,6 +453,14 @@ fun SettingsScreen(
                     )
                 }
 
+                if (prefs.themeVariant == ThemeVariant.AMOLED_OBSIDIAN && prefs.darkModeOverride == false) {
+                    Text(
+                        text = "Obsidian needs Dark mode to take effect. Switch Theme Mode above to Dark, or use System while your device is in dark mode.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
                 // Card Density
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(

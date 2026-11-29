@@ -100,7 +100,9 @@ import com.raulshma.grack.core.designsystem.ExpressiveEmptyState
 import com.raulshma.grack.core.designsystem.ExpressiveGroupedItem
 import com.raulshma.grack.core.designsystem.ExpressiveSectionHeader
 import com.raulshma.grack.core.designsystem.ExpressiveShapeBadge
+import com.raulshma.grack.core.designsystem.AmoledPalette
 import com.raulshma.grack.core.designsystem.GlassrackTheme
+import com.raulshma.grack.core.designsystem.LocalGlassrackDesign
 import com.raulshma.grack.core.designsystem.WindowWidths
 import com.raulshma.grack.core.model.ContainerAction
 import com.raulshma.grack.core.model.Server
@@ -457,9 +459,14 @@ fun GlassrackApp(
         preferences = prefs,
         dynamicSeedOverride = dynamicSeedColor,
     ) {
+        val rootBackground = if (LocalGlassrackDesign.current.isAmoled) {
+            AmoledPalette.Background
+        } else {
+            MaterialTheme.colorScheme.background
+        }
         Surface(
             modifier = Modifier.fillMaxSize(),
-            color = MaterialTheme.colorScheme.background,
+            color = rootBackground,
         ) {
             if (!preferencesLoaded) {
                 VaultLoadingGate()
@@ -488,7 +495,7 @@ fun GlassrackApp(
                 BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.background),
+                        .background(rootBackground),
                 ) {
                     val isExpanded = maxWidth >= WindowWidths.navigationRail
 

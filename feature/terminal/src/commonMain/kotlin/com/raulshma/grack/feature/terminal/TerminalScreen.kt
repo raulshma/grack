@@ -64,6 +64,7 @@ import com.raulshma.grack.core.designsystem.ExpressiveIconTile
 import com.raulshma.grack.core.designsystem.ExpressiveSectionHeader
 import com.raulshma.grack.core.designsystem.LocalGlassrackDesign
 import com.raulshma.grack.core.designsystem.monoNumericStyle
+import com.raulshma.grack.core.model.effectivePreset
 import com.raulshma.grack.core.terminal.ExtraKeyCode
 import com.raulshma.grack.core.terminal.TerminalConnectionState
 import com.raulshma.grack.core.terminal.TerminalSurface
@@ -435,9 +436,12 @@ fun TerminalScreen(
                         )
                     }
                 }
+                val terminalAppearance = state.preferences.terminalAppearance.let {
+                    it.copy(themePreset = it.effectivePreset(design.isAmoled))
+                }
                 Surface(
                     shape = RoundedCornerShape(24.dp),
-                    color = Color(state.preferences.terminalAppearance.themePreset.backgroundArgb),
+                    color = Color(terminalAppearance.themePreset.backgroundArgb),
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
@@ -445,7 +449,7 @@ fun TerminalScreen(
                 ) {
                     TerminalSurface(
                         controller = activeTab.controller,
-                        appearance = state.preferences.terminalAppearance,
+                        appearance = terminalAppearance,
                         modifier = Modifier
                             .fillMaxSize()
                             .clip(RoundedCornerShape(24.dp)),

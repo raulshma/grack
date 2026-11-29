@@ -2,8 +2,10 @@ package com.raulshma.grack.widget
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.GlanceId
@@ -37,6 +39,7 @@ import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 import com.raulshma.grack.MainActivity
 import com.raulshma.grack.core.database.GlassrackRepository
+import com.raulshma.grack.core.designsystem.isAmoledActive
 import com.raulshma.grack.core.model.ContainerAction
 import com.raulshma.grack.core.model.ContainerState
 import com.raulshma.grack.core.model.Formatters
@@ -89,6 +92,60 @@ private suspend fun loadSnapshot(deps: WidgetDependencies): WidgetClusterSnapsho
 }
 
 private suspend fun loadSnapshot(): WidgetClusterSnapshot = loadSnapshot(widgetDependencies())
+
+/** Appearance inputs a widget needs, read from the same preference store as the app. */
+private data class WidgetAppearance(val isAmoled: Boolean, val seedArgb: Long)
+
+private suspend fun widgetAppearance(context: Context): WidgetAppearance {
+    val prefs = widgetDependencies().repository.preferences.first()
+    val systemDark = context.resources.configuration.uiMode and
+        Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+    val dark = prefs.darkModeOverride ?: systemDark
+    return WidgetAppearance(
+        isAmoled = isAmoledActive(prefs.themeVariant, dark),
+        seedArgb = prefs.seedColorArgb,
+    )
+}
+
+/** Glance color roles; Obsidian keeps the seed hue but lifts it for readability on true black. */
+private data class WidgetColors(
+    val widgetBackground: ColorProvider,
+    val primary: ColorProvider,
+    val onSurface: ColorProvider,
+    val onSurfaceVariant: ColorProvider,
+    val secondaryContainer: ColorProvider,
+    val onSecondaryContainer: ColorProvider,
+    val primaryContainer: ColorProvider,
+    val onPrimaryContainer: ColorProvider,
+)
+
+@Composable
+private fun widgetColors(appearance: WidgetAppearance): WidgetColors {
+    if (!appearance.isAmoled) {
+        val base = GlanceTheme.colors
+        return WidgetColors(
+            widgetBackground = base.widgetBackground,
+            primary = base.primary,
+            onSurface = base.onSurface,
+            onSurfaceVariant = base.onSurfaceVariant,
+            secondaryContainer = base.secondaryContainer,
+            onSecondaryContainer = base.onSecondaryContainer,
+            primaryContainer = base.primaryContainer,
+            onPrimaryContainer = base.onPrimaryContainer,
+        )
+    }
+    val accent = lerp(Color(appearance.seedArgb), Color.White, 0.55f)
+    return WidgetColors(
+        widgetBackground = ColorProvider(Color.Black),
+        primary = ColorProvider(accent),
+        onSurface = ColorProvider(Color(0xFFE6EDF7)),
+        onSurfaceVariant = ColorProvider(Color(0xFF9AA4B2)),
+        secondaryContainer = ColorProvider(Color(0xFF121212)),
+        onSecondaryContainer = ColorProvider(Color(0xFFE6EDF7)),
+        primaryContainer = ColorProvider(Color(0xFF0A0A0A)),
+        onPrimaryContainer = ColorProvider(accent),
+    )
+}
 
 private fun resolveTarget(context: Context, glanceId: GlanceId, kind: WidgetKind, servers: List<Server>): WidgetTarget =
     WidgetTargetResolver.resolve(kind, WidgetTargetStore(context).selectedServerId(kind, glanceId), servers)
@@ -185,18 +242,18 @@ private fun launchAppIntent(
 }
 
 @Composable
-private fun WidgetControls(context: Context, kind: WidgetKind, serverId: String?) {
+private fun WidgetControls(context: Context, kind: WidgetKind, serverId: String?, colors: WidgetColors) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
             text = "↻ Cache",
-            style = TextStyle(color = GlanceTheme.colors.primary, fontWeight = FontWeight.Bold, fontSize = 16.sp),
+            style = TextStyle(color = colors.primary, fontWeight = FontWeight.Bold, fontSize = 16.sp),
             modifier = GlanceModifier
                 .clickable(actionRunCallback<RefreshAllWidgetsCallback>())
                 .padding(6.dp),
         )
         Text(
             text = "▶ Poll",
-            style = TextStyle(color = GlanceTheme.colors.primary, fontWeight = FontWeight.Bold, fontSize = 13.sp),
+            style = TextStyle(color = colors.primary, fontWeight = FontWeight.Bold, fontSize = 13.sp),
             modifier = GlanceModifier
                 .clickable(
                     actionRunCallback<PollWidgetsCallback>(
@@ -212,11 +269,11 @@ private fun WidgetControls(context: Context, kind: WidgetKind, serverId: String?
 }
 
 @Composable
-private fun ConfigureNodeButton(context: Context, glanceId: GlanceId, kind: WidgetKind, label: String) {
+private fun ConfigureNodeButton(context: Context, glanceId: GlanceId, kind: WidgetKind, label: String, colors: WidgetColors) {
     val id = glanceId as? AppWidgetId ?: return
     Text(
         text = label,
-        style = TextStyle(color = GlanceTheme.colors.primary, fontWeight = FontWeight.Bold, fontSize = 12.sp),
+        style = TextStyle(color = colors.primary, fontWeight = FontWeight.Bold, fontSize = 12.sp),
         modifier = GlanceModifier
             .clickable(actionStartActivity(WidgetConfigurationActivity.intent(context, kind, id.appWidgetId)))
             .padding(8.dp),
@@ -226,12 +283,14 @@ private fun ConfigureNodeButton(context: Context, glanceId: GlanceId, kind: Widg
 class ClusterPulseWidget : GlanceAppWidget() {
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val data = loadSnapshot()
-        provideContent { GlanceTheme { ClusterPulseContent(context, data) } }
+        val appearance = widgetAppearance(context)
+        provideContent { GlanceTheme { ClusterPulseContent(context, data, appearance) } }
     }
 }
 
 @Composable
-private fun ClusterPulseContent(context: Context, data: WidgetClusterSnapshot) {
+private fun ClusterPulseContent(context: Context, data: WidgetClusterSnapshot, appearance: WidgetAppearance) {
+    val colors = widgetColors(appearance)
     val metrics = data.latestByServer.values
     val onlineCount = metrics.size
     val avgCpu = metrics.takeIf { it.isNotEmpty() }?.map { it.cpuPct }?.average()?.toFloat()
@@ -239,21 +298,21 @@ private fun ClusterPulseContent(context: Context, data: WidgetClusterSnapshot) {
     val freshness = WidgetFreshnessResolver.resolve(data.lastUpdateEpochMs)
 
     Scaffold(
-        backgroundColor = GlanceTheme.colors.widgetBackground,
+        backgroundColor = colors.widgetBackground,
         modifier = GlanceModifier.fillMaxSize().clickable(actionStartActivity(launchAppIntent(context))),
     ) {
         Column(modifier = GlanceModifier.fillMaxSize().padding(12.dp)) {
             Row(modifier = GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     "GLASSRACK PULSE",
-                    style = TextStyle(color = GlanceTheme.colors.primary, fontWeight = FontWeight.Bold, fontSize = 12.sp),
+                    style = TextStyle(color = colors.primary, fontWeight = FontWeight.Bold, fontSize = 12.sp),
                     modifier = GlanceModifier.defaultWeight(),
                 )
                 Text(
                     "$onlineCount/${data.servers.size} Up",
-                    style = TextStyle(color = GlanceTheme.colors.onSurface, fontSize = 12.sp),
+                    style = TextStyle(color = colors.onSurface, fontSize = 12.sp),
                 )
-                WidgetControls(context, WidgetKind.CLUSTER_PULSE, null)
+                WidgetControls(context, WidgetKind.CLUSTER_PULSE, null, colors)
             }
             Spacer(GlanceModifier.height(6.dp))
             Text(
@@ -263,11 +322,11 @@ private fun ClusterPulseContent(context: Context, data: WidgetClusterSnapshot) {
                     } else {
                         "Unknown"
                     },
-                style = TextStyle(color = GlanceTheme.colors.onSurface, fontSize = 14.sp, fontWeight = FontWeight.Medium),
+                style = TextStyle(color = colors.onSurface, fontSize = 14.sp, fontWeight = FontWeight.Medium),
             )
             Text(
                 freshness.statusLabel ?: "No cached telemetry",
-                style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 10.sp),
+                style = TextStyle(color = colors.onSurfaceVariant, fontSize = 10.sp),
                 maxLines = 1,
             )
             Spacer(GlanceModifier.height(8.dp))
@@ -279,18 +338,18 @@ private fun ClusterPulseContent(context: Context, data: WidgetClusterSnapshot) {
                             .defaultWeight()
                             .padding(end = 6.dp)
                             .cornerRadius(10.dp)
-                            .background(GlanceTheme.colors.secondaryContainer)
+                            .background(colors.secondaryContainer)
                             .padding(6.dp)
                             .clickable(actionStartActivity(launchAppIntent(context, MainActivity.DEST_SERVER, srv.id))),
                     ) {
                         Text(
                             "${if (snap != null) "●" else "○"} ${srv.name.substringBefore('.')}",
-                            style = TextStyle(color = GlanceTheme.colors.onSecondaryContainer, fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                            style = TextStyle(color = colors.onSecondaryContainer, fontSize = 11.sp, fontWeight = FontWeight.Bold),
                             maxLines = 1,
                         )
                         Text(
                             snap?.let { Formatters.formatPercent(it.cpuPct) } ?: "No cache",
-                            style = TextStyle(color = GlanceTheme.colors.onSecondaryContainer, fontSize = 11.sp),
+                            style = TextStyle(color = colors.onSecondaryContainer, fontSize = 11.sp),
                         )
                     }
                 }
@@ -307,10 +366,12 @@ class ServerTelemetryWidget : GlanceAppWidget() {
         val snap = server?.let { data.latestByServer[it.id] }
         val hist = server?.let { data.historyByServer[it.id].orEmpty() }.orEmpty()
         val freshness = WidgetFreshnessResolver.resolve(snap?.timestampEpochMs, currentTimeEpochMs(), server?.pollIntervalSec ?: 900)
+        val appearance = widgetAppearance(context)
         provideContent {
             GlanceTheme {
+                val colors = widgetColors(appearance)
                 Scaffold(
-                    backgroundColor = GlanceTheme.colors.widgetBackground,
+                    backgroundColor = colors.widgetBackground,
                     modifier = GlanceModifier.fillMaxSize().clickable(
                         actionStartActivity(launchAppIntent(context, MainActivity.DEST_SERVER, server?.id)),
                     ),
@@ -319,40 +380,40 @@ class ServerTelemetryWidget : GlanceAppWidget() {
                         Row(modifier = GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Text(
                                 if (target.isMissing) "Node unavailable" else "● ${server?.name?.substringBefore('.') ?: "Choose node"}",
-                                style = TextStyle(color = GlanceTheme.colors.onSurface, fontWeight = FontWeight.Bold, fontSize = 13.sp),
+                                style = TextStyle(color = colors.onSurface, fontWeight = FontWeight.Bold, fontSize = 13.sp),
                                 modifier = GlanceModifier.defaultWeight(),
                                 maxLines = 1,
                             )
                             if (server != null) {
                                 Text(
                                     ">_",
-                                    style = TextStyle(color = GlanceTheme.colors.primary, fontWeight = FontWeight.Bold, fontSize = 13.sp),
+                                    style = TextStyle(color = colors.primary, fontWeight = FontWeight.Bold, fontSize = 13.sp),
                                     modifier = GlanceModifier
                                         .clickable(actionStartActivity(launchAppIntent(context, MainActivity.DEST_TERMINAL, server.id)))
                                         .padding(4.dp),
                                 )
                             }
-                            WidgetControls(context, WidgetKind.SERVER_TELEMETRY, server?.id)
+                            WidgetControls(context, WidgetKind.SERVER_TELEMETRY, server?.id, colors)
                         }
                         if (server == null) {
-                            ConfigureNodeButton(context, id, WidgetKind.SERVER_TELEMETRY, "Choose node")
+                            ConfigureNodeButton(context, id, WidgetKind.SERVER_TELEMETRY, "Choose node", colors)
                             Text(
                                 if (target.isMissing) "The saved node was deleted. Choose another target." else "Select a node for this widget.",
-                                style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 11.sp),
+                                style = TextStyle(color = colors.onSurfaceVariant, fontSize = 11.sp),
                             )
                         } else {
                             Text(
                                 "CPU ${snap?.let { Formatters.formatPercent(it.cpuPct) } ?: "Unknown"} · " +
                                     "RAM ${snap?.let { Formatters.formatPercent(it.memPct) } ?: "Unknown"}",
-                                style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 11.sp),
+                                style = TextStyle(color = colors.onSurfaceVariant, fontSize = 11.sp),
                             )
                             Text(
                                 "Temp ${snap?.tempC?.let { "${it.toInt()}°C" } ?: "Unknown"}",
-                                style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 11.sp),
+                                style = TextStyle(color = colors.onSurfaceVariant, fontSize = 11.sp),
                             )
                             Text(
                                 freshness.statusLabel ?: "No cached telemetry",
-                                style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 10.sp),
+                                style = TextStyle(color = colors.onSurfaceVariant, fontSize = 10.sp),
                                 maxLines = 1,
                             )
                             if (hist.size >= 2) {
@@ -397,39 +458,41 @@ class ContainerControlWidget : GlanceAppWidget() {
             widgetDependencies().containerCache?.allEntries()?.firstOrNull { it.serverId == selected.id }?.fetchedAtEpochMs
         }
         val freshness = WidgetFreshnessResolver.resolve(fetchedAt, currentTimeEpochMs(), server?.pollIntervalSec ?: 900)
+        val appearance = widgetAppearance(context)
         provideContent {
             GlanceTheme {
+                val colors = widgetColors(appearance)
                 Scaffold(
-                    backgroundColor = GlanceTheme.colors.widgetBackground,
+                    backgroundColor = colors.widgetBackground,
                     modifier = GlanceModifier.fillMaxSize().clickable(actionStartActivity(launchAppIntent(context, MainActivity.DEST_SERVER, server?.id))),
                 ) {
                     Column(modifier = GlanceModifier.fillMaxSize().padding(12.dp)) {
                         Row(modifier = GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Text(
                                 if (target.isMissing) "NODE UNAVAILABLE" else "CONTAINERS · ${server?.name?.substringBefore('.') ?: "CHOOSE NODE"}",
-                                style = TextStyle(color = GlanceTheme.colors.primary, fontWeight = FontWeight.Bold, fontSize = 12.sp),
+                                style = TextStyle(color = colors.primary, fontWeight = FontWeight.Bold, fontSize = 12.sp),
                                 modifier = GlanceModifier.defaultWeight(),
                                 maxLines = 1,
                             )
-                            WidgetControls(context, WidgetKind.CONTAINER_CONTROL, server?.id)
+                            WidgetControls(context, WidgetKind.CONTAINER_CONTROL, server?.id, colors)
                         }
                         Spacer(GlanceModifier.height(6.dp))
                         if (server == null) {
-                            ConfigureNodeButton(context, id, WidgetKind.CONTAINER_CONTROL, "Choose node")
+                            ConfigureNodeButton(context, id, WidgetKind.CONTAINER_CONTROL, "Choose node", colors)
                             Text(
                                 if (target.isMissing) "The saved node was deleted. Choose another target." else "Select a node for this widget.",
-                                style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 11.sp),
+                                style = TextStyle(color = colors.onSurfaceVariant, fontSize = 11.sp),
                             )
                         } else if (containers.isEmpty()) {
                             Text(
                                 "No cached container state yet — open the node to populate",
-                                style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 11.sp),
+                                style = TextStyle(color = colors.onSurfaceVariant, fontSize = 11.sp),
                                 maxLines = 2,
                             )
                         } else {
                             Text(
                                 freshness.statusLabel ?: "Cache age unknown",
-                                style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 10.sp),
+                                style = TextStyle(color = colors.onSurfaceVariant, fontSize = 10.sp),
                                 maxLines = 1,
                             )
                         }
@@ -442,7 +505,7 @@ class ContainerControlWidget : GlanceAppWidget() {
                             ) {
                                 Text(
                                     "${if (running) "●" else "○"} ${ctr.name}",
-                                    style = TextStyle(color = GlanceTheme.colors.onSurface, fontSize = 12.sp),
+                                    style = TextStyle(color = colors.onSurface, fontSize = 12.sp),
                                     modifier = GlanceModifier.defaultWeight(),
                                     maxLines = 1,
                                 )
@@ -483,18 +546,20 @@ class ActionStripWidget : GlanceAppWidget() {
         val data = loadSnapshot()
         val target = resolveTarget(context, id, WidgetKind.ACTION_STRIP, data.servers)
         val server = target.server
+        val appearance = widgetAppearance(context)
         provideContent {
             GlanceTheme {
-                Scaffold(backgroundColor = GlanceTheme.colors.widgetBackground, modifier = GlanceModifier.fillMaxSize()) {
+                val colors = widgetColors(appearance)
+                Scaffold(backgroundColor = colors.widgetBackground, modifier = GlanceModifier.fillMaxSize()) {
                     if (server == null) {
                         Column(
                             modifier = GlanceModifier.fillMaxSize().padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            ConfigureNodeButton(context, id, WidgetKind.ACTION_STRIP, "Choose node")
+                            ConfigureNodeButton(context, id, WidgetKind.ACTION_STRIP, "Choose node", colors)
                             Text(
                                 if (target.isMissing) "Node unavailable — choose another target" else "Choose a node for Wake and SSH",
-                                style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 11.sp),
+                                style = TextStyle(color = colors.onSurfaceVariant, fontSize = 11.sp),
                             )
                         }
                     } else {
@@ -506,7 +571,7 @@ class ActionStripWidget : GlanceAppWidget() {
                                 modifier = GlanceModifier
                                     .defaultWeight()
                                     .cornerRadius(12.dp)
-                                    .background(GlanceTheme.colors.primaryContainer)
+                                    .background(colors.primaryContainer)
                                     .padding(8.dp)
                                     .clickable(
                                         actionRunCallback<SendWolWidgetCallback>(
@@ -517,7 +582,7 @@ class ActionStripWidget : GlanceAppWidget() {
                             ) {
                                 Text(
                                     if (server.macAddress.isBlank()) "⚡ Wake unavailable" else "⚡ Wake ${server.name.substringBefore('.')}",
-                                    style = TextStyle(color = GlanceTheme.colors.onPrimaryContainer, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                                    style = TextStyle(color = colors.onPrimaryContainer, fontSize = 12.sp, fontWeight = FontWeight.Bold),
                                     maxLines = 1,
                                 )
                             }
@@ -526,14 +591,14 @@ class ActionStripWidget : GlanceAppWidget() {
                                 modifier = GlanceModifier
                                     .defaultWeight()
                                     .cornerRadius(12.dp)
-                                    .background(GlanceTheme.colors.secondaryContainer)
+                                    .background(colors.secondaryContainer)
                                     .padding(8.dp)
                                     .clickable(actionStartActivity(launchAppIntent(context, MainActivity.DEST_TERMINAL, server.id))),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                             ) {
                                 Text(
                                     ">_ SSH ${server.name.substringBefore('.')}",
-                                    style = TextStyle(color = GlanceTheme.colors.onSecondaryContainer, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                                    style = TextStyle(color = colors.onSecondaryContainer, fontSize = 12.sp, fontWeight = FontWeight.Bold),
                                     maxLines = 1,
                                 )
                             }

@@ -44,7 +44,10 @@ enum class TerminalThemePreset(
     val foregroundArgb: Long,
     val accentArgb: Long,
 ) {
+    /** Follows the app theme: Prismatic normally, Obsidian's pure black when that theme is active. */
+    AUTO("Follow App Theme", 0xFF0A0E17, 0xFFE6EDF7, 0xFF00D1FF),
     PRISMATIC("Prismatic Slate", 0xFF0A0E17, 0xFFE6EDF7, 0xFF00D1FF),
+    OBSIDIAN("Obsidian", 0xFF000000, 0xFFE6EDF7, 0xFF00D1FF),
     CATPPUCCIN_MOCHA("Catppuccin Mocha", 0xFF1E1E2E, 0xFFCDD6F4, 0xFF89B4FA),
     DRACULA("Dracula", 0xFF282A36, 0xFFF8F8F2, 0xFFBD93F9),
     GRUVBOX("Gruvbox Dark", 0xFF282828, 0xFFEBDBB2, 0xFFFABD2F),
@@ -62,7 +65,7 @@ enum class TerminalCursorShape(val oscShapeCode: Int) {
 @Immutable
 @Serializable
 data class TerminalAppearance(
-    val themePreset: TerminalThemePreset = TerminalThemePreset.PRISMATIC,
+    val themePreset: TerminalThemePreset = TerminalThemePreset.AUTO,
     val fontSizeSp: Float = 13f,
     val cursorShape: TerminalCursorShape = TerminalCursorShape.BLOCK,
     /** Hard cap 1000: termlib 0.3.15 fixes its scrollback buffer at 1000 lines. */
@@ -91,6 +94,23 @@ data class UserPreferences(
     val tmuxAutoAttach: Boolean = false,
     val terminalAppearance: TerminalAppearance = TerminalAppearance(),
 )
+
+/**
+ * Pure preference decision: choosing the OLED theme also switches to dark so the choice takes
+ * effect immediately. Every other variant leaves the user's System/Light/Dark choice untouched.
+ */
+fun UserPreferences.selectingThemeVariant(variant: ThemeVariant): UserPreferences =
+    if (variant == ThemeVariant.AMOLED_OBSIDIAN) {
+        copy(themeVariant = variant, darkModeOverride = true)
+    } else {
+        copy(themeVariant = variant)
+    }
+
+/** Resolves [TerminalThemePreset.AUTO] against the active app theme; explicit presets always win. */
+fun TerminalAppearance.effectivePreset(isAmoled: Boolean): TerminalThemePreset = when (themePreset) {
+    TerminalThemePreset.AUTO -> if (isAmoled) TerminalThemePreset.OBSIDIAN else TerminalThemePreset.PRISMATIC
+    else -> themePreset
+}
 
 @Serializable
 data class GlassrackBackupPayload(

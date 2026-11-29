@@ -23,6 +23,7 @@ import com.raulshma.grack.core.model.ThemeVariant
 import com.raulshma.grack.core.model.ScheduleValidation
 import com.raulshma.grack.core.model.UserPreferences
 import com.raulshma.grack.core.model.currentTimeEpochMs
+import com.raulshma.grack.core.model.selectingThemeVariant
 import com.raulshma.grack.core.model.parseScheduleSpec
 import com.raulshma.grack.core.model.snippetTargetServers
 import com.raulshma.grack.core.model.validateSnippetSchedule
@@ -492,7 +493,8 @@ class SettingsViewModel(
 
     fun setMessage(msg: String?) { _message.value = msg }
 
-    fun setThemeVariant(v: ThemeVariant) = updatePreferences { it.copy(themeVariant = v) }
+    /** Obsidian flips the app to dark so the selection takes effect immediately. */
+    fun setThemeVariant(v: ThemeVariant) = updatePreferences { it.selectingThemeVariant(v) }
     fun setSeedColor(argb: Long) = updatePreferences { it.copy(seedColorArgb = argb) }
     fun setDensity(d: DensityMode) = updatePreferences { it.copy(densityMode = d) }
     fun setConfirmationLevel(c: ConfirmationLevel) = updatePreferences { it.copy(destructiveConfirmation = c) }

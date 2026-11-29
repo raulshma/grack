@@ -22,6 +22,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,7 +35,9 @@ import androidx.compose.ui.unit.dp
 import androidx.glance.appwidget.AppWidgetId
 import androidx.lifecycle.lifecycleScope
 import com.raulshma.grack.core.database.GlassrackRepository
+import com.raulshma.grack.core.designsystem.GlassrackTheme
 import com.raulshma.grack.core.model.Server
+import com.raulshma.grack.core.model.UserPreferences
 import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
 
@@ -67,7 +70,8 @@ class WidgetConfigurationActivity : ComponentActivity() {
         lifecycleScope.launch { servers = repository.getServersOnce() }
 
         setContent {
-            MaterialTheme {
+            val preferences by repository.preferences.collectAsState(initial = UserPreferences())
+            GlassrackTheme(preferences = preferences) {
                 WidgetConfigurationContent(
                     title = when (kind) {
                         WidgetKind.SERVER_TELEMETRY -> "Choose node for Node Card"

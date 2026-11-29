@@ -71,6 +71,22 @@ data class GlassrackDesignTokens(
 )
 
 /**
+ * Surface ramp for the Obsidian (AMOLED) theme. The root and every card sit at true black so
+ * OLED pixels switch off; only genuinely stacked surfaces step up to near-black tones.
+ */
+object AmoledPalette {
+    val Background: Color = Color.Black
+    val Surface: Color = Color.Black
+    val ElevatedSurface: Color = Color(0xFF0A0A0A)
+    val ContainerSurface: Color = Color(0xFF121212)
+    val Border: Color = Color(0x14FFFFFF) // 8% white hairline for same-tone separation
+}
+
+/** Obsidian only takes effect in dark mode; selecting it in light mode stays inert. */
+fun isAmoledActive(themeVariant: ThemeVariant, isDark: Boolean): Boolean =
+    themeVariant == ThemeVariant.AMOLED_OBSIDIAN && isDark
+
+/**
  * Monospace text style with tabular numerals (`tnum`) for crisp telemetry alignment.
  */
 val GlassrackDesignTokens.monoNumericStyle: TextStyle
@@ -93,10 +109,10 @@ val LocalGlassrackDesign = staticCompositionLocalOf {
         statusActive = Color(0xFF38BDF8),
         statusActiveContainer = Color(0xFF0E293B),
         onStatusActiveContainer = Color(0xFFBAE6FD),
-        rackSurface = Color(0xFF0E1420),
-        rackSurfaceElevated = Color(0xFF151D2E),
-        rackSurfaceContainer = Color(0xFF1C263B),
-        glassBorder = Color(0x26FFFFFF),
+        rackSurface = AmoledPalette.Surface,
+        rackSurfaceElevated = AmoledPalette.ElevatedSurface,
+        rackSurfaceContainer = AmoledPalette.ContainerSurface,
+        glassBorder = AmoledPalette.Border,
         densityMode = DensityMode.EXPRESSIVE,
         cardPadding = 16.dp,
         cardSpacing = 12.dp,
@@ -262,12 +278,13 @@ private fun harmonizeSemanticTriplet(
     harmonizeTarget: Color,
     surfaceBase: Color,
     isDark: Boolean,
+    isAmoled: Boolean = false,
 ): SemanticColorTriplet {
     val harmonized = seed.harmonize(harmonizeTarget)
     return if (isDark) {
         SemanticColorTriplet(
             accent = lerp(harmonized, Color.White, 0.22f),
-            container = lerp(surfaceBase, harmonized, 0.24f),
+            container = lerp(surfaceBase, harmonized, if (isAmoled) 0.2f else 0.24f),
             onContainer = lerp(harmonized, Color.White, 0.74f),
         )
     } else {
@@ -288,7 +305,7 @@ fun GlassrackTheme(
 ) {
     val systemDark = isSystemInDarkTheme()
     val isDark = preferences.darkModeOverride ?: systemDark
-    val isAmoled = preferences.themeVariant == ThemeVariant.AMOLED_OBSIDIAN && isDark
+    val isAmoled = isAmoledActive(preferences.themeVariant, isDark)
     val seedColor = when (preferences.themeVariant) {
         ThemeVariant.DYNAMIC_SYSTEM -> dynamicSeedOverride ?: Color(preferences.seedColorArgb)
         ThemeVariant.AMOLED_OBSIDIAN -> Color(preferences.seedColorArgb)
@@ -317,11 +334,11 @@ fun GlassrackTheme(
         animate = !reduceMotion,
     ) {
         val scheme = MaterialTheme.colorScheme
-        val surfaceContainerBase = if (isAmoled) Color(0xFF0E121A) else scheme.surfaceContainer
-        val ok = harmonizeSemanticTriplet(Color(0xFF16A34A), scheme.primary, surfaceContainerBase, isDark)
-        val warn = harmonizeSemanticTriplet(Color(0xFFD97706), scheme.primary, surfaceContainerBase, isDark)
-        val fault = harmonizeSemanticTriplet(Color(0xFFE11D48), scheme.primary, surfaceContainerBase, isDark)
-        val active = harmonizeSemanticTriplet(Color(0xFF0284C7), scheme.primary, surfaceContainerBase, isDark)
+        val surfaceContainerBase = if (isAmoled) AmoledPalette.Background else scheme.surfaceContainer
+        val ok = harmonizeSemanticTriplet(Color(0xFF16A34A), scheme.primary, surfaceContainerBase, isDark, isAmoled)
+        val warn = harmonizeSemanticTriplet(Color(0xFFD97706), scheme.primary, surfaceContainerBase, isDark, isAmoled)
+        val fault = harmonizeSemanticTriplet(Color(0xFFE11D48), scheme.primary, surfaceContainerBase, isDark, isAmoled)
+        val active = harmonizeSemanticTriplet(Color(0xFF0284C7), scheme.primary, surfaceContainerBase, isDark, isAmoled)
 
         val (pad, gap) = when (preferences.densityMode) {
             DensityMode.EXPRESSIVE -> 16.dp to 14.dp
@@ -341,10 +358,10 @@ fun GlassrackTheme(
             statusActive = active.accent,
             statusActiveContainer = active.container,
             onStatusActiveContainer = active.onContainer,
-            rackSurface = if (isAmoled) Color(0xFF05070B) else scheme.surfaceContainerLow,
-            rackSurfaceElevated = if (isAmoled) Color(0xFF0E121A) else scheme.surfaceContainer,
-            rackSurfaceContainer = if (isAmoled) Color(0xFF151A24) else scheme.surfaceContainerHigh,
-            glassBorder = scheme.outlineVariant.copy(alpha = 0.25f),
+            rackSurface = if (isAmoled) AmoledPalette.Surface else scheme.surfaceContainerLow,
+            rackSurfaceElevated = if (isAmoled) AmoledPalette.ElevatedSurface else scheme.surfaceContainer,
+            rackSurfaceContainer = if (isAmoled) AmoledPalette.ContainerSurface else scheme.surfaceContainerHigh,
+            glassBorder = if (isAmoled) AmoledPalette.Border else scheme.outlineVariant.copy(alpha = 0.25f),
             densityMode = preferences.densityMode,
             cardPadding = pad,
             cardSpacing = gap,

@@ -60,4 +60,13 @@ Claims from roadmap v5 (`6785f77..7d3d346`) that rest on code reading and hermet
 - [ ] Android device: backup restore preview/confirmation, preference replacement/merge explanation, and malformed-preference recovery
 - [ ] iOS simulator/device: unsupported SSH/file/transfer/tunnel operations are explicitly unavailable and never render as empty/no-op success (simulator compilation is not device verification)
 
+## Obsidian / OLED appearance (2026-11-29)
+
+Hermetic coverage asserts the pure-black ramp, the dark-mode gate and the mode flip, but no OLED panel was available to confirm the visual result or power behaviour.
+
+- [ ] Android OLED device: root and cards read as true black (`#000000`), hairline borders keep same-tone cards legible, and stacked surfaces step to near-black only where needed
+- [ ] Android OLED device: selecting Obsidian switches to Dark immediately; choosing Light afterwards shows the inline hint and leaves the theme inert until Dark is restored
+- [ ] Android OLED device: widgets refresh to pure black on theme change, and the terminal honours the pure-black preset when "Follow App Theme" is selected while an explicit preset still wins
+- [ ] iOS device: preferred color scheme and status bar follow the in-app dark mode when Obsidian is selected
+
 Known feature deferrals (not verification items) live in the v0.0.2 release notes: SOCKS5 dynamic forwarding (JSch exposes no API) and the Podman update scan (a Podman node now reports every container as undetermined, with that reason, instead of a bare count).

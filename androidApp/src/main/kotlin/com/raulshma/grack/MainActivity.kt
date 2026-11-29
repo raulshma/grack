@@ -14,9 +14,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -31,6 +31,7 @@ import androidx.core.view.WindowCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import com.raulshma.grack.core.database.GlassrackRepository
+import com.raulshma.grack.core.designsystem.GlassrackTheme
 import com.raulshma.grack.core.model.AuditCategory
 import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.model.TriggerSource
@@ -106,6 +107,14 @@ class MainActivity : FragmentActivity(), KoinComponent {
                 }
             }
             val dynamicPrimary = if (isAppDark) dynamicDarkColorScheme(ctx).primary else dynamicLightColorScheme(ctx).primary
+            var lastAppearanceKey by remember { mutableStateOf<String?>(null) }
+            LaunchedEffect(preferences.themeVariant, preferences.darkModeOverride) {
+                val appearanceKey = "${preferences.themeVariant}|${preferences.darkModeOverride}"
+                if (lastAppearanceKey != null && lastAppearanceKey != appearanceKey) {
+                    TelemetryRefreshWorker.refreshAllWidgets(applicationContext)
+                }
+                lastAppearanceKey = appearanceKey
+            }
             val refreshStale = refreshHealth.updatedAtEpochMs?.let {
                 servers.isNotEmpty() && currentTimeEpochMs() - it >= 30 * 60 * 1000L
             } == true
@@ -135,8 +144,9 @@ class MainActivity : FragmentActivity(), KoinComponent {
                     onResumeSchedule = ::resumeSchedule,
                     onClearTerminalHistory = sessionManager::clearCommandHistory,
                 )
-                MaterialTheme(
-                    colorScheme = if (isAppDark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx),
+                GlassrackTheme(
+                    preferences = preferences,
+                    dynamicSeedOverride = dynamicPrimary,
                 ) {
                     AndroidSurfaceOverlay(
                         scheduleHealth = scheduleHealth,
