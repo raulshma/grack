@@ -211,8 +211,6 @@ class PendingWidgetActionTest {
                         controller = controller,
                         vault = vault,
                         biometricGate = BiometricGate(context),
-                        transferStreams = null,
-                        ioDispatcher = UnconfinedTestDispatcher(scope.testScheduler),
                         containerStateCache = cache,
                     ) as T
             },

@@ -93,6 +93,10 @@ data class UserPreferences(
     /** Auto-attach (or create) a tmux session when an interactive shell opens. */
     val tmuxAutoAttach: Boolean = false,
     val terminalAppearance: TerminalAppearance = TerminalAppearance(),
+    /** Last node opened in the Files screen; restored on next launch when it still exists. */
+    val lastFilesServerId: String? = null,
+    /** Last browsed remote directory per node; keyed by safe node id, never a credential. */
+    val lastFilesPathsByServerId: Map<String, String> = emptyMap(),
 )
 
 /**

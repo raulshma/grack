@@ -52,6 +52,7 @@ kotlin {
             api(projects.core.terminal)
             implementation(projects.feature.overview)
             implementation(projects.feature.servers)
+            implementation(projects.feature.files)
             implementation(projects.feature.containers)
             implementation(projects.feature.processes)
             implementation(projects.feature.terminal)

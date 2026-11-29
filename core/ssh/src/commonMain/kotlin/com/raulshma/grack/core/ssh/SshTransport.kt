@@ -227,6 +227,38 @@ interface SshSessionClient {
         onProgress: suspend (FileTransferProgress) -> Unit = {},
     ): Long
 
+    /**
+     * Streams one file from [source] into a temporary path on [target] using two independent
+     * sessions and a bounded pipe: no device temp file and no whole-file buffer. Both SFTP
+     * channels are disconnected on success, failure, timeout or cancellation.
+     */
+    suspend fun copyBetweenServers(
+        source: Server,
+        target: Server,
+        allServers: List<Server>,
+        sourcePath: String,
+        targetTempPath: String,
+        timeoutMs: Long? = DEFAULT_TRANSFER_TIMEOUT_MS,
+        onProgress: suspend (FileTransferProgress) -> Unit = {},
+    ): Long = throw UnsupportedSshOperationException("Node-to-node copy is not supported on this platform")
+
+    /** Moves [fromPath] onto [toPath], preserving any previous target at `<toPath>.bak`. */
+    suspend fun moveRemoteFileWithBackup(
+        server: Server,
+        allServers: List<Server>,
+        fromPath: String,
+        toPath: String,
+        timeoutMs: Long = 15_000L,
+    ): Boolean = throw UnsupportedSshOperationException("Remote rename is not supported on this platform")
+
+    /** Deletes a remote file if present (used to clean up a partial copy). */
+    suspend fun deleteRemoteFile(
+        server: Server,
+        allServers: List<Server>,
+        remotePath: String,
+        timeoutMs: Long = 15_000L,
+    ): Unit = throw UnsupportedSshOperationException("Remote delete is not supported on this platform")
+
     suspend fun deployPublicKey(
         server: Server,
         allServers: List<Server>,

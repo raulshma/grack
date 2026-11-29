@@ -4,6 +4,8 @@ plugins {
     alias(libs.plugins.kotlinMultiplatform)
     alias(libs.plugins.androidMultiplatformLibrary)
     alias(libs.plugins.kotlinSerialization)
+    alias(libs.plugins.composeMultiplatform)
+    alias(libs.plugins.composeCompiler)
 }
 
 kotlin {
@@ -19,11 +21,14 @@ kotlin {
     sourceSets {
         commonMain.dependencies {
             implementation(projects.core.model)
+            implementation(libs.compose.runtime)
             implementation(libs.kotlinx.coroutines.core)
             implementation(libs.kotlinx.serialization.json)
             implementation(libs.kermit)
         }
         androidMain.dependencies {
+            implementation(libs.compose.ui)
+            implementation(libs.androidx.lifecycle.runtimeCompose)
             implementation(libs.tink.android)
             implementation(libs.androidx.biometric)
             implementation(libs.androidx.core.ktx)

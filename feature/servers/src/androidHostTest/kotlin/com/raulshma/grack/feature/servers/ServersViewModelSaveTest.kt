@@ -86,8 +86,6 @@ class ServersViewModelSaveTest {
                         controller = controller,
                         vault = vault,
                         biometricGate = BiometricGate(context),
-                        transferStreams = null,
-                        ioDispatcher = UnconfinedTestDispatcher(testScheduler),
                     ) as T
             },
         )[ServersViewModel::class.java]

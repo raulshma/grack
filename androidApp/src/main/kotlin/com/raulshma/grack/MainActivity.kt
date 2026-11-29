@@ -242,7 +242,7 @@ class MainActivity : FragmentActivity(), KoinComponent {
                 // so it can render recoverable unavailable UI instead of falling back to inventory.
                 appRoute = route
             }
-            DEST_AUDIT, DEST_SETTINGS -> appRoute = route
+            DEST_FILES, DEST_AUDIT, DEST_SETTINGS -> appRoute = route
             null -> Unit
         }
     }
@@ -384,6 +384,7 @@ class MainActivity : FragmentActivity(), KoinComponent {
 
     companion object {
         const val DEST_SERVER = "server"
+        const val DEST_FILES = "files"
         const val DEST_TERMINAL = "terminal"
         const val DEST_AUDIT = "audit"
         const val DEST_SETTINGS = "settings"

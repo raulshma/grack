@@ -3,8 +3,8 @@ package com.raulshma.grack.widget
 import com.raulshma.grack.core.ssh.ContainerStateCache
 import com.raulshma.grack.core.ssh.ScheduledRunCoordinator
 import com.raulshma.grack.core.terminal.SshSessionNotifier
-import com.raulshma.grack.feature.servers.ContentResolverTransferStreams
-import com.raulshma.grack.feature.servers.TransferStreams
+import com.raulshma.grack.feature.files.ContentResolverTransferStreams
+import com.raulshma.grack.feature.files.TransferStreams
 import com.raulshma.grack.notify.AndroidSshSessionNotifier
 import com.raulshma.grack.updates.KairnAppRuntime
 import com.raulshma.grack.worker.WorkScheduler

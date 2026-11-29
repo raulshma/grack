@@ -20,7 +20,7 @@ Sudo passwords ride `stdinText` on `sudo -S -p ''` (prompt suppressed, EOF after
 
 ## commonMain stays KMP-safe
 
-No JVM-only APIs in commonMain. `Dispatchers.IO` shipped there once and silently broke the iOS build for two phases; dispatch through the expect/actual seam (`com.raulshma.grack.feature.servers.TransferDispatcher`) instead of JVM-only singletons. The gate's iOS compiles catch violations mechanically now, but reach for the seam first.
+No JVM-only APIs in commonMain. `Dispatchers.IO` shipped there once and silently broke the iOS build for two phases; dispatch through the expect/actual seam (`com.raulshma.grack.feature.files.TransferDispatcher`) instead of JVM-only singletons. The gate's iOS compiles catch violations mechanically now, but reach for the seam first.
 
 ## Synthetic fixtures stay marked until a real node confirms them
 

@@ -19,7 +19,9 @@ dependencies {
     implementation(projects.core.database)
     implementation(projects.core.ssh)
     implementation(projects.core.terminal)
-    // Phase 6: ContentResolver-backed transfer streams bound into Koin from the app module.
+    // Phase 6: ContentResolver-backed transfer streams bound into Koin from the app module;
+    // widget code still imports the staged-action type from feature:servers.
+    implementation(projects.feature.files)
     implementation(projects.feature.servers)
     // MainActivity builds the SnippetScheduleHealth map passed into the shared App shell.
     implementation(projects.feature.settings)

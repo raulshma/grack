@@ -25,20 +25,15 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeveloperBoard
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.FileDownload
-import androidx.compose.material.icons.rounded.FileUpload
-import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.Memory
@@ -80,7 +75,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -129,9 +123,7 @@ import com.raulshma.grack.core.model.AuthType
 import com.raulshma.grack.core.model.Formatters
 import com.raulshma.grack.core.model.HostKeyChallenge
 import com.raulshma.grack.core.model.PortForwardTunnel
-import com.raulshma.grack.core.model.RemoteFileEntry
 import com.raulshma.grack.core.model.Server
-import com.raulshma.grack.core.model.StorageUnit
 import com.raulshma.grack.core.model.ServerHealth
 import com.raulshma.grack.core.model.ServerRuntimeState
 import com.raulshma.grack.core.model.SshKeyRecord
@@ -139,13 +131,10 @@ import com.raulshma.grack.core.model.SudoAuth
 import com.raulshma.grack.core.model.UpdatePolicy
 import com.raulshma.grack.core.model.UserPreferences
 import com.raulshma.grack.core.model.requiresConfirmation
+import com.raulshma.grack.core.security.ObserveAppBackground
 import com.raulshma.grack.feature.containers.ContainersPane
 import com.raulshma.grack.feature.processes.ProcessesPane
 import com.raulshma.grack.feature.processes.ServicesAndCronPane
-import io.github.vinceglb.filekit.dialogs.FileKitDialogSettings
-import io.github.vinceglb.filekit.dialogs.FileKitType
-import io.github.vinceglb.filekit.dialogs.compose.rememberFilePickerLauncher
-import io.github.vinceglb.filekit.dialogs.compose.rememberFileSaverLauncher
 import org.koin.compose.viewmodel.koinViewModel
 import kotlin.random.Random
 
@@ -191,9 +180,6 @@ fun ServersScreen(
         isNewWizard = true
     }
 
-    // App lock/background must not leave remote file plaintext in memory. The credential
-    // sheet also clears its local password states when it leaves composition.
-    ObserveAppBackground(onBackground = viewModel::clearSensitiveEditorDrafts)
 
     LaunchedEffect(initialOpenAddSheet) {
         if (initialOpenAddSheet) {
@@ -642,7 +628,7 @@ private fun ServerDetailPane(
     val design = LocalGlassrackDesign.current
     val server = runtime.server
     var selectedTab by rememberSaveable(server.id) { mutableIntStateOf(0) }
-    val tabs = listOf("Overview", "Containers", "Processes", "Services", "Net & Files")
+    val tabs = listOf("Overview", "Containers", "Processes", "Services", "Network")
     var confirmPowerAction by remember { mutableStateOf<Boolean?>(null) }
     var confirmDeleteNode by remember { mutableStateOf(false) }
 
@@ -904,7 +890,7 @@ private fun ServerDetailPane(
                 )
                 2 -> ProcessesPane(server = server)
                 3 -> ServicesAndCronPane(server = server)
-                4 -> NetworkAndFilesTab(
+                4 -> NetworkTab(
                     server = server,
                     tunnels = allState.tunnels.filter { it.serverId == server.id },
                     activeTunnelIds = allState.activeTunnelIds,
@@ -1618,7 +1604,7 @@ private fun MetricPillBadge(
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class, ExperimentalComposeUiApi::class)
 @Composable
-private fun NetworkAndFilesTab(
+private fun NetworkTab(
     server: Server,
     tunnels: List<PortForwardTunnel>,
     activeTunnelIds: Set<String>,
@@ -1626,7 +1612,7 @@ private fun NetworkAndFilesTab(
     viewModel: ServersViewModel,
 ) {
     val networkFilesStates by viewModel.networkFilesStates.collectAsState()
-    val emptyNetFiles = remember(server.id) { NetworkAndFilesState(serverId = server.id) }
+    val emptyNetFiles = remember(server.id) { NetworkState(serverId = server.id) }
     val netFiles = networkFilesStates[server.id] ?: emptyNetFiles
     val design = LocalGlassrackDesign.current
     val clipboard = LocalClipboardManager.current
@@ -1635,42 +1621,9 @@ private fun NetworkAndFilesTab(
     var tunnelDraft by remember(server.id) { mutableStateOf<TunnelDraft?>(null) }
     var pendingDeleteTunnel by remember(server.id) { mutableStateOf<PortForwardTunnel?>(null) }
 
-    // Phase 6 binary transfers: the entry queued for the FileKit saver, plus the launchers.
-    var pendingDownloadEntry by remember(server.id) { mutableStateOf<RemoteFileEntry?>(null) }
-    var fileSearch by remember(server.id) { mutableStateOf("") }
-    var fileSort by remember(server.id) { mutableStateOf(RemoteFileSort.NAME) }
-    var sortExpanded by remember { mutableStateOf(false) }
-    var pathInput by remember(server.id) { mutableStateOf(netFiles.currentPath) }
-    var pathError by remember(server.id) { mutableStateOf(false) }
-    var showDiscardFile by remember(server.id) { mutableStateOf(false) }
-    val shownFiles = remember(netFiles.files, fileSearch, fileSort) {
-        filterAndSortRemoteFiles(netFiles.files, fileSearch, fileSort)
-    }
 
     LaunchedEffect(server.id) {
-        viewModel.loadNetworkAndFiles(server, "/")
-    }
-    LaunchedEffect(server.id, netFiles.currentPath) {
-        pathInput = netFiles.currentPath
-        pathError = false
-    }
-
-    val saverLauncher = rememberFileSaverLauncher(
-        dialogSettings = FileKitDialogSettings.createDefault(),
-    ) { destination ->
-        val entry = pendingDownloadEntry
-        pendingDownloadEntry = null
-        if (destination != null && entry != null) {
-            viewModel.prepareFileDownload(server, entry, destination)
-        }
-    }
-    val pickerLauncher = rememberFilePickerLauncher(
-        type = FileKitType.File(),
-        dialogSettings = FileKitDialogSettings.createDefault(),
-    ) { source ->
-        if (source != null) {
-            viewModel.prepareFileUpload(server, source)
-        }
+        viewModel.loadNetwork(server)
     }
 
     LazyColumn(
@@ -1702,28 +1655,6 @@ private fun NetworkAndFilesTab(
             }
         }
 
-        // Active streamed binary transfers (Phase 6): progress + per-row cancel.
-        if (netFiles.activeTransfers.isNotEmpty()) {
-            item(key = "active-file-transfers") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ExpressiveSectionHeader(
-                        title = "File Transfers",
-                        count = netFiles.activeTransfers.size,
-                    )
-                    ExpressiveGroupedCard {
-                        netFiles.activeTransfers.forEachIndexed { index, transfer ->
-                            ActiveTransferRow(
-                                transfer = transfer,
-                                storageUnit = prefs.storageUnit,
-                                count = netFiles.activeTransfers.size,
-                                index = index,
-                                onCancel = { viewModel.cancelFileTransfer(server.id, transfer.id) },
-                            )
-                        }
-                    }
-                }
-            }
-        }
 
         // Port-Forward Tunnels
         item {
@@ -2042,390 +1973,8 @@ private fun NetworkAndFilesTab(
             }
         }
 
-        // Remote File Explorer
-        item(key = "remote-file-explorer") {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                ExpressiveSectionHeader(
-                    title = "Remote File Explorer",
-                    count = netFiles.files.size,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(
-                        enabled = netFiles.currentPath != "/" && !netFiles.filesLoad.isLoading,
-                        onClick = { viewModel.loadFiles(server, parentRemotePath(netFiles.currentPath)) },
-                    ) { Text("Parent Dir") }
-                    TextButton(
-                        enabled = !netFiles.filesLoad.isLoading,
-                        onClick = { viewModel.loadFiles(server, netFiles.currentPath) },
-                    ) { Text("Refresh") }
-                }
-
-                ExpressiveCard(
-                    tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shape = RoundedCornerShape(18.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "Path",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            remotePathBreadcrumbs(netFiles.currentPath).forEach { crumb ->
-                                TextButton(
-                                    enabled = crumb.path != netFiles.currentPath && !netFiles.filesLoad.isLoading,
-                                    onClick = { viewModel.loadFiles(server, crumb.path) },
-                                ) { Text(crumb.label) }
-                            }
-                        }
-                    }
-                }
-
-                val enteredPath = normalizeRemotePath(pathInput)
-                OutlinedTextField(
-                    value = pathInput,
-                    onValueChange = {
-                        pathInput = it
-                        pathError = false
-                    },
-                    label = { Text("Absolute Remote Path") },
-                    placeholder = { Text("/var/lib/docker") },
-                    singleLine = true,
-                    isError = pathError,
-                    supportingText = if (pathError) {
-                        { Text("Enter an absolute path beginning with /") }
-                    } else null,
-                    modifier = Modifier.fillMaxWidth().testTag("remote-path-input"),
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                ) {
-                    FilledTonalButton(
-                        enabled = enteredPath != null && !netFiles.filesLoad.isLoading,
-                        onClick = {
-                            if (enteredPath == null) pathError = true else viewModel.loadFiles(server, enteredPath)
-                        },
-                        shape = RoundedCornerShape(999.dp),
-                    ) { Text("Go") }
-                    FilledTonalButton(
-                        enabled = !prefs.safeReadOnlyMode,
-                        onClick = pickerLauncher::launch,
-                        shape = RoundedCornerShape(999.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                    ) {
-                        Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Upload File Here")
-                    }
-                }
-                if (prefs.safeReadOnlyMode) {
-                    Text(
-                        text = "Uploads and editor saves are blocked by Safe Read-Only Mode.",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-
-                if (netFiles.openedFileLoading) {
-                    LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    Text(
-                        text = "Opening remote file…",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                if (netFiles.filesLoad.isLoading) {
-                    LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    Text(
-                        text = if (netFiles.filesLoad.hasLoaded) "Refreshing ${netFiles.currentPath}…" else "Loading ${netFiles.currentPath}…",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                netFiles.filesLoad.error?.let { error ->
-                    val permissionDenied = isRemoteFilePermissionError(error)
-                    ExpressiveCard(
-                        tonalContainerColor = if (permissionDenied) {
-                            MaterialTheme.colorScheme.errorContainer
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerLow
-                        },
-                    ) {
-                        Text(
-                            text = if (permissionDenied) {
-                                "Permission denied while listing ${netFiles.currentPath}. Check ${server.username}'s " +
-                                    "access or sudo credentials in Edit Node; directory reads are not silently elevated."
-                            } else {
-                                "Could not list ${netFiles.currentPath}: $error"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (permissionDenied) {
-                                MaterialTheme.colorScheme.onErrorContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        TextButton(onClick = { viewModel.loadFiles(server, netFiles.currentPath) }) {
-                            Text("Retry files")
-                        }
-                    }
-                }
-
-                if (!netFiles.filesLoad.isLoading && netFiles.filesLoad.error == null && netFiles.files.isNotEmpty()) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        ExpressiveSearchField(
-                            query = fileSearch,
-                            onQueryChange = { fileSearch = it },
-                            placeholder = "Search this folder",
-                            modifier = Modifier.weight(1f),
-                        )
-                        Box {
-                            FilledTonalButton(
-                                onClick = { sortExpanded = true },
-                                shape = RoundedCornerShape(999.dp),
-                            ) { Text(fileSort.label) }
-                            DropdownMenu(
-                                expanded = sortExpanded,
-                                onDismissRequest = { sortExpanded = false },
-                            ) {
-                                RemoteFileSort.entries.forEach { option ->
-                                    DropdownMenuItem(
-                                        text = { Text("Sort: ${option.label}") },
-                                        onClick = {
-                                            fileSort = option
-                                            sortExpanded = false
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                when {
-                    !netFiles.filesLoad.hasLoaded && !netFiles.filesLoad.isLoading && netFiles.filesLoad.error == null -> {
-                        ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-                            Text(
-                                text = "Choose a remote directory to browse.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    netFiles.filesLoad.hasLoaded && !netFiles.filesLoad.isLoading &&
-                        netFiles.filesLoad.error == null && netFiles.files.isEmpty() -> {
-                        ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-                            Text(
-                                text = "This folder is empty.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    netFiles.files.isNotEmpty() && shownFiles.isEmpty() -> {
-                        ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-                            Text(
-                                text = "No files match your search.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            TextButton(onClick = { fileSearch = "" }) { Text("Clear search") }
-                        }
-                    }
-                    shownFiles.isNotEmpty() -> ExpressiveGroupedCard {
-                        shownFiles.forEachIndexed { index, entry ->
-                            ExpressiveGroupedItem(
-                                index = index,
-                                count = shownFiles.size,
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                                onClick = {
-                                    if (entry.isDirectory) {
-                                        viewModel.loadFiles(server, entry.fullPath)
-                                    } else {
-                                        viewModel.openRemoteFile(server, entry.fullPath)
-                                    }
-                                },
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    ExpressiveIconTile(
-                                        icon = if (entry.isDirectory) Icons.Rounded.Folder else Icons.AutoMirrored.Rounded.InsertDriveFile,
-                                        containerColor = if (entry.isDirectory) {
-                                            MaterialTheme.colorScheme.primaryContainer
-                                        } else {
-                                            MaterialTheme.colorScheme.surfaceContainerHigh
-                                        },
-                                        contentColor = if (entry.isDirectory) {
-                                            MaterialTheme.colorScheme.onPrimaryContainer
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        },
-                                        size = 38.dp,
-                                        iconSize = 19.dp,
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = entry.name,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Text(
-                                            text = "${entry.permissions} · ${Formatters.formatBytes(entry.sizeBytes, prefs.storageUnit)}",
-                                            style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    if (entry.isDirectory) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.ChevronRight,
-                                            contentDescription = "Open directory",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    } else {
-                                        Row(
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            TransferPill(
-                                                label = "Download",
-                                                icon = Icons.Rounded.FileDownload,
-                                                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                onClick = {
-                                                    pendingDownloadEntry = entry
-                                                    saverLauncher.launch(
-                                                        suggestedName = entry.name,
-                                                        extension = entry.name.substringAfterLast('.', "").ifEmpty { null },
-                                                    )
-                                                },
-                                            )
-                                            TransferPill(
-                                                label = "Edit",
-                                                icon = null,
-                                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                                                onClick = { viewModel.openRemoteFile(server, entry.fullPath) },
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
-    netFiles.openedFilePath?.let { path ->
-        val fileDirty = netFiles.openedFileDraft != netFiles.openedFileOriginal
-        fun requestCloseFile() {
-            if (netFiles.isSavingFile) return
-            if (fileDirty) showDiscardFile = true else viewModel.closeRemoteFile(server.id)
-        }
-        fun discardAndCloseFile() {
-            showDiscardFile = false
-            viewModel.closeRemoteFile(server.id)
-        }
-        BackHandler(enabled = !netFiles.isSavingFile) { requestCloseFile() }
-        ModalBottomSheet(onDismissRequest = { requestCloseFile() }) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text(
-                    text = path,
-                    style = MaterialTheme.typography.titleMedium.merge(design.monoNumericStyle),
-                    fontWeight = FontWeight.Bold,
-                )
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                ) {
-                    Text(
-                        text = "Saving automatically creates a .bak backup",
-                        style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                    )
-                }
-                OutlinedTextField(
-                    value = netFiles.openedFileDraft,
-                    onValueChange = { viewModel.updateFileDraft(server.id, it) },
-                    enabled = !netFiles.isSavingFile,
-                    isError = netFiles.openedFileError != null,
-                    supportingText = netFiles.openedFileError?.let { error -> { Text(error) } },
-                    modifier = Modifier.fillMaxWidth().height(280.dp),
-                    textStyle = MaterialTheme.typography.bodySmall.merge(design.monoNumericStyle),
-                    shape = RoundedCornerShape(18.dp),
-                )
-                if (netFiles.isSavingFile) {
-                    LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    Text("Saving with backup…", style = MaterialTheme.typography.bodySmall)
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                ) {
-                    TextButton(
-                        enabled = !netFiles.isSavingFile,
-                        onClick = { requestCloseFile() },
-                    ) {
-                        Text("Cancel")
-                    }
-                    Button(
-                        enabled = !prefs.safeReadOnlyMode && !netFiles.isSavingFile,
-                        onClick = { viewModel.saveRemoteFile(server) },
-                        shape = RoundedCornerShape(999.dp),
-                    ) {
-                        Text("Save + Backup")
-                    }
-                }
-                Spacer(Modifier.height(12.dp))
-            }
-        }
-        if (showDiscardFile) {
-            AlertDialog(
-                onDismissRequest = { showDiscardFile = false },
-                icon = {
-                    Icon(
-                        Icons.Rounded.Delete,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.error,
-                    )
-                },
-                title = { Text("Discard file changes?") },
-                text = { Text("The edited remote file has not been saved. Closing it will discard this draft.") },
-                confirmButton = {
-                    TextButton(onClick = { discardAndCloseFile() }) {
-                        Text("Discard changes", color = MaterialTheme.colorScheme.error)
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showDiscardFile = false }) { Text("Keep editing") }
-                },
-            )
-        }
-    }
 
     tunnelDraft?.let { draft ->
         // Prefills (label, ports, host) re-seed whenever a new draft is staged, so
@@ -2523,164 +2072,9 @@ private fun NetworkAndFilesTab(
         )
     }
 
-    // Size gate (Phase 6): anything above 100 MB needs an explicit confirmation.
-    netFiles.pendingTransferConfirmation?.let { pending ->
-        val direction = pending.direction
-        AlertDialog(
-            onDismissRequest = { viewModel.dismissPendingTransfer(server.id) },
-            shape = RoundedCornerShape(28.dp),
-            title = {
-                Text(
-                    text = if (direction == FileTransferDirection.DOWNLOAD) "Download Large File?" else "Upload Large File?",
-                    style = MaterialTheme.typography.headlineSmall,
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "${Formatters.formatBytes(pending.totalBytes, prefs.storageUnit)} — ${pending.localName}",
-                        style = MaterialTheme.typography.titleMedium.merge(design.monoNumericStyle),
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = if (direction == FileTransferDirection.DOWNLOAD) {
-                            "Streams ${pending.remotePath} from ${server.name} to the picked location on this device."
-                        } else {
-                            "Streams ${pending.localName} to ${pending.remotePath} on ${server.name}. " +
-                                "Overwriting keeps the previous content at a .bak backup."
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    shape = RoundedCornerShape(999.dp),
-                    onClick = { viewModel.confirmPendingTransfer(server.id) },
-                ) {
-                    Text(if (direction == FileTransferDirection.DOWNLOAD) "Download Anyway" else "Upload Anyway")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { viewModel.dismissPendingTransfer(server.id) }) {
-                    Text("Cancel")
-                }
-            },
-        )
-    }
 }
 
-/** One running transfer: direction icon, name, path, progress bar and a Cancel pill. */
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
-@Composable
-private fun ActiveTransferRow(
-    transfer: ActiveFileTransfer,
-    storageUnit: StorageUnit,
-    index: Int,
-    count: Int,
-    onCancel: () -> Unit,
-) {
-    val design = LocalGlassrackDesign.current
-    val isDownload = transfer.direction == FileTransferDirection.DOWNLOAD
-    ExpressiveGroupedItem(
-        index = index,
-        count = count,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            ExpressiveIconTile(
-                icon = if (isDownload) Icons.Rounded.FileDownload else Icons.Rounded.FileUpload,
-                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                size = 38.dp,
-                iconSize = 19.dp,
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = transfer.localFileName,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = transfer.remotePath,
-                    style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            TextButton(onClick = onCancel) {
-                Text("Cancel")
-            }
-        }
 
-        Spacer(Modifier.height(8.dp))
-
-        val fraction = transfer.fraction
-        if (fraction != null) {
-            LinearWavyProgressIndicator(
-                progress = { fraction },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Text(
-                text = "${transfer.percent}% · " +
-                    "${Formatters.formatBytes(transfer.bytesTransferred, storageUnit)} / " +
-                    Formatters.formatBytes(transfer.totalBytes, storageUnit),
-                style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 6.dp),
-            )
-        } else {
-            LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
-            Text(
-                text = Formatters.formatBytes(transfer.bytesTransferred, storageUnit),
-                style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 6.dp),
-            )
-        }
-    }
-}
-
-/** Small clickable pill used for the per-file Download/Edit affordances. */
-@Composable
-private fun TransferPill(
-    label: String,
-    icon: ImageVector?,
-    containerColor: Color,
-    contentColor: Color,
-    onClick: () -> Unit,
-) {
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(999.dp),
-        color = containerColor,
-        contentColor = contentColor,
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            if (icon != null) {
-                Icon(icon, contentDescription = null, modifier = Modifier.size(14.dp))
-            }
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-            )
-        }
-    }
-}
 
 private val authTypeSaver = Saver<AuthType, String>(save = { it.name }, restore = { AuthType.valueOf(it) })
 private val sudoAuthSaver = Saver<SudoAuth, String>(save = { it.name }, restore = { SudoAuth.valueOf(it) })

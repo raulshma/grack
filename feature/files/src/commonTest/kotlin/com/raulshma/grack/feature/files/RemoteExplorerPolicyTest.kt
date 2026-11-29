@@ -1,0 +1,68 @@
+package com.raulshma.grack.feature.files
+
+import com.raulshma.grack.core.model.RemoteFileEntry
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class RemoteExplorerPolicyTest {
+
+    private fun entry(name: String, size: Long = 1L, modified: Long = 0L, directory: Boolean = false) =
+        RemoteFileEntry(
+            name = name,
+            fullPath = if (name.startsWith("/")) name else "/srv/$name",
+            isDirectory = directory,
+            sizeBytes = size,
+            permissions = "-rw-r--r--",
+            modifiedEpochSec = modified,
+        )
+
+    @Test
+    fun normalizeRejectsRelativeAndControlPaths() {
+        assertEquals("/", normalizeRemotePath("/"))
+        assertEquals("/srv/app", normalizeRemotePath("/srv//app/"))
+        assertNull(normalizeRemotePath("srv/app"))
+        assertNull(normalizeRemotePath("/srv/app\nchild"))
+        assertNull(normalizeRemotePath("/srv/app\u0000"))
+    }
+
+    @Test
+    fun normalizeNeverEscapesTheRemoteRoot() {
+        assertEquals("/", normalizeRemotePath("/../../.."))
+        assertEquals("/srv", normalizeRemotePath("/srv/logs/.."))
+    }
+
+    @Test
+    fun breadcrumbsAndParentStayAbsolute() {
+        assertEquals("/", parentRemotePath("/"))
+        assertEquals("/", parentRemotePath("/srv"))
+        assertEquals("/srv", parentRemotePath("/srv/logs"))
+        assertEquals(listOf("/"), remotePathBreadcrumbs("/").map { it.path })
+        assertEquals(listOf("/", "/srv", "/srv/logs"), remotePathBreadcrumbs("/srv/logs").map { it.path })
+    }
+
+    @Test
+    fun directoriesSortAboveFilesAndFilterMatchesPath() {
+        val files = listOf(entry("z.txt", size = 100L), entry("a.bin", size = 10L), entry("config", directory = true))
+        assertEquals(
+            listOf("config", "a.bin", "z.txt"),
+            filterAndSortRemoteFiles(files, "", RemoteFileSort.NAME).map { it.name },
+        )
+        assertEquals(
+            listOf("config", "z.txt", "a.bin"),
+            filterAndSortRemoteFiles(files, "", RemoteFileSort.SIZE).map { it.name },
+        )
+        assertEquals(1, filterAndSortRemoteFiles(files, "/srv/a.bin", RemoteFileSort.NAME).size)
+    }
+
+    @Test
+    fun permissionErrorsAreRecognizedOnlyForAccessFailures() {
+        assertTrue(isRemoteFilePermissionError("Permission denied"))
+        assertTrue(isRemoteFilePermissionError("EACCES"))
+        assertTrue(isRemoteFilePermissionError("Operation not permitted"))
+        assertFalse(isRemoteFilePermissionError("No such file"))
+        assertFalse(isRemoteFilePermissionError(null))
+    }
+}

@@ -35,6 +35,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.ByteArrayInputStream
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.DatagramPacket
@@ -557,6 +559,140 @@ actual class PlatformSshClient actual constructor(
     ): Long = runSftpTransfer(server, allServers, timeoutMs) { sftp ->
         streamingUpload(JschSftpStreams(sftp), localSource, remotePath, totalBytes, onProgress)
             .bytesTransferred
+    }
+
+    /**
+     * Node-to-node copy: two independent SFTP sessions joined by a fixed-size pipe. The
+     * reader and writer run on the IO dispatcher because JSch streams are blocking; the pipe
+     * provides backpressure so memory stays bounded by [TRANSFER_BUFFER_BYTES] regardless of
+     * file size. Both channels are closed by their respective `runSftpTransfer` calls.
+     */
+    override suspend fun copyBetweenServers(
+        source: Server,
+        target: Server,
+        allServers: List<Server>,
+        sourcePath: String,
+        targetTempPath: String,
+        timeoutMs: Long?,
+        onProgress: suspend (FileTransferProgress) -> Unit,
+    ): Long {
+        val totalBytes = runSftpOperation(source, allServers, 15_000L) { sftp ->
+            try {
+                sftp.lstat(sourcePath).size
+            } catch (missing: SftpException) {
+                if (missing.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) -1L else throw missing
+            }
+        }
+        val pipeIn = PipedInputStream(TRANSFER_BUFFER_BYTES)
+        val pipeOut = PipedOutputStream(pipeIn)
+        return try {
+            coroutineScope {
+                val readJob = async(Dispatchers.IO) {
+                    runSftpTransfer(source, allServers, timeoutMs) { sftp ->
+                        streamingDownload(
+                            JschSftpStreams(sftp),
+                            sourcePath,
+                            object : TransferSink {
+                                override fun write(buffer: ByteArray, offset: Int, length: Int) =
+                                    pipeOut.write(buffer, offset, length)
+                                override fun flush() = pipeOut.flush()
+                                override fun close() { runCatching { pipeOut.close() } }
+                            },
+                            onProgress,
+                        )
+                    }
+                }
+                val writeJob = async(Dispatchers.IO) {
+                    runSftpTransfer(target, allServers, timeoutMs) { sftp ->
+                        streamingUpload(
+                            JschSftpStreams(sftp),
+                            object : TransferSource {
+                                private var pending: ByteArray? = null
+                                private var offset = 0
+
+                                override fun read(buffer: ByteArray): Int {
+                                    val chunk = pending ?: pipeIn.readNBytes(buffer.size).also { read ->
+                                        if (read.isNotEmpty()) pending = read
+                                    }
+                                    if (chunk.isEmpty()) return -1
+                                    val count = minOf(buffer.size, chunk.size - offset)
+                                    System.arraycopy(chunk, offset, buffer, 0, count)
+                                    offset += count
+                                    if (offset >= chunk.size) {
+                                        pending = null
+                                        offset = 0
+                                    }
+                                    return count
+                                }
+
+                                override fun close() { runCatching { pipeIn.close() } }
+                            },
+                            targetTempPath,
+                            totalBytes,
+                            onProgress = { },
+                        ).bytesTransferred
+                    }
+                }
+                readJob.await()
+                writeJob.await()
+            }
+        } finally {
+            runCatching { pipeOut.close() }
+            runCatching { pipeIn.close() }
+        }
+    }
+
+    override suspend fun moveRemoteFileWithBackup(
+        server: Server,
+        allServers: List<Server>,
+        fromPath: String,
+        toPath: String,
+        timeoutMs: Long,
+    ): Boolean = runSftpOperation(server, allServers, timeoutMs) { sftp ->
+        fun exists(path: String): Boolean = try {
+            sftp.lstat(path)
+            true
+        } catch (missing: SftpException) {
+            if (missing.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) false else throw missing
+        }
+
+        val hadTarget = exists(toPath)
+        if (hadTarget) {
+            val backupPath = "$toPath.bak"
+            val olderBackupPath = "$backupPath.old"
+            val hadBackup = exists(backupPath)
+            // Keep the older .bak until the new target is safely in place. If the final
+            // rename fails, restore both the target and its previous backup.
+            if (hadBackup) {
+                if (exists(olderBackupPath)) sftp.rm(olderBackupPath)
+                sftp.rename(backupPath, olderBackupPath)
+            }
+            sftp.rename(toPath, backupPath)
+            try {
+                sftp.rename(fromPath, toPath)
+            } catch (failed: SftpException) {
+                runCatching { sftp.rename(backupPath, toPath) }
+                if (hadBackup) runCatching { sftp.rename(olderBackupPath, backupPath) }
+                throw failed
+            }
+            if (hadBackup) runCatching { sftp.rm(olderBackupPath) }
+        } else {
+            sftp.rename(fromPath, toPath)
+        }
+        hadTarget
+    }
+
+    override suspend fun deleteRemoteFile(
+        server: Server,
+        allServers: List<Server>,
+        remotePath: String,
+        timeoutMs: Long,
+    ) = runSftpOperation(server, allServers, timeoutMs) { sftp ->
+        try {
+            sftp.rm(remotePath)
+        } catch (missing: SftpException) {
+            if (missing.id != ChannelSftp.SSH_FX_NO_SUCH_FILE) throw missing
+        }
     }
 
     /** Thin [SftpStreams] adapter over a connected [ChannelSftp]. */

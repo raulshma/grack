@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Terminal
@@ -112,6 +113,7 @@ import com.raulshma.grack.core.ssh.HomelabController
 import com.raulshma.grack.feature.audit.AuditFilterChip
 import com.raulshma.grack.feature.audit.AuditScreen
 import com.raulshma.grack.feature.audit.AuditViewModel
+import com.raulshma.grack.feature.files.FilesScreen
 import com.raulshma.grack.feature.overview.OverviewScreen
 import com.raulshma.grack.feature.overview.OverviewViewModel
 import com.raulshma.grack.feature.servers.ServersScreen
@@ -146,6 +148,13 @@ sealed interface GlassrackRoute : NavKey {
      * Only the safe node identity belongs in saved navigation state. A command is a one-shot,
      * potentially sensitive execution intent and stays in ordinary memory outside this route.
      */
+    /** Files is a first-class destination; only the safe node id is saved, never a remote path. */
+    @Serializable
+    @SerialName("glassrack.files")
+    data class Files(
+        val selectedServerId: String? = null,
+    ) : GlassrackRoute
+
     @Serializable
     @SerialName("glassrack.terminal")
     data class Terminal(
@@ -173,6 +182,7 @@ internal val GlassrackRouteSavedStateConfiguration = SavedStateConfiguration {
         polymorphic(NavKey::class) {
             subclass(GlassrackRoute.Overview::class, serializer<GlassrackRoute.Overview>())
             subclass(GlassrackRoute.Servers::class, serializer<GlassrackRoute.Servers>())
+            subclass(GlassrackRoute.Files::class, serializer<GlassrackRoute.Files>())
             subclass(GlassrackRoute.Terminal::class, serializer<GlassrackRoute.Terminal>())
             subclass(GlassrackRoute.Audit::class, serializer<GlassrackRoute.Audit>())
             subclass(GlassrackRoute.Settings::class, serializer<GlassrackRoute.Settings>())
@@ -186,6 +196,7 @@ private enum class TopTab(
 ) {
     OVERVIEW("Rack", Icons.Rounded.Dashboard),
     SERVERS("Nodes", Icons.Rounded.Dns),
+    FILES("Files", Icons.Rounded.Folder),
     TERMINAL("SSH", Icons.Rounded.Terminal),
     AUDIT("Audit", Icons.Rounded.History),
     SETTINGS("Vault", Icons.Rounded.Settings),
@@ -211,11 +222,28 @@ internal fun MutableList<NavKey>.selectServer(serverId: String?) {
     }
 }
 
+/** Files owns its node selection; back clears the picker before leaving the destination. */
+internal fun MutableList<NavKey>.selectFilesNode(serverId: String?) {
+    val current = lastOrNull() as? GlassrackRoute
+    val route = GlassrackRoute.Files(selectedServerId = serverId)
+    when {
+        current == route -> Unit
+        serverId == null && current is GlassrackRoute.Files &&
+            current.selectedServerId != null && size > 1 -> removeAt(lastIndex)
+        current is GlassrackRoute.Files && current.selectedServerId != null -> this[lastIndex] = route
+        else -> navigateTo(route)
+    }
+}
+
 /** Back exits node detail before it leaves Nodes, and never substitutes another target. */
 internal fun MutableList<NavKey>.popForBack(): Boolean {
     val current = lastOrNull() as? GlassrackRoute ?: return false
     if (current is GlassrackRoute.Servers && current.selectedServerId != null) {
         selectServer(null)
+        return true
+    }
+    if (current is GlassrackRoute.Files && current.selectedServerId != null) {
+        selectFilesNode(null)
         return true
     }
     if (size <= 1) return false
@@ -381,6 +409,11 @@ fun GlassrackApp(
                 backStack.navigateTo(GlassrackRoute.Servers(deepLinkServerId))
                 onConsumeDeepLink()
             }
+            "files" -> {
+                // A missing target stays visible as an unavailable Files route, never a fallback.
+                backStack.navigateTo(GlassrackRoute.Files(deepLinkServerId))
+                onConsumeDeepLink()
+            }
             "audit" -> {
                 backStack.navigateTo(GlassrackRoute.Audit(searchQuery = deepLinkQuery))
                 onConsumeDeepLink()
@@ -422,6 +455,7 @@ fun GlassrackApp(
         val currentTab = when (current) {
             is GlassrackRoute.Overview -> TopTab.OVERVIEW
             is GlassrackRoute.Servers -> TopTab.SERVERS
+            is GlassrackRoute.Files -> TopTab.FILES
             is GlassrackRoute.Terminal -> TopTab.TERMINAL
             is GlassrackRoute.Audit -> TopTab.AUDIT
             is GlassrackRoute.Settings -> TopTab.SETTINGS
@@ -429,11 +463,13 @@ fun GlassrackApp(
         }
         if (currentTab == tab) {
             if (tab == TopTab.SERVERS) backStack.selectServer(null)
+            if (tab == TopTab.FILES) backStack.selectFilesNode(null)
             return
         }
         val route = when (tab) {
             TopTab.OVERVIEW -> GlassrackRoute.Overview
             TopTab.SERVERS -> GlassrackRoute.Servers(null)
+            TopTab.FILES -> GlassrackRoute.Files()
             TopTab.TERMINAL -> GlassrackRoute.Terminal()
             TopTab.AUDIT -> GlassrackRoute.Audit(null)
             TopTab.SETTINGS -> GlassrackRoute.Settings
@@ -487,6 +523,7 @@ fun GlassrackApp(
                 val activeTab = when (current) {
                     is GlassrackRoute.Overview -> TopTab.OVERVIEW
                     is GlassrackRoute.Servers -> TopTab.SERVERS
+                    is GlassrackRoute.Files -> TopTab.FILES
                     is GlassrackRoute.Terminal -> TopTab.TERMINAL
                     is GlassrackRoute.Audit -> TopTab.AUDIT
                     is GlassrackRoute.Settings -> TopTab.SETTINGS
@@ -1149,6 +1186,19 @@ private fun GlassrackNavDisplay(
                         onConsumedOpenAddSheet = onConsumedOpenAddSheet,
                         pendingWidgetContainerAction = pendingWidgetAction,
                         onConsumePendingWidgetAction = onConsumePendingWidgetAction,
+                    )
+                }
+            }
+            entry<GlassrackRoute.Files> { route ->
+                when (nodeTargetStatus(route.selectedServerId, servers, serversLoaded)) {
+                    NodeTargetStatus.LOADING -> NodeLoadingScreen()
+                    NodeTargetStatus.UNAVAILABLE -> NodeUnavailableScreen(
+                        onBack = { backStack.popForBack() },
+                        onOpenNodes = onOpenNodes,
+                    )
+                    NodeTargetStatus.NONE, NodeTargetStatus.AVAILABLE -> FilesScreen(
+                        selectedServerId = route.selectedServerId,
+                        onSelectServer = backStack::selectFilesNode,
                     )
                 }
             }

@@ -28,6 +28,7 @@ Claims from roadmap v5 (`6785f77..7d3d346`) that rest on code reading and hermet
 
 - [ ] Live JSch binary transfer: progress ticks, cancel mid-read, `.bak` abort on overwrite
 - [ ] FileKit dialogs through ContentResolver (SAF) on device
+- [ ] Node↔node copy: app-mediated two-session stream, target-side atomic rename and `.bak`, one honest audit receipt — implemented hermetically; still needs a real two-node pass for progress, mid-copy cancel/temp cleanup, and rename behaviour
 
 ## Terminal (Phases 1C/7)
 

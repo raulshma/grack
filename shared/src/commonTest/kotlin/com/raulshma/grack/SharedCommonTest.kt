@@ -162,6 +162,39 @@ class SharedCommonTest {
         assertFalse(encoded.contains("uptime", ignoreCase = true))
     }
 
+    @Test
+    fun filesRoutePersistsOnlySafeNodeIdentity() {
+        val route = GlassrackRoute.Files("mint-repro")
+        val json = Json {
+            serializersModule = GlassrackRouteSavedStateConfiguration.serializersModule
+        }
+        val serializer = PolymorphicSerializer(NavKey::class)
+        val encoded = json.encodeToString(serializer, route)
+
+        assertEquals(route, json.decodeFromString(serializer, encoded))
+        val descriptor = serializer<GlassrackRoute.Files>().descriptor
+        assertEquals(listOf("selectedServerId"), (0 until descriptor.elementsCount).map(descriptor::getElementName))
+        assertFalse(encoded.contains("path", ignoreCase = true))
+    }
+
+    @Test
+    fun backClearsFilesNodeBeforeLeavingTheDestination() {
+        val backStack = mutableListOf<NavKey>(GlassrackRoute.Overview)
+        backStack.navigateTo(GlassrackRoute.Files())
+        backStack.selectFilesNode("mint-repro")
+
+        assertEquals(
+            listOf<NavKey>(GlassrackRoute.Overview, GlassrackRoute.Files(), GlassrackRoute.Files("mint-repro")),
+            backStack,
+        )
+
+        assertTrue(backStack.popForBack())
+        assertEquals(listOf<NavKey>(GlassrackRoute.Overview, GlassrackRoute.Files()), backStack)
+        assertTrue(backStack.popForBack())
+        assertEquals(listOf<NavKey>(GlassrackRoute.Overview), backStack)
+        assertFalse(backStack.popForBack())
+    }
+
     private fun testServer(id: String) = Server(
         id = id,
         name = id,

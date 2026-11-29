@@ -96,6 +96,31 @@ actual class PlatformSshClient actual constructor(
         onProgress: suspend (FileTransferProgress) -> Unit,
     ): Long = unsupported("Binary SFTP transfers")
 
+    override suspend fun copyBetweenServers(
+        source: Server,
+        target: Server,
+        allServers: List<Server>,
+        sourcePath: String,
+        targetTempPath: String,
+        timeoutMs: Long?,
+        onProgress: suspend (FileTransferProgress) -> Unit,
+    ): Long = unsupported("Node-to-node file copy")
+
+    override suspend fun moveRemoteFileWithBackup(
+        server: Server,
+        allServers: List<Server>,
+        fromPath: String,
+        toPath: String,
+        timeoutMs: Long,
+    ): Boolean = unsupported("Remote rename")
+
+    override suspend fun deleteRemoteFile(
+        server: Server,
+        allServers: List<Server>,
+        remotePath: String,
+        timeoutMs: Long,
+    ): Unit = unsupported("Remote delete")
+
     override suspend fun deployPublicKey(server: Server, allServers: List<Server>, publicKeyOpenSsh: String): SshExecResult =
         execute(server, allServers, "")
 

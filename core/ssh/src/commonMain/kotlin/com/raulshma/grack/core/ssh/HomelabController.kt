@@ -2034,6 +2034,104 @@ class HomelabController(
         }
     }
 
+    /**
+     * One audited node-to-node copy. Both legs use the transport directly (no per-leg
+     * download/upload audit), so this is exactly one operation receipt for the user intent.
+     * The target is written to a temp path and atomically renamed into place, preserving the
+     * previous target at `<targetPath>.bak`; a failed or cancelled copy removes the temp file.
+     */
+    suspend fun copyFileBetweenNodes(
+        source: Server,
+        target: Server,
+        sourcePath: String,
+        targetPath: String,
+        timeoutMs: Long? = DEFAULT_TRANSFER_TIMEOUT_MS,
+        onProgress: (suspend (FileTransferProgress) -> Unit)? = null,
+    ): Long {
+        val actionTitle = "Copied File: $sourcePath -> ${target.name}:$targetPath"
+        val rawCommand = "sftp node-copy $sourcePath -> ${target.name}:$targetPath"
+        val started = currentTimeEpochMs()
+        if (repository.preferences.first().safeReadOnlyMode) {
+            val reason = "Blocked: Safe Read-Only Mode is active"
+            repository.recordAudit(
+                timestampEpochMs = currentTimeEpochMs(),
+                serverId = source.id,
+                serverNameSnapshot = source.name,
+                category = AuditCategory.CONFIG,
+                actionTitle = actionTitle,
+                rawCommand = rawCommand,
+                triggerSource = TriggerSource.UI,
+                outcome = AuditOutcome.BLOCKED,
+                exitCode = null,
+                durationMs = 0L,
+                outputSnippet = reason,
+            )
+            throw IllegalStateException(reason)
+        }
+
+        // Jump hosts are resolved from the full node list, so both endpoints must be present.
+        val allServers = (latestServers + listOf(source, target)).distinctBy { it.id }
+        val tempPath = "$targetPath.glassrack-part-${currentTimeEpochMs()}-${kotlin.random.Random.nextInt(10000, 99999)}"
+
+        suspend fun fail(outcome: AuditOutcome, reason: String?) {
+            withContext(NonCancellable) {
+                runCatching { sshClient.deleteRemoteFile(target, allServers, tempPath) }
+                repository.recordAudit(
+                    timestampEpochMs = currentTimeEpochMs(),
+                    serverId = source.id,
+                    serverNameSnapshot = source.name,
+                    category = AuditCategory.CONFIG,
+                    actionTitle = actionTitle,
+                    rawCommand = rawCommand,
+                    triggerSource = TriggerSource.UI,
+                    outcome = outcome,
+                    exitCode = -1,
+                    durationMs = currentTimeEpochMs() - started,
+                    outputSnippet = reason.orEmpty(),
+                )
+            }
+        }
+
+        try {
+            val bytes = sshClient.copyBetweenServers(
+                source,
+                target,
+                allServers,
+                sourcePath,
+                tempPath,
+                timeoutMs,
+            ) { progress -> onProgress?.invoke(progress) }
+            val backupCreated = sshClient.moveRemoteFileWithBackup(target, allServers, tempPath, targetPath)
+            repository.recordAudit(
+                timestampEpochMs = currentTimeEpochMs(),
+                serverId = source.id,
+                serverNameSnapshot = source.name,
+                category = AuditCategory.CONFIG,
+                actionTitle = actionTitle,
+                rawCommand = rawCommand,
+                triggerSource = TriggerSource.UI,
+                outcome = AuditOutcome.SUCCESS,
+                exitCode = 0,
+                durationMs = currentTimeEpochMs() - started,
+                outputSnippet = if (backupCreated) {
+                    "Copied $bytes bytes to ${target.name}:$targetPath (previous target kept at $targetPath.bak)."
+                } else {
+                    "Copied $bytes bytes to ${target.name}:$targetPath."
+                },
+            )
+            return bytes
+        } catch (timeoutEx: TimeoutCancellationException) {
+            fail(AuditOutcome.TIMEOUT, timeoutEx.message)
+            throw timeoutEx
+        } catch (cancelled: CancellationException) {
+            fail(AuditOutcome.CANCELLED, cancelled.message)
+            throw cancelled
+        } catch (t: Throwable) {
+            fail(AuditOutcome.FAILED, t.message)
+            throw t
+        }
+    }
+
     private suspend fun recordFileTransferFailure(
         server: Server,
         remotePath: String,
