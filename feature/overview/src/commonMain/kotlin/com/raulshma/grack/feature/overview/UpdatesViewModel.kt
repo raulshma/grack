@@ -16,11 +16,10 @@ import com.raulshma.grack.core.model.TriggerSource
 import com.raulshma.grack.core.model.UserPreferences
 import com.raulshma.grack.core.model.updateApplyRequiresConfirmation
 import com.raulshma.grack.core.ssh.UpdateParsers
-import com.raulshma.grack.core.ssh.UpdateProbes
-import com.raulshma.grack.core.model.distroFamilyForDistroId
 import com.raulshma.grack.core.security.SecureVault
+import com.raulshma.grack.core.ssh.CommandResolver
 import com.raulshma.grack.core.ssh.HomelabController
-import com.raulshma.grack.core.ssh.binaryName
+import com.raulshma.grack.core.ssh.OperationIntent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -313,7 +312,7 @@ class UpdatesViewModel(
     }
 
     private fun osApplyCommand(server: Server): String =
-        UpdateProbes.osUpdateApplyCommand(distroFamilyForDistroId(server.capabilities.distroId))
+        CommandResolver.resolve(server, OperationIntent.ApplyOsUpdates).command
 
     private fun blockedBySafeReadOnly() {
         _ephemeral.update {
@@ -406,8 +405,10 @@ class UpdatesViewModel(
     }
 
     private fun stackUpdateCommand(server: Server, stack: ComposeStack): String =
-        "${controller.containerRuntimeFor(server).binaryName} compose pull ${stack.projectName} && " +
-            "${controller.containerRuntimeFor(server).binaryName} compose up -d ${stack.projectName}"
+        CommandResolver.resolve(
+            server,
+            OperationIntent.Compose(stack.projectName, stack.workingDir, stack.configFiles, "update"),
+        ).command
 
     fun requestStackUpdate(server: Server, stack: ComposeStack) {
         if (uiState.value.preferences.safeReadOnlyMode) {
@@ -498,7 +499,7 @@ class UpdatesViewModel(
     }
 
     private fun pullCommand(server: Server, container: ContainerInfo): String =
-        "${controller.containerRuntimeFor(server).binaryName} pull '${container.image}'"
+        CommandResolver.resolve(server, OperationIntent.PullImage(container)).command
 
     fun requestPull(server: Server, container: ContainerInfo) {
         if (uiState.value.preferences.safeReadOnlyMode) {

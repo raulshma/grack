@@ -57,26 +57,26 @@ class StackUpdatePathTest {
     @Test
     fun updateVerbBuildsPullThenUpChainInTheWorkingDir() = runTest {
         withController { h ->
-            h.controller.performComposeStackAction(dockerServer, "webstack", "/opt/webstack", "update")
+            val receipt = h.controller.performComposeStackActionOperation(dockerServer, "webstack", "/opt/webstack", "update")
 
-            val request = h.fake.streamRequests.single()
+            val call = receipt.singleCall()
             assertEquals(
                 "cd '/opt/webstack' && docker compose pull && docker compose up -d",
-                request.command,
+                call.command,
             )
-            assertEquals(HomelabController.COMPOSE_UPDATE_TIMEOUT_MS, request.timeoutMs)
+            assertEquals(HomelabController.COMPOSE_UPDATE_TIMEOUT_MS, call.timeoutMs)
+            assertEquals(AuditOutcome.SUCCESS, receipt.outcome)
         }
     }
 
     @Test
     fun updateVerbOnAPodmanNodeUsesPodmanCompose() = runTest {
         withController { h ->
-            h.controller.performComposeStackAction(podmanOnlyServer, "webstack", null, "update")
+            val receipt = h.controller.performComposeStackActionOperation(podmanOnlyServer, "webstack", null, "update")
 
-            val request = h.fake.streamRequests.single()
             assertEquals(
                 "podman compose -p 'webstack' pull && podman compose -p 'webstack' up -d",
-                request.command,
+                receipt.singleCall().command,
             )
         }
     }
@@ -86,7 +86,7 @@ class StackUpdatePathTest {
         withController { h ->
             val files = "/opt/webstack/compose.yaml,/opt/webstack/compose.override.yaml"
 
-            h.controller.performComposeStackAction(
+            val receipt = h.controller.performComposeStackActionOperation(
                 dockerServer,
                 "webstack",
                 "/opt/webstack",
@@ -94,13 +94,12 @@ class StackUpdatePathTest {
                 configFiles = files,
             )
 
-            val request = h.fake.streamRequests.single()
             assertEquals(
                 "cd '/opt/webstack' && docker compose " +
                     "-f '/opt/webstack/compose.yaml' -f '/opt/webstack/compose.override.yaml' pull && " +
                     "docker compose " +
                     "-f '/opt/webstack/compose.yaml' -f '/opt/webstack/compose.override.yaml' up -d",
-                request.command,
+                receipt.singleCall().command,
             )
         }
     }
@@ -108,7 +107,7 @@ class StackUpdatePathTest {
     @Test
     fun explicitTimeoutOverridesThePerVerbDefault() = runTest {
         withController { h ->
-            h.controller.performComposeStackAction(
+            val receipt = h.controller.performComposeStackActionOperation(
                 dockerServer,
                 "webstack",
                 "/opt/webstack",
@@ -116,7 +115,7 @@ class StackUpdatePathTest {
                 timeoutMs = 60_000L,
             )
 
-            assertEquals(60_000L, h.fake.streamRequests.single().timeoutMs)
+            assertEquals(60_000L, receipt.singleCall().timeoutMs)
         }
     }
 
@@ -141,11 +140,9 @@ class StackUpdatePathTest {
     @Test
     fun regularVerbsKeepTheirLegacyShapeAndActionTimeout() = runTest {
         withController { h ->
-            h.controller.performComposeStackAction(dockerServer, "webstack", "/opt/webstack", "restart")
-            h.controller.performComposeStackAction(podmanOnlyServer, "webstack", null, "down")
+            val restart = h.controller.performComposeStackActionOperation(dockerServer, "webstack", "/opt/webstack", "restart").singleCall()
+            val down = h.controller.performComposeStackActionOperation(podmanOnlyServer, "webstack", null, "down").singleCall()
 
-            val restart = h.fake.streamRequests[0]
-            val down = h.fake.streamRequests[1]
             assertEquals("cd '/opt/webstack' && docker compose restart", restart.command)
             assertEquals(HomelabController.COMPOSE_ACTION_TIMEOUT_MS, restart.timeoutMs)
             assertEquals("podman compose -p 'webstack' down", down.command)
@@ -156,7 +153,7 @@ class StackUpdatePathTest {
     @Test
     fun configFilesOnAPlainVerbInjectFArgumentsWithoutChangingTheVerb() = runTest {
         withController { h ->
-            h.controller.performComposeStackAction(
+            val receipt = h.controller.performComposeStackActionOperation(
                 dockerServer,
                 "webstack",
                 null,
@@ -164,10 +161,10 @@ class StackUpdatePathTest {
                 configFiles = "/srv/compose.yaml",
             )
 
-            val request = h.fake.streamRequests.single()
-            assertTrue(request.command.contains("-f '/srv/compose.yaml'"), request.command)
-            assertTrue(request.command.endsWith("down"), request.command)
-            assertEquals(HomelabController.COMPOSE_ACTION_TIMEOUT_MS, request.timeoutMs)
+            val call = receipt.singleCall()
+            assertTrue(call.command.contains("-f '/srv/compose.yaml'"), call.command)
+            assertTrue(call.command.endsWith("down"), call.command)
+            assertEquals(HomelabController.COMPOSE_ACTION_TIMEOUT_MS, call.timeoutMs)
         }
     }
 }

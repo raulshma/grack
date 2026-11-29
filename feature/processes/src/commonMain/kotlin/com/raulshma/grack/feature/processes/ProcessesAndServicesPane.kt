@@ -79,6 +79,8 @@ import com.raulshma.grack.core.model.ProcessSignal
 import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.model.SystemdActiveState
 import com.raulshma.grack.core.model.SystemdUnit
+import com.raulshma.grack.feature.actiongate.OperationFeedback
+import com.raulshma.grack.feature.actiongate.OperationOutcome
 import org.koin.compose.viewmodel.koinViewModel
 import kotlin.math.roundToInt
 
@@ -923,8 +925,8 @@ private fun ProcessFeedbackBanner(
                     color = contentColor,
                     modifier = Modifier.weight(1f),
                 )
-                if (current.onRetry != null) {
-                    TextButton(onClick = current.onRetry) { Text("Retry") }
+                current.onRetry?.let { retry ->
+                    TextButton(onClick = retry) { Text("Retry") }
                 }
                 TextButton(onClick = onDismiss) { Text("Dismiss") }
             }

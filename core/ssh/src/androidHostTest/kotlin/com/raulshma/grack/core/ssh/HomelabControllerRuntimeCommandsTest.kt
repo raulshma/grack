@@ -44,9 +44,9 @@ class HomelabControllerRuntimeCommandsTest {
     fun composeStackActionUsesPodmanComposeOnAPodmanNode() = runTest {
         val h = harness(this)
 
-        h.controller.performComposeStackAction(podmanOnlyServer, "webstack", "/opt/webstack", "down")
+        val receipt = h.controller.performComposeStackActionOperation(podmanOnlyServer, "webstack", "/opt/webstack", "down")
 
-        val command = h.fake.streamRequests.single().command
+        val command = receipt.singleCall().command
         assertTrue(command.contains("podman compose down"), command)
         assertTrue(!command.contains("docker"), command)
         h.controller.stop()
@@ -56,9 +56,9 @@ class HomelabControllerRuntimeCommandsTest {
     fun composeStackActionKeepsDockerOnADockerNode() = runTest {
         val h = harness(this)
 
-        h.controller.performComposeStackAction(dockerServer, "webstack", null, "ps")
+        val receipt = h.controller.performComposeStackActionOperation(dockerServer, "webstack", null, "ps")
 
-        val command = h.fake.streamRequests.single().command
+        val command = receipt.singleCall().command
         assertTrue(command.contains("docker compose -p 'webstack' ps"), command)
         h.controller.stop()
     }
@@ -94,9 +94,9 @@ class HomelabControllerRuntimeCommandsTest {
             composeWorkingDir = "/opt/webstack",
         )
 
-        h.controller.performContainerAction(podmanOnlyServer, stackContainer, ContainerAction.PULL_RECREATE)
+        val receipt = h.controller.performContainerActionOperation(podmanOnlyServer, stackContainer, ContainerAction.PULL_RECREATE)
 
-        val command = h.fake.streamRequests.single().command
+        val command = receipt.singleCall().command
         assertTrue(command.contains("cd '/opt/webstack' && podman compose pull 'web'"), command)
         assertTrue(command.contains("podman compose up -d 'web'"), command)
         h.controller.stop()

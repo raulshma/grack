@@ -1,4 +1,4 @@
-package com.raulshma.grack.feature.processes
+package com.raulshma.grack.feature.actiongate
 
 import com.raulshma.grack.core.security.CommandSanitizer
 import com.raulshma.grack.core.ssh.SshCommandException
@@ -17,7 +17,7 @@ enum class OperationOutcome {
     TERMINAL_FAILURE,
 }
 
-internal fun OperationOutcome.isFailure(): Boolean = this != OperationOutcome.SUCCESS
+fun OperationOutcome.isFailure(): Boolean = this != OperationOutcome.SUCCESS
 
 data class OperationFeedback(
     val outcome: OperationOutcome,
@@ -27,14 +27,14 @@ data class OperationFeedback(
     val refreshFailed: Boolean = false,
 )
 
-internal fun operationDetail(raw: String): String = CommandSanitizer.sanitize(raw)
+fun operationDetail(raw: String): String = CommandSanitizer.sanitize(raw)
     .lineSequence()
     .map(String::trim)
     .filter(String::isNotEmpty)
     .joinToString(" ")
     .take(400)
 
-internal fun SshExecResult.toOperationFeedback(
+fun SshExecResult.toOperationFeedback(
     successMessage: String,
     actionDescription: String,
     failureDetail: String? = null,
@@ -66,7 +66,7 @@ internal fun SshExecResult.toOperationFeedback(
     }
 }
 
-internal fun Throwable.toOperationFeedback(
+fun Throwable.toOperationFeedback(
     actionDescription: String,
     onRetry: (() -> Unit)? = null,
 ): OperationFeedback = when (this) {
@@ -98,12 +98,12 @@ internal fun Throwable.toOperationFeedback(
     )
 }
 
-internal fun cancelledOperationFeedback(actionDescription: String) = OperationFeedback(
+fun cancelledOperationFeedback(actionDescription: String) = OperationFeedback(
     OperationOutcome.CANCELLED,
     "Cancelled: $actionDescription was stopped. Check the node's current state before trying again.",
 )
 
-internal fun OperationFeedback.withRefreshFailure(
+fun OperationFeedback.withRefreshFailure(
     failure: OperationFeedback,
     hasLastGoodData: Boolean,
 ): OperationFeedback = copy(

@@ -24,7 +24,9 @@ import com.raulshma.grack.core.model.TileType
 import com.raulshma.grack.core.model.UserPreferences
 import com.raulshma.grack.core.model.currentTimeEpochMs
 import com.raulshma.grack.core.model.requiresConfirmation
+import com.raulshma.grack.core.ssh.CommandResolver
 import com.raulshma.grack.core.ssh.HomelabController
+import com.raulshma.grack.core.ssh.OperationIntent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -348,29 +350,6 @@ internal fun retryContainerAction(job: ActiveJob): ContainerAction? {
     if (parts[1] != verb) return null
     val titleContainer = job.title.removePrefix("Container ${action.label}: ").trim()
     return action.takeIf { titleContainer.isNotEmpty() && parts.drop(2).joinToString(" ").isNotBlank() }
-}
-
-/** Mirrors [HomelabController.performContainerAction] for an honest blocked-audit preview. */
-internal fun containerActionCommand(container: ContainerInfo, action: ContainerAction): String {
-    val bin = if (container.runtime == ContainerRuntime.PODMAN) "podman" else "docker"
-    return when (action) {
-        ContainerAction.START -> "$bin start ${container.name}"
-        ContainerAction.STOP -> "$bin stop ${container.name}"
-        ContainerAction.RESTART -> "$bin restart ${container.name}"
-        ContainerAction.PAUSE -> "$bin pause ${container.name}"
-        ContainerAction.UNPAUSE -> "$bin unpause ${container.name}"
-        ContainerAction.KILL -> "$bin kill ${container.name}"
-        ContainerAction.REMOVE -> "$bin rm -f ${container.name}"
-        ContainerAction.PULL_RECREATE -> {
-            val dir = container.composeWorkingDir
-            val service = container.composeService
-            if (!dir.isNullOrBlank() && !service.isNullOrBlank()) {
-                "cd '$dir' && $bin compose pull '$service' && $bin compose up -d '$service'"
-            } else {
-                "$bin pull '${container.image}'"
-            }
-        }
-    }
 }
 
 class OverviewViewModel(
@@ -1019,7 +998,10 @@ class OverviewViewModel(
                     server = pending.server,
                     category = AuditCategory.CONTAINER,
                     actionTitle = "Container ${pending.action.label}: ${container.name}",
-                    command = containerActionCommand(container, pending.action),
+                    command = CommandResolver.resolve(
+                        pending.server,
+                        OperationIntent.Container(container, pending.action),
+                    ).command,
                     reason = reason,
                 )
             }

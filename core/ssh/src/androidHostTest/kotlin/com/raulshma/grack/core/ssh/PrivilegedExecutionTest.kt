@@ -14,6 +14,7 @@ import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -74,7 +75,7 @@ class PrivilegedExecutionTest {
     @Test
     fun rootLoginRunsTheCommandAsIsWithoutAnyProbe() = runTest {
         withController(this) { h ->
-            h.controller.executePrivileged(
+            val receipt = h.controller.executePrivilegedOperation(
                 server = server(isRoot = true),
                 command = "systemctl restart nginx",
                 category = com.raulshma.grack.core.model.AuditCategory.SERVICE,
@@ -82,8 +83,12 @@ class PrivilegedExecutionTest {
                 vault = h.vault,
             )
 
-            assertEquals(listOf("systemctl restart nginx"), h.fake.executeRequests.map { it.command })
-            assertTrue(h.fake.executeRequests.all { it.stdinText == null })
+            assertEquals(PrivilegeMode.ROOT, receipt.privilegeMode)
+            assertEquals("systemctl restart nginx", receipt.singleCall().command)
+            assertEquals(CredentialSurface.NONE, receipt.credentialSurface)
+            assertEquals(1, receipt.calls.size)
+            // Transport-level check: a root login needs no sudo probe.
+            assertTrue(h.fake.executeRequests.none { it.command == HomelabController.SUDO_PROBE_COMMAND })
         }
     }
 
@@ -92,8 +97,8 @@ class PrivilegedExecutionTest {
         withController(this) { h ->
             h.scriptProbe(probeExit = 0)
 
-            repeat(2) {
-                h.controller.executePrivileged(
+            val receipts = (1..2).map {
+                h.controller.executePrivilegedOperation(
                     server = server(),
                     command = "systemctl restart 'weird name'",
                     category = com.raulshma.grack.core.model.AuditCategory.SERVICE,
@@ -102,13 +107,14 @@ class PrivilegedExecutionTest {
                 )
             }
 
-            // Exactly one probe despite two privileged calls (10 minute cache); both real
-            // runs are wrapped, and quotes survive the shared shellQuote.
+            // Exactly one probe despite two privileged calls (10 minute cache) — a
+            // transport-level fact; the wrapped commands themselves are on the receipts.
             assertEquals(1, h.fake.executeRequests.count { it.command == HomelabController.SUDO_PROBE_COMMAND })
-            val wrapped = h.fake.executeRequests.map { it.command }.filter { it != HomelabController.SUDO_PROBE_COMMAND }
+            val wrapped = receipts.map { it.singleCall().command }
             assertEquals(2, wrapped.size)
             assertTrue(wrapped.all { it == "sudo -n bash -c 'systemctl restart '\"'\"'weird name'\"'\"''" }, wrapped.first())
-            assertTrue(h.fake.executeRequests.all { it.stdinText == null })
+            assertTrue(receipts.all { it.privilegeMode == PrivilegeMode.PASSWORDLESS_SUDO })
+            assertTrue(receipts.all { it.credentialSurface == CredentialSurface.NONE })
         }
     }
 
@@ -118,7 +124,7 @@ class PrivilegedExecutionTest {
             h.scriptProbe(probeExit = 1)
             h.vault.putSecret(sudoSecretVaultId("srv-1"), secret)
 
-            h.controller.executePrivileged(
+            val receipt = h.controller.executePrivilegedOperation(
                 server = server(sudoAuth = SudoAuth.SEPARATE_PASSWORD),
                 command = "systemctl stop nginx",
                 category = com.raulshma.grack.core.model.AuditCategory.SERVICE,
@@ -126,10 +132,13 @@ class PrivilegedExecutionTest {
                 vault = h.vault,
             )
 
-            val run = h.fake.executeRequests.last()
-            assertEquals("sudo -S -p '' bash -c 'systemctl stop nginx'", run.command)
-            // Password on stdin, newline-terminated, then EOF (exec channel, never a PTY).
-            assertEquals("$secret\n", run.stdinText)
+            assertEquals(PrivilegeMode.SUDO_WITH_CREDENTIAL, receipt.privilegeMode)
+            assertEquals("sudo -S -p '' bash -c 'systemctl stop nginx'", receipt.singleCall().command)
+            // The receipt names the surface but never the value. The transport-level
+            // delivery (password + newline, then EOF) is asserted once below.
+            assertEquals(CredentialSurface.STDIN_TEXT, receipt.credentialSurface)
+            assertEquals(CredentialSurface.STDIN_TEXT, receipt.singleCall().stdinTextSurface)
+            assertEquals("$secret\n", h.fake.executeRequests.last().stdinText)
         }
     }
 
@@ -139,7 +148,7 @@ class PrivilegedExecutionTest {
             h.scriptProbe(probeExit = 1)
             h.vault.putSecret("srv_pw_srv-1", secret)
 
-            h.controller.executePrivileged(
+            val receipt = h.controller.executePrivilegedOperation(
                 server = server(sudoAuth = SudoAuth.LOGIN_PASSWORD, credentialVaultId = "srv_pw_srv-1"),
                 command = "reboot",
                 category = com.raulshma.grack.core.model.AuditCategory.POWER,
@@ -147,9 +156,9 @@ class PrivilegedExecutionTest {
                 vault = h.vault,
             )
 
-            val run = h.fake.executeRequests.last()
-            assertEquals("sudo -S -p '' bash -c 'reboot'", run.command)
-            assertEquals("$secret\n", run.stdinText)
+            assertEquals("sudo -S -p '' bash -c 'reboot'", receipt.singleCall().command)
+            assertEquals(CredentialSurface.STDIN_TEXT, receipt.credentialSurface)
+            assertEquals("$secret\n", h.fake.executeRequests.last().stdinText)
         }
     }
 
@@ -158,7 +167,7 @@ class PrivilegedExecutionTest {
         withController(this) { h ->
             h.scriptProbe(probeExit = 1)
 
-            h.controller.executePrivileged(
+            val receipt = h.controller.executePrivilegedOperation(
                 server = server(),
                 command = "shutdown -h now",
                 category = com.raulshma.grack.core.model.AuditCategory.POWER,
@@ -166,12 +175,13 @@ class PrivilegedExecutionTest {
                 vault = h.vault,
             )
 
-            val run = h.fake.executeRequests.last()
+            assertEquals(PrivilegeMode.UNPRIVILEGED_FALLBACK, receipt.privilegeMode)
             assertEquals(
                 "sudo -n bash -c 'shutdown -h now' || bash -c 'shutdown -h now'",
-                run.command,
+                receipt.singleCall().command,
             )
-            assertNull(run.stdinText)
+            assertEquals(CredentialSurface.NONE, receipt.credentialSurface)
+            assertNull(h.fake.executeRequests.last { it.command != HomelabController.SUDO_PROBE_COMMAND }.stdinText)
         }
     }
 
@@ -185,22 +195,35 @@ class PrivilegedExecutionTest {
             h.scriptProbe(probeExit = 1)
             h.vault.putSecret(sudoSecretVaultId("srv-1"), secret)
 
-            h.controller.executePrivileged(
-                server = server(sudoAuth = SudoAuth.SEPARATE_PASSWORD),
-                command = "journalctl -u nginx -n 80 --no-pager",
-                category = com.raulshma.grack.core.model.AuditCategory.SERVICE,
-                actionTitle = "Inspect journalctl nginx",
-                vault = h.vault,
-                streaming = true, // exercise the streamed path: chunks feed the job live output
+            val receipts = listOf(
+                h.controller.executePrivilegedOperation(
+                    server = server(sudoAuth = SudoAuth.SEPARATE_PASSWORD),
+                    command = "journalctl -u nginx -n 80 --no-pager",
+                    category = com.raulshma.grack.core.model.AuditCategory.SERVICE,
+                    actionTitle = "Inspect journalctl nginx",
+                    vault = h.vault,
+                    streaming = true, // exercise the streamed path: chunks feed the job live output
+                ),
+                h.controller.rebootOrShutdownOperation(
+                    server(sudoAuth = SudoAuth.SEPARATE_PASSWORD), reboot = true, vault = h.vault,
+                ),
             )
-            h.controller.rebootOrShutdown(server(sudoAuth = SudoAuth.SEPARATE_PASSWORD), reboot = true, vault = h.vault)
 
-            // Every stdinText: exactly the two credential deliveries, nothing else carries the secret.
+            // Receipts name the delivery surface but never carry the secret value.
+            assertEquals(2, receipts.count { it.credentialSurface == CredentialSurface.STDIN_TEXT })
+            receipts.forEach { receipt ->
+                assertFalse(receipt.command.contains(secret), receipt.command)
+                assertTrue(receipt.calls.all { it.stdinTextSurface == CredentialSurface.STDIN_TEXT })
+                assertTrue(receipt.calls.none { it.command.contains(secret) }, receipt.calls.toString())
+            }
+
+            // Transport-level leak scan: exactly the two credential deliveries, the sudo
+            // probe carried none, and no dispatched command embeds the password.
             val allStdins = h.fake.executeRequests.map { it.stdinText } + h.fake.streamRequests.map { it.stdinText }
             assertEquals(2, allStdins.count { it == "$secret\n" }, allStdins.toString())
             assertTrue(allStdins.all { it == null || it == "$secret\n" })
-
-            // Commands (probe + real runs) never embed the password.
+            // Both operations probe first; a failed passwordless probe is never cached.
+            assertEquals(2, h.fake.executeRequests.count { it.command == HomelabController.SUDO_PROBE_COMMAND })
             val allCommands = h.fake.executeRequests.map { it.command } + h.fake.streamRequests.map { it.command }
             assertTrue(allCommands.none { it.contains(secret) }, allCommands.toString())
 
@@ -233,26 +256,32 @@ class PrivilegedExecutionTest {
             h.vault.putSecret(sudoSecretVaultId("srv-1"), secret)
             val sudoAuthServer = server(sudoAuth = SudoAuth.SEPARATE_PASSWORD)
 
-            h.controller.performSystemdAction(sudoAuthServer, "nginx", "restart", h.vault)
-            h.controller.rebootOrShutdown(sudoAuthServer, reboot = false, vault = h.vault)
-            h.controller.sendProcessSignal(
-                sudoAuthServer,
-                com.raulshma.grack.core.model.ProcessInfo(
-                    pid = 4321, user = "www-data", cpuPct = 1f, memPct = 1f,
-                    rssKb = 1000, state = "S", elapsed = "1:00", command = "nginx",
+            val receipts = listOf(
+                h.controller.performSystemdActionOperation(sudoAuthServer, "nginx", "restart", h.vault),
+                h.controller.rebootOrShutdownOperation(sudoAuthServer, reboot = false, vault = h.vault),
+                h.controller.sendProcessSignalOperation(
+                    sudoAuthServer,
+                    com.raulshma.grack.core.model.ProcessInfo(
+                        pid = 4321, user = "www-data", cpuPct = 1f, memPct = 1f,
+                        rssKb = 1000, state = "S", elapsed = "1:00", command = "nginx",
+                    ),
+                    com.raulshma.grack.core.model.ProcessSignal.SIGTERM,
+                    h.vault,
                 ),
-                com.raulshma.grack.core.model.ProcessSignal.SIGTERM,
-                h.vault,
             )
+            // journalctl is a read that throws on failure; its command wording stays a
+            // transport-level assertion (no receipt-returning public API).
             h.controller.fetchJournalLogs(sudoAuthServer, "nginx", h.vault)
 
-            val runs = h.fake.executeRequests.filter { it.command != HomelabController.SUDO_PROBE_COMMAND }
-            assertEquals(4, runs.size, runs.map { it.command }.toString())
+            val runs = receipts.map { it.singleCall() }
+            assertEquals(3, runs.size)
+            assertEquals(4, h.fake.executeRequests.count { it.command != HomelabController.SUDO_PROBE_COMMAND })
             assertEquals("sudo -S -p '' bash -c 'systemctl restart '\"'\"'nginx'\"'\"''", runs[0].command)
             assertEquals("sudo -S -p '' bash -c 'shutdown -h now'", runs[1].command)
             assertEquals("sudo -S -p '' bash -c 'kill -15 4321'", runs[2].command)
-            assertEquals("sudo -S -p '' bash -c 'journalctl -u '\"'\"'nginx'\"'\"' -n 80 --no-pager'", runs[3].command)
-            runs.forEach { assertEquals("$secret\n", it.stdinText, it.command) }
+            assertEquals("sudo -S -p '' bash -c 'journalctl -u '\"'\"'nginx'\"'\"' -n 80 --no-pager'", h.fake.executeRequests.last().command)
+            receipts.forEach { assertEquals(CredentialSurface.STDIN_TEXT, it.credentialSurface) }
+            assertEquals(4, h.fake.executeRequests.count { it.stdinText == "$secret\n" })
         }
     }
 }

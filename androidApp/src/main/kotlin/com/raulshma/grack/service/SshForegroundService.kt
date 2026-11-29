@@ -8,11 +8,10 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.raulshma.grack.GlassrackApplication
 import com.raulshma.grack.R
+import com.raulshma.grack.core.terminal.SessionTarget
 import com.raulshma.grack.core.terminal.SshSessionNotifier
 import com.raulshma.grack.core.terminal.TerminalSessionManager
-import com.raulshma.grack.notify.AndroidSshSessionNotifier
 import com.raulshma.grack.notify.NotificationIntents
-import com.raulshma.grack.notify.SshNotificationTarget
 import org.koin.core.context.GlobalContext
 
 /**
@@ -105,15 +104,14 @@ class SshForegroundService : Service() {
      */
     override fun onTimeout(startId: Int) {
         runCatching {
-            val notifier = sshSessionNotifier() as? AndroidSshSessionNotifier
             val targets = lastServerIds.indices.map { index ->
-                SshNotificationTarget(
+                SessionTarget(
                     serverId = lastServerIds.getOrNull(index),
                     tabId = lastTabIds.getOrNull(index),
                     serverName = lastNodeNames.getOrNull(index) ?: "SSH session",
                 )
-            }.ifEmpty { lastNodeNames.map { SshNotificationTarget(null, null, it) } }
-            if (notifier != null) notifier.notifyServiceTimedOutTargets(targets) else sshSessionNotifier()?.notifyServiceTimedOut(lastNodeNames)
+            }.ifEmpty { lastNodeNames.map { SessionTarget(null, null, it) } }
+            sshSessionNotifier()?.notifyServiceTimedOut(targets)
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()

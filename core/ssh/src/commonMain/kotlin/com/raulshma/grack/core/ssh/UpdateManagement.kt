@@ -40,7 +40,7 @@ object UpdateProbes {
      *
      * The package-index refresh is deliberately NOT here: on apt and apk it needs root, so it
      * runs separately over the node's privilege path ([indexRefreshCommand], driven by
-     * `HomelabController.scanOsUpdates`). dnf and `checkupdates` refresh into a per-user cache
+     * `HomelabController.scanNodeUpdates`). dnf and `checkupdates` refresh into a per-user cache
      * by themselves and need no privilege.
      */
     fun updateListScript(capabilities: OsCapabilities): String {
@@ -422,7 +422,7 @@ object UpdateParsers {
     /**
      * Parses [UpdateProbes.updateListScript] output into an [OsUpdateSection]. Whether the
      * package index behind it is fresh is a separate question, answered by the refresh step
-     * in `HomelabController.scanOsUpdates` (which demotes a listing to [OsScanStatus.STALE]).
+     * in `HomelabController.scanNodeUpdates` (which demotes a listing to [OsScanStatus.STALE]).
      */
     fun parseOsUpdateSection(output: String, family: DistroFamily): OsUpdateSection {
         val body = TelemetryParsers.splitSections(output)["OSUPD"].orEmpty()

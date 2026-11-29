@@ -54,11 +54,11 @@ class FollowLogsTest {
     fun followUsesTimestampedTailFollowOnTheContainersRuntimeAndIsUntimed() = runTest {
         val h = harness(this)
         try {
-            h.controller.followContainerLogs(server, container) { }
+            val receipt = h.controller.followContainerLogsOperation(server, container) { }
 
-            val request = h.fake.streamRequests.single()
-            assertEquals("docker logs -f --tail 200 --timestamps 'jellyfin' 2>&1", request.command)
-            assertNull(request.timeoutMs, "Follow streams must be untimed (null timeoutMs)")
+            val call = receipt.singleCall()
+            assertEquals("docker logs -f --tail 200 --timestamps 'jellyfin' 2>&1", call.command)
+            assertNull(call.timeoutMs, "Follow streams must be untimed (null timeoutMs)")
             assertEquals(200, HomelabController.FOLLOW_LOGS_TAIL)
         } finally {
             h.controller.stop()
@@ -71,9 +71,9 @@ class FollowLogsTest {
         try {
             val podmanContainer = container.copy(runtime = ContainerRuntime.PODMAN)
 
-            h.controller.followContainerLogs(server, podmanContainer) { }
+            val receipt = h.controller.followContainerLogsOperation(server, podmanContainer) { }
 
-            assertEquals("podman logs -f --tail 200 --timestamps 'jellyfin' 2>&1", h.fake.streamRequests.single().command)
+            assertEquals("podman logs -f --tail 200 --timestamps 'jellyfin' 2>&1", receipt.singleCall().command)
         } finally {
             h.controller.stop()
         }
@@ -139,10 +139,12 @@ class FollowLogsTest {
                 }
             }
 
-            val result = h.controller.followContainerLogs(server, container) { }
+            val receipt = h.controller.followContainerLogsOperation(server, container) { }
 
-            assertEquals(-1, result.exitCode)
+            assertEquals(-1, receipt.exitCode)
+            assertEquals(AuditOutcome.TIMEOUT, receipt.outcome)
             val audit = h.repository.auditEntries.first { it.isNotEmpty() }.last()
+            assertEquals(receipt.auditId, audit.id)
             assertEquals(AuditOutcome.TIMEOUT, audit.outcome)
             assertEquals(JobPhase.FAILED, h.repository.activeJobs.value.single().phase)
         } finally {

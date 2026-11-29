@@ -831,23 +831,23 @@ class OsUpdateScanTest {
         }
     }
 
-    private fun ControllerHarness.commands() = fake.executeRequests.map { it.command }
-
     @Test
     fun aRootLoginRefreshesTheIndexAsItselfThenLists() = runTest {
         withController { h ->
             h.serveOs(aptMintListing)
 
-            val section = h.controller.scanOsUpdates(rootServer, h.vault)
+            val operation = h.controller.scanNodeUpdatesOperation(rootServer, h.vault)
+            val section = operation.report.os!!
 
             assertEquals(OsScanStatus.OK, section.status)
             assertEquals(44, section.packages.size)
-            val commands = h.commands()
-            assertEquals("apt-get -o DPkg::Lock::Timeout=30 update -qq", commands[0])
-            assertTrue(commands[1].startsWith("echo '===OSUPD==='"), commands[1])
+            val calls = operation.receipt.calls
+            assertEquals("apt-get -o DPkg::Lock::Timeout=30 update -qq", calls[0].command)
+            assertTrue(calls[1].command.startsWith("echo '===OSUPD==='"), calls[1].command)
             // Root needs no sudo probe, no wrapper and no password.
-            assertTrue(commands.none { it.contains("sudo") }, commands.toString())
-            assertTrue(h.fake.executeRequests.all { it.stdinText == null })
+            assertTrue(calls.none { it.command.contains("sudo") }, calls.toString())
+            assertTrue(calls.all { it.stdinTextSurface == CredentialSurface.NONE })
+            assertTrue(h.fake.executeRequests.none { it.command == HomelabController.SUDO_PROBE_COMMAND })
         }
     }
 
@@ -856,16 +856,18 @@ class OsUpdateScanTest {
         withController { h ->
             h.serveOs(aptMintListing, probeExit = 0)
 
-            val section = h.controller.scanOsUpdates(debianServer, h.vault)
+            val operation = h.controller.scanNodeUpdatesOperation(debianServer, h.vault)
+            val section = operation.report.os!!
+            val calls = operation.receipt.calls
 
             assertEquals(OsScanStatus.OK, section.status)
-            val commands = h.commands()
-            assertEquals(
-                listOf(HomelabController.SUDO_PROBE_COMMAND, "sudo -n bash -c 'apt-get -o DPkg::Lock::Timeout=30 update -qq'"),
-                commands.take(2),
-            )
-            assertEquals(HomelabController.INDEX_REFRESH_TIMEOUT_MS, h.fake.executeRequests[1].timeoutMs)
-            assertTrue(h.fake.executeRequests.all { it.stdinText == null })
+            // The probe is a transport-level privilege check, not part of the operation's
+            // audited dispatches; the refresh it enabled is the first receipt call.
+            assertEquals(1, h.fake.executeRequests.count { it.command == HomelabController.SUDO_PROBE_COMMAND })
+            assertEquals("sudo -n bash -c 'apt-get -o DPkg::Lock::Timeout=30 update -qq'", calls[0].command)
+            assertEquals(HomelabController.INDEX_REFRESH_TIMEOUT_MS, calls[0].timeoutMs)
+            assertEquals(PrivilegeMode.PASSWORDLESS_SUDO, operation.receipt.privilegeMode)
+            assertTrue(calls.all { it.stdinTextSurface == CredentialSurface.NONE })
         }
     }
 
@@ -877,16 +879,21 @@ class OsUpdateScanTest {
             h.vault.putSecret(sudoSecretVaultId(server.id), secret)
             h.serveOs(aptMintListing, probeExit = 1)
 
-            val section = h.controller.scanOsUpdates(server, h.vault)
+            val operation = h.controller.scanNodeUpdatesOperation(server, h.vault)
+            val section = operation.report.os!!
 
             assertEquals(OsScanStatus.OK, section.status)
-            // The password exists on exactly one surface: the refresh's stdin, then EOF.
-            val delivered = h.fake.executeRequests.filter { it.stdinText != null }
+            // The receipt names exactly one delivery surface, never the secret value.
+            val delivered = operation.receipt.calls.filter { it.deliversCredential }
             assertEquals(listOf("sudo -S -p '' bash -c 'apt-get -o DPkg::Lock::Timeout=30 update -qq'"), delivered.map { it.command })
-            assertEquals(listOf("$secret\n"), delivered.map { it.stdinText })
+            assertEquals(listOf(CredentialSurface.STDIN_TEXT), delivered.map { it.stdinTextSurface })
+            assertEquals(CredentialSurface.STDIN_TEXT, operation.receipt.credentialSurface)
+            // Transport-level leak scan: the value itself lands only on that one stdin.
+            assertEquals(listOf("$secret\n"), h.fake.executeRequests.mapNotNull { it.stdinText })
             val everythingElse = h.fake.executeRequests.joinToString("\n") { "${it.command} ${it.timeoutMs}" } +
                 h.fake.streamRequests.joinToString("\n") { it.command }
             assertFalse(everythingElse.contains(secret))
+            assertTrue(operation.receipt.calls.none { it.command.contains(secret) })
             assertFalse(section.detail.contains(secret))
         }
     }
@@ -923,7 +930,8 @@ class OsUpdateScanTest {
         withController { h ->
             h.serveOs(aptDebian12Listing, probeExit = 1)
 
-            val section = h.controller.scanOsUpdates(debianServer, h.vault)
+            val operation = h.controller.scanNodeUpdatesOperation(debianServer, h.vault)
+            val section = operation.report.os!!
 
             // The rows are real (a stale Debian index does list upgrades), but they are a lower bound.
             assertEquals(OsScanStatus.STALE, section.status)
@@ -931,7 +939,8 @@ class OsUpdateScanTest {
             assertTrue(section.detail.startsWith("Package index not refreshed — 'pi-user' is neither root nor allowed passwordless sudo"), section.detail)
             assertTrue(section.detail.contains("lower bound"), section.detail)
             // Run unprivileged it could only fail, so it is never sent.
-            assertTrue(h.commands().none { it.contains("update -qq") }, h.commands().toString())
+            val commands = operation.receipt.calls.map { it.command }
+            assertTrue(commands.none { it.contains("update -qq") }, commands.toString())
         }
     }
 
@@ -940,7 +949,7 @@ class OsUpdateScanTest {
         withController { h ->
             h.serveOs(aptNothingListed, probeExit = 1)
 
-            val section = h.controller.scanOsUpdates(debianServer, h.vault)
+            val section = h.controller.scanNodeUpdatesOperation(debianServer, h.vault).report.os!!
 
             assertEquals(OsScanStatus.STALE, section.status)
             assertTrue(section.packages.isEmpty())
@@ -955,7 +964,7 @@ class OsUpdateScanTest {
             h.vault.putSecret(sudoSecretVaultId(server.id), "wrong-password")
             h.serveOs(aptDebian12Listing, probeExit = 1, refresh = { SshExecResult(1, "", sudoRejectedPassword, 900L) })
 
-            val section = h.controller.scanOsUpdates(server, h.vault)
+            val section = h.controller.scanNodeUpdatesOperation(server, h.vault).report.os!!
 
             assertEquals(OsScanStatus.STALE, section.status)
             assertTrue(section.detail.contains("sudo rejected the stored sudo password for 'pi-user'"), section.detail)
@@ -971,11 +980,13 @@ class OsUpdateScanTest {
                 SshExecResult(0, dnfFedora45Updates, "", 1L)
             }
 
-            val section = h.controller.scanOsUpdates(fedoraServer, h.vault)
+            val operation = h.controller.scanNodeUpdatesOperation(fedoraServer, h.vault)
+            val section = operation.report.os!!
 
             assertEquals(OsScanStatus.OK, section.status)
             assertEquals(23, section.packages.size)
-            assertEquals(1, h.fake.executeRequests.size)
+            assertEquals(1, operation.receipt.calls.size)
+            assertTrue(operation.receipt.calls.single().command.startsWith("echo '===OSUPD==='"))
         }
     }
 
@@ -985,7 +996,7 @@ class OsUpdateScanTest {
             h.serveOs(aptMintListing, probeExit = 0, refresh = { SshExecResult(0, "", "", 1L) })
             h.fake.executeHandler = { _ -> throw IllegalStateException("connection dropped") }
 
-            val section = h.controller.scanOsUpdates(debianServer, h.vault)
+            val section = h.controller.scanNodeUpdatesOperation(debianServer, h.vault).report.os!!
 
             assertEquals(OsScanStatus.FAILED, section.status)
             assertEquals(DistroFamily.DEBIAN, section.family)
@@ -1000,7 +1011,7 @@ class OsUpdateScanTest {
             // exits 100 for this one, it is not a buried warning.
             h.serveOs(aptNothingListed, probeExit = 0, refresh = { SshExecResult(100, "", aptUnsignedRepoStderr, 900L) })
 
-            val section = h.controller.scanOsUpdates(debianServer, h.vault)
+            val section = h.controller.scanNodeUpdatesOperation(debianServer, h.vault).report.os!!
 
             assertEquals(OsScanStatus.STALE, section.status)
             assertTrue(
@@ -1017,7 +1028,7 @@ class OsUpdateScanTest {
             // REAL capture: `apt-get update` against an apt lock really held by another process.
             h.serveOs(aptNothingListed, probeExit = 0, refresh = { SshExecResult(1, "", aptLockUpdateStderr, 900L) })
 
-            val section = h.controller.scanOsUpdates(debianServer, h.vault)
+            val section = h.controller.scanNodeUpdatesOperation(debianServer, h.vault).report.os!!
 
             assertEquals(OsScanStatus.STALE, section.status)
             assertTrue(
@@ -1076,11 +1087,11 @@ class OsUpdateScanTest {
                     else -> throw AssertionError("unexpected command: ${request.command}")
                 }
             }
-            assertEquals(OsScanStatus.OK, h.controller.scanOsUpdates(debianServer, h.vault).status)
+            assertEquals(OsScanStatus.OK, h.controller.scanNodeUpdatesOperation(debianServer, h.vault).report.os?.status)
 
             // Same node id, another login: the first user's right must not carry over.
             val otherUser = debianServer.copy(username = "someone-else")
-            val section = h.controller.scanOsUpdates(otherUser, h.vault)
+            val section = h.controller.scanNodeUpdatesOperation(otherUser, h.vault).report.os!!
 
             assertEquals(OsScanStatus.STALE, section.status)
             assertEquals(2, probes)
@@ -1147,13 +1158,17 @@ class OsUpdateScanTest {
             h.repository.updatePreferences { it.copy(safeReadOnlyMode = true) }
             h.serveOs(aptMintListing, probeExit = 0)
 
-            val report = h.controller.scanNodeUpdates(debianServer, h.vault)
+            val operation = h.controller.scanNodeUpdatesOperation(debianServer, h.vault)
+            val report = operation.report
 
             assertEquals(OsScanStatus.STALE, report.os?.status)
             assertTrue(report.os?.detail?.contains("Safe Read-Only Mode blocks the index refresh") == true, report.os?.detail)
-            // Not even the sudo probe: the refresh is refused before anything is resolved.
-            assertEquals(1, h.fake.executeRequests.size)
+            // Only the read-only listing was dispatched; no refresh or probe.
+            assertEquals(1, operation.receipt.calls.size)
+            assertTrue(operation.receipt.calls.single().command.startsWith("echo '===OSUPD==='"))
             val audit = h.singleScanEntry()
+            assertEquals(operation.receipt.auditId, audit.id)
+            assertEquals(AuditOutcome.BLOCKED, operation.receipt.outcome)
             assertEquals(AuditOutcome.BLOCKED, audit.outcome)
             assertTrue(audit.outputSnippet.contains("STALE index — Safe Read-Only Mode blocks the index refresh"), audit.outputSnippet)
         }

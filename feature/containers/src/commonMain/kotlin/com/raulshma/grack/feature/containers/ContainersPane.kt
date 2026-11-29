@@ -97,6 +97,8 @@ import com.raulshma.grack.core.model.Formatters
 import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.model.StorageUnit
 import com.raulshma.grack.core.ssh.binaryName
+import com.raulshma.grack.feature.actiongate.OperationFeedback
+import com.raulshma.grack.feature.actiongate.OperationOutcome
 import io.github.vinceglb.filekit.dialogs.FileKitDialogSettings
 import io.github.vinceglb.filekit.dialogs.compose.rememberFileSaverLauncher
 import io.github.vinceglb.filekit.writeString
@@ -689,8 +691,8 @@ private fun ContainerFeedbackBanner(
                     color = contentColor,
                     modifier = Modifier.weight(1f),
                 )
-                if (current.onRetry != null) {
-                    TextButton(onClick = current.onRetry) { Text("Retry") }
+                current.onRetry?.let { retry ->
+                    TextButton(onClick = retry) { Text("Retry") }
                 }
                 TextButton(onClick = onDismiss) { Text("Dismiss") }
             }

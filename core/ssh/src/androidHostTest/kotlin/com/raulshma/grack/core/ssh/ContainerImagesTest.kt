@@ -170,11 +170,12 @@ class ContainerImagesTest {
                 dangling = true,
             )
 
-            val result = h.controller.performImageRemove(podmanOnlyServer, image)
+            val receipt = h.controller.performImageRemoveOperation(podmanOnlyServer, image)
 
-            assertEquals(0, result.exitCode)
-            assertEquals("podman rmi 'sha256:cc33dd44ee44ff55aa11bb22'", h.fake.executeRequests.single().command)
+            assertEquals(0, receipt.exitCode)
+            assertEquals("podman rmi 'sha256:cc33dd44ee44ff55aa11bb22'", receipt.singleCall().command)
             val audit = h.repository.auditEntries.first { it.isNotEmpty() }.last()
+            assertEquals(receipt.auditId, audit.id)
             assertEquals(AuditOutcome.SUCCESS, audit.outcome)
             assertEquals("Remove image: <none>:<none>", audit.actionTitle)
         }
@@ -183,10 +184,11 @@ class ContainerImagesTest {
     @Test
     fun danglingImagePruneFollowsTheNodeRuntimeAndIsAudited() = runTest {
         withController { h ->
-            h.controller.performDanglingImagePrune(dockerServer)
+            val receipt = h.controller.performDanglingImagePruneOperation(dockerServer)
 
-            assertEquals("docker image prune -f", h.fake.executeRequests.single().command)
+            assertEquals("docker image prune -f", receipt.singleCall().command)
             val audit = h.repository.auditEntries.first { it.isNotEmpty() }.last()
+            assertEquals(receipt.auditId, audit.id)
             assertEquals("Prune dangling images", audit.actionTitle)
             assertEquals(AuditOutcome.SUCCESS, audit.outcome)
         }

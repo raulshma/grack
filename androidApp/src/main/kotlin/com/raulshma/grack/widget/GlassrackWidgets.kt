@@ -37,16 +37,13 @@ import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 import com.raulshma.grack.MainActivity
 import com.raulshma.grack.core.database.GlassrackRepository
-import com.raulshma.grack.core.model.AuditCategory
 import com.raulshma.grack.core.model.ContainerAction
 import com.raulshma.grack.core.model.ContainerState
 import com.raulshma.grack.core.model.Formatters
 import com.raulshma.grack.core.model.Server
-import com.raulshma.grack.core.model.TriggerSource
 import com.raulshma.grack.core.model.WidgetClusterSnapshot
 import com.raulshma.grack.core.model.currentTimeEpochMs
 import com.raulshma.grack.core.model.deriveWidgetClusterSnapshot
-import com.raulshma.grack.core.model.requiresConfirmation
 import com.raulshma.grack.core.ssh.ContainerStateCache
 import com.raulshma.grack.core.ssh.HomelabController
 import com.raulshma.grack.notify.WidgetNotifier
@@ -67,21 +64,31 @@ internal val PARAM_CONTAINER_NAME = ActionParameters.Key<String>("container_name
 internal val PARAM_ACTION_TYPE = ActionParameters.Key<String>("action_type")
 internal val PARAM_WIDGET_KIND = ActionParameters.Key<String>("widget_kind")
 
-private object WidgetKoin {
-    fun repository(): GlassrackRepository = GlobalContext.get().get()
-    fun controller(): HomelabController = GlobalContext.get().get()
-    fun containerCache(): ContainerStateCache? = GlobalContext.get().getOrNull()
-}
+/** The only Koin lookup on the widget edge; callbacks hand these to [WidgetActionRunner]. */
+private data class WidgetDependencies(
+    val repository: GlassrackRepository,
+    val controller: HomelabController,
+    val containerCache: ContainerStateCache?,
+)
+
+private fun widgetDependencies() = WidgetDependencies(
+    repository = GlobalContext.get().get(),
+    controller = GlobalContext.get().get(),
+    containerCache = GlobalContext.get().getOrNull(),
+)
+
+private fun WidgetDependencies.runner() = WidgetActionRunner(repository, controller, containerCache)
 
 /** Rendering is cache-only. Network telemetry arrives through RefreshWorker or an explicit Poll. */
-private suspend fun loadSnapshot(): WidgetClusterSnapshot {
-    val repo = WidgetKoin.repository()
-    val servers = repo.getServersOnce()
-    val historyMap = repo.recentMetricsByServer.first()
-    val runtimeMap = WidgetKoin.controller().runtimeStates.value
-    val cachedContainers = WidgetKoin.containerCache()?.allEntries().orEmpty()
+private suspend fun loadSnapshot(deps: WidgetDependencies): WidgetClusterSnapshot {
+    val servers = deps.repository.getServersOnce()
+    val historyMap = deps.repository.recentMetricsByServer.first()
+    val runtimeMap = deps.controller.runtimeStates.value
+    val cachedContainers = deps.containerCache?.allEntries().orEmpty()
     return deriveWidgetClusterSnapshot(servers, historyMap, runtimeMap, cachedContainers)
 }
+
+private suspend fun loadSnapshot(): WidgetClusterSnapshot = loadSnapshot(widgetDependencies())
 
 private fun resolveTarget(context: Context, glanceId: GlanceId, kind: WidgetKind, servers: List<Server>): WidgetTarget =
     WidgetTargetResolver.resolve(kind, WidgetTargetStore(context).selectedServerId(kind, glanceId), servers)
@@ -101,14 +108,14 @@ class RefreshAllWidgetsCallback : ActionCallback {
 class PollWidgetsCallback : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         val kind = WidgetKind.fromKey(parameters[PARAM_WIDGET_KIND]) ?: return
-        val servers = WidgetKoin.repository().getServersOnce()
-        val target = resolveTarget(context, glanceId, kind, servers)
-        if (target.needsConfiguration || target.isMissing) {
-            WidgetNotifier.missingTarget(context, kind.name)
+        val deps = widgetDependencies()
+        val target = resolveTarget(context, glanceId, kind, deps.repository.getServersOnce())
+        val result = deps.runner().perform(WidgetAction.Poll(kind, target))
+        if (result.status == WidgetActionStatus.BLOCKED) {
+            WidgetNotifier.missingTarget(context, result.title)
             return
         }
-        val serverId = target.server?.id
-        TelemetryRefreshWorker.enqueueManualPoll(context, serverId)
+        TelemetryRefreshWorker.enqueueManualPoll(context, target.server?.id)
         WidgetNotifier.pollStarted(context, target.server)
     }
 }
@@ -117,130 +124,49 @@ class ToggleContainerWidgetCallback : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         val containerName = parameters[PARAM_CONTAINER_NAME] ?: return
         val actionName = parameters[PARAM_ACTION_TYPE] ?: return
-        val action = runCatching { ContainerAction.valueOf(actionName) }.getOrNull()
-        val repo = WidgetKoin.repository()
-        val ctrl = WidgetKoin.controller()
-        val target = resolveTarget(context, glanceId, WidgetKind.CONTAINER_CONTROL, repo.getServersOnce())
-        val server = target.server
-        val actionTitle = "Container ${action?.label ?: actionName}: $containerName (widget)"
-        if (server == null) {
-            ctrl.recordBlockedAction(
-                server = null,
-                category = AuditCategory.CONTAINER,
-                actionTitle = actionTitle,
-                command = "${actionName.lowercase()} $containerName",
-                reason = if (target.needsConfiguration) "Widget has no selected node" else "Selected node no longer exists",
-                triggerSource = TriggerSource.WIDGET,
-            )
-            WidgetNotifier.missingTarget(context, "Container widget")
-            return
+        val deps = widgetDependencies()
+        val target = resolveTarget(context, glanceId, WidgetKind.CONTAINER_CONTROL, deps.repository.getServersOnce())
+        val result = deps.runner().perform(WidgetAction.ToggleContainer(target, containerName, actionName))
+        when (result.status) {
+            WidgetActionStatus.BLOCKED -> if (result.missingTarget) {
+                WidgetNotifier.missingTarget(context, result.title)
+            } else {
+                WidgetNotifier.actionOutcome(context, target.server, result.title, false, result.detail)
+            }
+            WidgetActionStatus.STAGED -> {
+                val staged = result.staged ?: return
+                context.startActivity(
+                    launchAppIntent(
+                        context,
+                        dest = MainActivity.DEST_SERVER,
+                        serverId = staged.serverId,
+                        pendingContainer = staged.containerName,
+                        pendingAction = staged.action.name,
+                    ),
+                )
+            }
+            WidgetActionStatus.DONE -> {
+                WidgetNotifier.actionOutcome(context, target.server, result.title, result.success, result.detail)
+                TelemetryRefreshWorker.refreshAllWidgets(context)
+            }
         }
-        if (action == null) {
-            ctrl.recordBlockedAction(
-                server,
-                AuditCategory.CONTAINER,
-                actionTitle,
-                "$actionName $containerName",
-                "Unsupported widget action",
-                TriggerSource.WIDGET,
-            )
-            WidgetNotifier.actionOutcome(context, server, "Widget action blocked", false, "Unsupported action: $actionName")
-            return
-        }
-
-        // Re-read immediately before execution: a widget can remain on screen while Safe Mode or
-        // the confirmation policy changes in the app. The controller remains the sole executor.
-        val prefs = repo.preferences.first()
-        if (prefs.safeReadOnlyMode) {
-            ctrl.recordBlockedAction(
-                server,
-                AuditCategory.CONTAINER,
-                actionTitle,
-                "${action.name.lowercase()} $containerName",
-                "Safe Read-Only Mode is active",
-                TriggerSource.WIDGET,
-            )
-            WidgetNotifier.actionOutcome(context, server, "Widget action blocked", false, "Safe Read-Only Mode is active")
-            return
-        }
-        if (requiresConfirmation(action.isDestructive, prefs)) {
-            // Staging is not execution/refusal: the existing in-app confirm/dismiss path owns the
-            // single audit entry, including a BLOCKED entry when confirmation is dismissed.
-            context.startActivity(
-                launchAppIntent(
-                    context,
-                    dest = MainActivity.DEST_SERVER,
-                    serverId = server.id,
-                    pendingContainer = containerName,
-                    pendingAction = action.name,
-                ),
-            )
-            return
-        }
-        val container = WidgetKoin.containerCache()?.containersFor(server.id)?.firstOrNull { it.name == containerName }
-        if (container == null) {
-            ctrl.recordBlockedAction(
-                server,
-                AuditCategory.CONTAINER,
-                actionTitle,
-                "${action.name.lowercase()} $containerName",
-                "Container is no longer present in the cached target state",
-                TriggerSource.WIDGET,
-            )
-            WidgetNotifier.actionOutcome(context, server, "Widget action blocked", false, "$containerName is no longer cached")
-            return
-        }
-        val result = ctrl.performContainerAction(server, container, action, TriggerSource.WIDGET)
-        WidgetNotifier.actionOutcome(
-            context,
-            server,
-            "Container ${action.label}",
-            result.exitCode == 0,
-            "${container.name}: " + if (result.exitCode == 0) "completed" else "failed (exit ${result.exitCode})",
-        )
-        TelemetryRefreshWorker.refreshAllWidgets(context)
     }
 }
 
 class SendWolWidgetCallback : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
-        val repo = WidgetKoin.repository()
-        val ctrl = WidgetKoin.controller()
-        val target = resolveTarget(context, glanceId, WidgetKind.ACTION_STRIP, repo.getServersOnce())
-        val server = target.server
-        if (server == null) {
-            ctrl.recordBlockedAction(
-                null,
-                AuditCategory.POWER,
-                "Widget Wake-on-LAN",
-                "wol",
-                if (target.needsConfiguration) "Widget has no selected node" else "Selected node no longer exists",
-                TriggerSource.WIDGET,
-            )
-            WidgetNotifier.missingTarget(context, "Quick Strip")
-            return
+        val deps = widgetDependencies()
+        val target = resolveTarget(context, glanceId, WidgetKind.ACTION_STRIP, deps.repository.getServersOnce())
+        val result = deps.runner().perform(WidgetAction.SendWol(target))
+        when (result.status) {
+            WidgetActionStatus.BLOCKED -> if (result.missingTarget) {
+                WidgetNotifier.missingTarget(context, result.title)
+            } else {
+                WidgetNotifier.actionOutcome(context, target.server, result.title, false, result.detail)
+            }
+            WidgetActionStatus.STAGED, WidgetActionStatus.DONE ->
+                WidgetNotifier.actionOutcome(context, target.server, result.title, result.success, result.detail)
         }
-        if (repo.preferences.first().safeReadOnlyMode) {
-            ctrl.recordBlockedAction(
-                server,
-                AuditCategory.POWER,
-                "Widget Wake-on-LAN",
-                "wol ${server.macAddress}",
-                "Safe Read-Only Mode is active",
-                TriggerSource.WIDGET,
-            )
-            WidgetNotifier.actionOutcome(context, server, "Wake blocked", false, "Safe Read-Only Mode is active")
-            return
-        }
-        // HomelabController owns the missing-MAC BLOCKED audit and failure result.
-        val result = ctrl.sendWakeOnLan(server, TriggerSource.WIDGET)
-        WidgetNotifier.actionOutcome(
-            context,
-            server,
-            "Wake ${server.name.substringBefore('.')}",
-            result.isSuccess,
-            result.exceptionOrNull()?.message ?: "Magic packet sent",
-        )
     }
 }
 
@@ -468,7 +394,7 @@ class ContainerControlWidget : GlanceAppWidget() {
         val server = target.server
         val containers = server?.let { selected -> data.containers.filter { it.first.id == selected.id } }.orEmpty()
         val fetchedAt = server?.let { selected ->
-            WidgetKoin.containerCache()?.allEntries()?.firstOrNull { it.serverId == selected.id }?.fetchedAtEpochMs
+            widgetDependencies().containerCache?.allEntries()?.firstOrNull { it.serverId == selected.id }?.fetchedAtEpochMs
         }
         val freshness = WidgetFreshnessResolver.resolve(fetchedAt, currentTimeEpochMs(), server?.pollIntervalSec ?: 900)
         provideContent {

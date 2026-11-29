@@ -24,23 +24,37 @@ import kotlin.coroutines.CoroutineContext
 import kotlin.random.Random
 
 /**
+ * Typed identity of one interactive SSH session, carried from [TerminalSessionManager] to
+ * [SshSessionNotifier] so notification taps can deep-link to the exact server/tab without
+ * the Android adapter looking the manager back up through Koin. The manager always fills
+ * both IDs; the foreground service may only have a name when reconstructing on timeout.
+ */
+data class SessionTarget(
+    val serverId: String?,
+    val tabId: String?,
+    val serverName: String,
+)
+
+/**
  * Notification surface for the SSH foreground-service feature (Phase 7). The session
- * manager reports session-count changes, lost sessions and foreground-service timeouts;
- * only the Android app provides an implementation (bound in Koin), mirroring the
- * `AlertNotifier` pattern. Tests observe the contract through a fake.
+ * manager reports session-set changes and lost sessions; only the Android app provides an
+ * implementation (bound in Koin), mirroring the `AlertNotifier` pattern. Every method
+ * carries typed [SessionTarget]s so identity never has to be re-resolved from a display
+ * name. The foreground service reports its own timeout through the same seam. Tests
+ * observe the contract through a fake.
  */
 interface SshSessionNotifier {
     /** Session set changed: start or update the ongoing "N sessions" foreground notification. */
-    fun updateSessionNotification(count: Int, nodeNames: List<String>)
+    fun updateSessionNotification(targets: List<SessionTarget>)
 
     /** Last session ended: stop the foreground service cleanly. */
     fun clearSessionNotification()
 
     /** A session dropped and all reconnect attempts failed. */
-    fun notifySessionLost(serverName: String)
+    fun notifySessionLost(target: SessionTarget)
 
     /** The system called the foreground service's `onTimeout` — the service is stopping. */
-    fun notifyServiceTimedOut(nodeNames: List<String>)
+    fun notifyServiceTimedOut(targets: List<SessionTarget>)
 }
 
 enum class TerminalConnectionState {
@@ -239,8 +253,7 @@ class TerminalSessionManager(
                         notifier?.clearSessionNotification()
                     } else {
                         notifier?.updateSessionNotification(
-                            tabList.size,
-                            tabList.map { it.server.name }.distinct(),
+                            tabList.map { SessionTarget(it.server.id, it.tabId, it.server.name) },
                         )
                     }
                 }.onFailure { Logger.w(it) { "SSH session notifier failed" } }
@@ -521,7 +534,7 @@ class TerminalSessionManager(
             }
         }
         updateTab(tabId) { it.with(state = TerminalConnectionState.DISCONNECTED, reconnectAttempt = null) }
-        runCatching { notifier?.notifySessionLost(serverName) }
+        runCatching { notifier?.notifySessionLost(SessionTarget(server.id, tabId, server.name)) }
     }
 
     private fun updateTab(tabId: String, transform: (ManagedTerminalTab) -> ManagedTerminalTab) {

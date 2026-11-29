@@ -52,7 +52,7 @@ class HomelabControllerAuditTest {
             }
         }
 
-        val result = h.controller.executeAuditedAction(
+        val receipt = h.controller.executeAuditedOperation(
             server = server,
             category = AuditCategory.SERVICE,
             actionTitle = "Service restart: nginx",
@@ -60,8 +60,11 @@ class HomelabControllerAuditTest {
             timeoutMs = 500L,
         )
 
-        assertEquals(-1, result.exitCode)
+        assertEquals(-1, receipt.exitCode)
+        assertEquals(AuditOutcome.TIMEOUT, receipt.outcome)
+        assertTrue(receipt.durationMs >= 0L)
         val audit = h.repository.auditEntries.first { it.isNotEmpty() }.last()
+        assertEquals(receipt.auditId, audit.id)
         assertEquals(AuditOutcome.TIMEOUT, audit.outcome)
         assertEquals("Service restart: nginx", audit.actionTitle)
         val job = h.repository.activeJobs.value.single()
@@ -98,10 +101,13 @@ class HomelabControllerAuditTest {
         h.fake.streamHandler = { throw IOException("connection dropped") }
         val container = ContainerInfo(id = "abc123", shortId = "abc", name = "web", image = "nginx:1.27")
 
-        val result = h.controller.performContainerAction(server, container, ContainerAction.STOP)
+        val receipt = h.controller.performContainerActionOperation(server, container, ContainerAction.STOP)
 
-        assertEquals(-1, result.exitCode)
+        assertEquals(-1, receipt.exitCode)
+        assertEquals(AuditOutcome.FAILED, receipt.outcome)
+        assertEquals("docker stop web", receipt.singleCall().command)
         val audit = h.repository.auditEntries.first { it.isNotEmpty() }.last()
+        assertEquals(receipt.auditId, audit.id)
         assertEquals(AuditOutcome.FAILED, audit.outcome)
         assertEquals("Container Stop: web", audit.actionTitle)
         val job = h.repository.activeJobs.value.single()
@@ -113,11 +119,13 @@ class HomelabControllerAuditTest {
     fun composePullAndUpdateVerbsGetFifteenMinuteTimeout() = runTest {
         val h = harness(this)
 
-        h.controller.performComposeStackAction(server, "webstack", "/opt/webstack", "pull")
-        h.controller.performComposeStackAction(server, "webstack", "/opt/webstack", "up -d")
-        h.controller.performComposeStackAction(server, "webstack", "/opt/webstack", "ps")
+        val receipts = listOf(
+            h.controller.performComposeStackActionOperation(server, "webstack", "/opt/webstack", "pull"),
+            h.controller.performComposeStackActionOperation(server, "webstack", "/opt/webstack", "up -d"),
+            h.controller.performComposeStackActionOperation(server, "webstack", "/opt/webstack", "ps"),
+        )
 
-        val timeouts = h.fake.streamRequests.map { it.command.substringAfterLast(" ") to it.timeoutMs }
+        val timeouts = receipts.map { it.singleCall().command.substringAfterLast(" ") to it.singleCall().timeoutMs }
         assertEquals(
             listOf(
                 "pull" to HomelabController.COMPOSE_UPDATE_TIMEOUT_MS,
@@ -133,14 +141,14 @@ class HomelabControllerAuditTest {
     @Test
     fun executeAuditedActionPassesTimeoutToTheClient() = runTest {
         val h = harness(this)
-        h.controller.executeAuditedAction(
+        val receipt = h.controller.executeAuditedOperation(
             server = server,
             category = AuditCategory.SERVICE,
             actionTitle = "Custom",
             command = "uptime",
             timeoutMs = 4321L,
         )
-        assertEquals(4321L, h.fake.executeRequests.single().timeoutMs)
+        assertEquals(4321L, receipt.singleCall().timeoutMs)
         h.controller.stop()
     }
 }

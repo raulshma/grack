@@ -400,17 +400,46 @@ class HomelabController(
         timeoutMs: Long? = DEFAULT_ACTION_TIMEOUT_MS,
         stdinText: String? = null,
         onStreamChunk: (suspend (String) -> Unit)? = null,
-    ): SshExecResult {
+    ): SshExecResult = executeAuditedOperation(
+        server, category, actionTitle, command, triggerSource, streaming, timeoutMs, stdinText, onStreamChunk,
+    ).exec
+
+    /**
+     * The deep audited-operation seam. It returns a typed [OperationReceipt] describing the
+     * command actually dispatched, the privilege mode, the **surface** (never the value) a
+     * credential used, the real outcome/duration and the ledger entry id. The legacy
+     * [executeAuditedAction] and every public adapter unwrap [OperationReceipt.exec], so
+     * feature modules keep their `SshExecResult` signatures.
+     */
+    suspend fun executeAuditedOperation(
+        server: Server,
+        category: AuditCategory,
+        actionTitle: String,
+        command: String,
+        triggerSource: TriggerSource = TriggerSource.UI,
+        streaming: Boolean = false,
+        timeoutMs: Long? = DEFAULT_ACTION_TIMEOUT_MS,
+        stdinText: String? = null,
+        onStreamChunk: (suspend (String) -> Unit)? = null,
+        privilegeMode: PrivilegeMode = PrivilegeMode.NOT_RESOLVED,
+    ): OperationReceipt {
         val started = currentTimeEpochMs()
         val jobId = repository.startJob(server.id, server.name, actionTitle, command, started)
+        val surface = credentialSurfaceOf(stdinText)
+        val calls = mutableListOf<OperationCall>()
         return try {
             val result = if (streaming) {
+                // Recorded at the dispatch point, before the transport can throw: even a
+                // TIMEOUT/FAILED receipt says exactly which command was sent.
+                calls += OperationCall(command, timeoutMs, surface)
                 sshClient.executeStreaming(server, latestServers, command, timeoutMs, stdinText) { chunk ->
                     repository.appendJobOutput(jobId, chunk, currentTimeEpochMs() - started)
                     onStreamChunk?.invoke(chunk)
                 }
             } else {
-                sshClient.execute(server, latestServers, command, timeoutMs ?: DEFAULT_ACTION_TIMEOUT_MS, stdinText)
+                val budget = timeoutMs ?: DEFAULT_ACTION_TIMEOUT_MS
+                calls += OperationCall(command, budget, surface)
+                sshClient.execute(server, latestServers, command, budget, stdinText)
             }
             val outcome = if (result.exitCode == 0) AuditOutcome.SUCCESS else AuditOutcome.FAILED
             repository.finishJob(
@@ -420,7 +449,7 @@ class HomelabController(
                 durationMs = result.durationMs,
                 outputTail = result.stdout.ifBlank { result.stderr },
             )
-            repository.recordAudit(
+            val audit = repository.recordAudit(
                 timestampEpochMs = currentTimeEpochMs(),
                 serverId = server.id,
                 serverNameSnapshot = server.name,
@@ -433,17 +462,22 @@ class HomelabController(
                 durationMs = result.durationMs,
                 outputSnippet = result.stdout.ifBlank { result.stderr },
             )
-            result
+            OperationReceipt(command, privilegeMode, surface, outcome, result, audit.id, calls)
         } catch (timeoutEx: TimeoutCancellationException) {
-            recordUnfinishedAction(server, category, actionTitle, command, triggerSource, jobId, started, AuditOutcome.TIMEOUT, timeoutEx.message)
-            SshExecResult(-1, "", "Timed out after ${timeoutMs}ms: ${timeoutEx.message ?: actionTitle}", currentTimeEpochMs() - started)
+            val auditId = recordUnfinishedAction(server, category, actionTitle, command, triggerSource, jobId, started, AuditOutcome.TIMEOUT, timeoutEx.message)
+            val elapsed = currentTimeEpochMs() - started
+            OperationReceipt(
+                command, privilegeMode, surface, AuditOutcome.TIMEOUT,
+                SshExecResult(-1, "", "Timed out after ${timeoutMs}ms: ${timeoutEx.message ?: actionTitle}", elapsed),
+                auditId, calls,
+            )
         } catch (cancelled: CancellationException) {
             recordUnfinishedAction(server, category, actionTitle, command, triggerSource, jobId, started, AuditOutcome.CANCELLED, cancelled.message)
             throw cancelled
         } catch (t: Throwable) {
             val elapsed = currentTimeEpochMs() - started
             repository.finishJob(jobId, JobPhase.FAILED, -1, elapsed, t.message)
-            repository.recordAudit(
+            val audit = repository.recordAudit(
                 timestampEpochMs = currentTimeEpochMs(),
                 serverId = server.id,
                 serverNameSnapshot = server.name,
@@ -456,7 +490,11 @@ class HomelabController(
                 durationMs = elapsed,
                 outputSnippet = t.message.orEmpty(),
             )
-            SshExecResult(-1, "", t.message ?: "Execution failed", elapsed)
+            OperationReceipt(
+                command, privilegeMode, surface, AuditOutcome.FAILED,
+                SshExecResult(-1, "", t.message ?: "Execution failed", elapsed),
+                audit.id, calls,
+            )
         }
     }
 
@@ -470,10 +508,10 @@ class HomelabController(
         startedEpochMs: Long,
         outcome: AuditOutcome,
         reason: String?,
-    ) {
+    ): String? {
         // NonCancellable: on a cancelled action the calling scope is already cancelled, and
         // without this the audit/job bookkeeping would itself be aborted by cancellation.
-        withContext(NonCancellable) {
+        return withContext(NonCancellable) {
             val elapsed = currentTimeEpochMs() - startedEpochMs
             val phase = when (outcome) {
                 AuditOutcome.TIMEOUT -> JobPhase.FAILED
@@ -493,7 +531,7 @@ class HomelabController(
                 exitCode = -1,
                 durationMs = elapsed,
                 outputSnippet = reason.orEmpty(),
-            )
+            ).id
         }
     }
 
@@ -505,7 +543,19 @@ class HomelabController(
         reason: String,
         triggerSource: TriggerSource = TriggerSource.UI,
     ) {
-        repository.recordAudit(
+        recordBlockedOperation(server, category, actionTitle, command, reason, triggerSource)
+    }
+
+    /** The receipt form of [recordBlockedAction]: still one honest BLOCKED entry, no dispatch. */
+    private suspend fun recordBlockedOperation(
+        server: Server?,
+        category: AuditCategory,
+        actionTitle: String,
+        command: String,
+        reason: String,
+        triggerSource: TriggerSource = TriggerSource.UI,
+    ): OperationReceipt {
+        val audit = repository.recordAudit(
             timestampEpochMs = currentTimeEpochMs(),
             serverId = server?.id,
             serverNameSnapshot = server?.name ?: "Cluster",
@@ -518,6 +568,7 @@ class HomelabController(
             durationMs = 0L,
             outputSnippet = reason,
         )
+        return OperationReceipt.refused(command, AuditOutcome.BLOCKED, reason, audit.id)
     }
 
     /**
@@ -549,17 +600,36 @@ class HomelabController(
         triggerSource: TriggerSource = TriggerSource.UI,
         timeoutMs: Long = DEFAULT_ACTION_TIMEOUT_MS,
         streaming: Boolean = false,
-    ): SshExecResult {
+    ): SshExecResult = executePrivilegedOperation(
+        server, command, category, actionTitle, vault, triggerSource, timeoutMs, streaming,
+    ).exec
+
+    /**
+     * The privileged form of [executeAuditedOperation]: the receipt reports the resolved
+     * command (sudo wrapping included), the chosen privilege mode and the credential surface —
+     * never the password. [executePrivileged] unwraps [OperationReceipt.exec].
+     */
+    suspend fun executePrivilegedOperation(
+        server: Server,
+        command: String,
+        category: AuditCategory,
+        actionTitle: String,
+        vault: SecureVault,
+        triggerSource: TriggerSource = TriggerSource.UI,
+        timeoutMs: Long = DEFAULT_ACTION_TIMEOUT_MS,
+        streaming: Boolean = false,
+    ): OperationReceipt {
         val resolved = resolvePrivilegedCommand(server, command, vault)
-        return executeAuditedAction(
-            server,
-            category,
-            actionTitle,
-            resolved.command,
-            triggerSource,
-            streaming,
-            timeoutMs,
+        return executeAuditedOperation(
+            server = server,
+            category = category,
+            actionTitle = actionTitle,
+            command = resolved.command,
+            triggerSource = triggerSource,
+            streaming = streaming,
+            timeoutMs = timeoutMs,
             stdinText = resolved.stdinText,
+            privilegeMode = resolved.mode,
         )
     }
 
@@ -577,7 +647,7 @@ class HomelabController(
      */
     private suspend fun resolvePrivilegedCommand(server: Server, command: String, vault: SecureVault): PrivilegedCommand =
         when (val mode = resolvePrivilegeMode(server, vault)) {
-            PrivilegeMode.ROOT -> PrivilegedCommand(command, null, mode)
+            PrivilegeMode.NOT_RESOLVED, PrivilegeMode.ROOT -> PrivilegedCommand(command, null, mode)
             PrivilegeMode.PASSWORDLESS_SUDO ->
                 PrivilegedCommand("sudo -n bash -c ${shellQuote(command)}", null, mode)
             PrivilegeMode.SUDO_WITH_CREDENTIAL -> {
@@ -642,10 +712,17 @@ class HomelabController(
     private fun unprivilegedFallbackCommand(command: String): String =
         "sudo -n bash -c ${shellQuote(command)} || bash -c ${shellQuote(command)}"
 
-    suspend fun fetchContainers(server: Server): List<ContainerInfo> {
+    suspend fun fetchContainers(server: Server): List<ContainerInfo> = fetchContainersImpl(server, null)
+
+    private suspend fun fetchContainersImpl(
+        server: Server,
+        collectCalls: MutableList<OperationCall>?,
+    ): List<ContainerInfo> {
         val usePodman = !server.capabilities.hasDocker && server.capabilities.hasPodman
         val runtime = if (usePodman) ContainerRuntime.PODMAN else ContainerRuntime.DOCKER
-        val res = sshClient.execute(server, latestServers, TelemetryProbes.dockerContainersScript(usePodman), 15_000L)
+        val script = TelemetryProbes.dockerContainersScript(usePodman)
+        collectCalls?.add(OperationCall(script, 15_000L, CredentialSurface.NONE))
+        val res = sshClient.execute(server, latestServers, script, 15_000L)
         if (res.exitCode != 0) throw SshCommandException(res)
         val containers = TelemetryParsers.parseContainers(res.stdout, runtime)
         runCatching { containerStateCache?.recordContainers(server.id, containers, currentTimeEpochMs()) }
@@ -654,49 +731,34 @@ class HomelabController(
     }
 
     /** The container engine binary to drive for [server]: podman only when docker is absent. */
-    fun containerRuntimeFor(server: Server): ContainerRuntime =
-        if (!server.capabilities.hasDocker && server.capabilities.hasPodman) {
-            ContainerRuntime.PODMAN
-        } else {
-            ContainerRuntime.DOCKER
-        }
+    fun containerRuntimeFor(server: Server): ContainerRuntime = CommandResolver.runtimeFor(server)
 
     suspend fun performContainerAction(
         server: Server,
         container: ContainerInfo,
         action: ContainerAction,
         triggerSource: TriggerSource = TriggerSource.UI,
-    ): SshExecResult {
-        val bin = if (container.runtime == ContainerRuntime.PODMAN) "podman" else "docker"
-        val cmd = when (action) {
-            ContainerAction.START -> "$bin start ${container.name}"
-            ContainerAction.STOP -> "$bin stop ${container.name}"
-            ContainerAction.RESTART -> "$bin restart ${container.name}"
-            ContainerAction.PAUSE -> "$bin pause ${container.name}"
-            ContainerAction.UNPAUSE -> "$bin unpause ${container.name}"
-            ContainerAction.KILL -> "$bin kill ${container.name}"
-            ContainerAction.REMOVE -> "$bin rm -f ${container.name}"
-            ContainerAction.PULL_RECREATE -> {
-                val dir = container.composeWorkingDir
-                val svc = container.composeService
-                if (!dir.isNullOrBlank() && !svc.isNullOrBlank()) {
-                    "cd '$dir' && $bin compose pull '$svc' && $bin compose up -d '$svc'"
-                } else {
-                    "$bin pull '${container.image}'"
-                }
-            }
-        }
-        val result = executeAuditedAction(
+    ): SshExecResult = performContainerActionOperation(server, container, action, triggerSource).exec
+
+    /** [performContainerAction] with its typed receipt: the command came from [CommandResolver]. */
+    suspend fun performContainerActionOperation(
+        server: Server,
+        container: ContainerInfo,
+        action: ContainerAction,
+        triggerSource: TriggerSource = TriggerSource.UI,
+    ): OperationReceipt {
+        val resolved = CommandResolver.resolve(server, OperationIntent.Container(container, action))
+        val receipt = executeAuditedOperation(
             server = server,
-            category = AuditCategory.CONTAINER,
-            actionTitle = "Container ${action.label}: ${container.name}",
-            command = cmd,
+            category = resolved.category,
+            actionTitle = resolved.title,
+            command = resolved.command,
             triggerSource = triggerSource,
             streaming = true,
             timeoutMs = CONTAINER_ACTION_TIMEOUT_MS,
         )
         pollServerOnce(server)
-        return result
+        return receipt
     }
 
     /**
@@ -719,42 +781,39 @@ class HomelabController(
         triggerSource: TriggerSource = TriggerSource.UI,
         timeoutMs: Long? = null,
         configFiles: String? = null,
-    ): SshExecResult {
-        // Compose binary follows the node's detected runtime instead of a hardcoded docker.
-        val composeBin = containerRuntimeFor(server).binaryName
-        val fileArgs = configFiles
-            ?.split(',')
-            .orEmpty()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .joinToString(" ") { "-f ${shellQuote(it)}" }
-        val cdPrefix = if (!workingDir.isNullOrBlank()) "cd '$workingDir' && " else ""
-        val composeBase = buildString {
-            append(composeBin)
-            append(" compose")
-            if (workingDir.isNullOrBlank()) append(" -p '").append(projectName).append("'")
-            if (fileArgs.isNotEmpty()) append(" ").append(fileArgs)
-        }
+    ): SshExecResult = performComposeStackActionOperation(
+        server, projectName, workingDir, verb, triggerSource, timeoutMs, configFiles,
+    ).exec
+
+    /** [performComposeStackAction] with its typed receipt (one resolved command, one call). */
+    suspend fun performComposeStackActionOperation(
+        server: Server,
+        projectName: String,
+        workingDir: String?,
+        verb: String,
+        triggerSource: TriggerSource = TriggerSource.UI,
+        timeoutMs: Long? = null,
+        configFiles: String? = null,
+    ): OperationReceipt {
+        val resolved = CommandResolver.resolve(
+            server,
+            OperationIntent.Compose(projectName, workingDir, configFiles, verb),
+        )
         val isUpdateVerb = verb.trim().equals("update", ignoreCase = true)
-        val cmd = if (isUpdateVerb) {
-            "$cdPrefix${composeBase} pull && ${composeBase} up -d"
-        } else {
-            "$cdPrefix${composeBase} $verb"
-        }
         val isStackUpdate = isUpdateVerb ||
             verb.trim().startsWith("pull") ||
             verb.trim().startsWith("up")
-        val result = executeAuditedAction(
+        val receipt = executeAuditedOperation(
             server = server,
-            category = AuditCategory.CONTAINER,
-            actionTitle = "Compose $verb: $projectName",
-            command = cmd,
+            category = resolved.category,
+            actionTitle = resolved.title,
+            command = resolved.command,
             triggerSource = triggerSource,
             streaming = true,
             timeoutMs = timeoutMs ?: if (isStackUpdate) COMPOSE_UPDATE_TIMEOUT_MS else COMPOSE_ACTION_TIMEOUT_MS,
         )
         pollServerOnce(server)
-        return result
+        return receipt
     }
 
     /** Fetches container logs via the container's own runtime binary, not a hardcoded docker. */
@@ -776,9 +835,17 @@ class HomelabController(
         container: ContainerInfo,
         tail: Int = FOLLOW_LOGS_TAIL,
         onChunk: suspend (String) -> Unit,
-    ): SshExecResult {
+    ): SshExecResult = followContainerLogsOperation(server, container, tail, onChunk).exec
+
+    /** [followContainerLogs] with its typed receipt; the null budget of a follow is preserved. */
+    suspend fun followContainerLogsOperation(
+        server: Server,
+        container: ContainerInfo,
+        tail: Int = FOLLOW_LOGS_TAIL,
+        onChunk: suspend (String) -> Unit,
+    ): OperationReceipt {
         val cmd = "${container.runtime.binaryName} logs -f --tail $tail --timestamps '${container.name}' 2>&1"
-        return executeAuditedAction(
+        return executeAuditedOperation(
             server = server,
             category = AuditCategory.CONTAINER,
             actionTitle = "Follow logs: ${container.name}",
@@ -790,9 +857,16 @@ class HomelabController(
     }
 
     /** Lists the node's images via the runtime detected for [server] (docker unless podman-only). */
-    suspend fun fetchImages(server: Server): List<ContainerImageInfo> {
+    suspend fun fetchImages(server: Server): List<ContainerImageInfo> = fetchImagesImpl(server, null)
+
+    private suspend fun fetchImagesImpl(
+        server: Server,
+        collectCalls: MutableList<OperationCall>?,
+    ): List<ContainerImageInfo> {
         val usePodman = !server.capabilities.hasDocker && server.capabilities.hasPodman
-        val res = sshClient.execute(server, latestServers, TelemetryProbes.dockerImagesScript(usePodman), 15_000L)
+        val script = TelemetryProbes.dockerImagesScript(usePodman)
+        collectCalls?.add(OperationCall(script, 15_000L, CredentialSurface.NONE))
+        val res = sshClient.execute(server, latestServers, script, 15_000L)
         if (res.exitCode != 0) throw SshCommandException(res)
         return TelemetryParsers.parseImages(res.stdout)
     }
@@ -810,19 +884,12 @@ class HomelabController(
         var timedOut = false
         /** Commands the transport received, for the scan's single audit entry. */
         val commands = mutableListOf<String>()
+        /** The same dispatches as typed call records, with budgets and credential surfaces, in order. */
+        val calls = mutableListOf<OperationCall>()
+        /** The privilege path the scan resolved; reported on its receipt. */
+        var privilegeMode: PrivilegeMode = PrivilegeMode.NOT_RESOLVED
         /** Whether the container registry pass ran, for the audit snippet. */
         var hadDocker = false
-    }
-
-    /**
-     * The OS half of a node scan on its own. For tests only: it refreshes the package index
-     * on the node without writing a ledger entry — [scanNodeUpdates] is the entry point
-     * production code uses, and the one that audits.
-     */
-    internal suspend fun scanOsUpdates(server: Server, vault: SecureVault): OsUpdateSection {
-        val run = OsScanRun(distroFamilyForDistroId(server.capabilities.distroId))
-        runOsScan(server, vault, run)
-        return run.section
     }
 
     /**
@@ -882,10 +949,12 @@ class HomelabController(
             )
         }
         val resolved = resolvePrivilegedCommand(server, command, vault)
+        run.privilegeMode = resolved.mode
         if (resolved.mode == PrivilegeMode.UNPRIVILEGED_FALLBACK) {
             return IndexRefreshResult(refreshed = false, reason = noPrivilegePathReason(server))
         }
         run.commands += resolved.command
+        run.calls += OperationCall(resolved.command, INDEX_REFRESH_TIMEOUT_MS, credentialSurfaceOf(resolved.stdinText))
         return try {
             val res = sshClient.execute(server, latestServers, resolved.command, INDEX_REFRESH_TIMEOUT_MS, resolved.stdinText)
             if (res.exitCode == 0) {
@@ -918,6 +987,7 @@ class HomelabController(
 
     private suspend fun listUpgradable(server: Server, family: DistroFamily, run: OsScanRun): OsUpdateSection {
         run.commands += UpdateProbes.indexListSummary(family)
+        run.calls += OperationCall(UpdateProbes.updateListScript(server.capabilities), OS_UPDATE_SCAN_TIMEOUT_MS, CredentialSurface.NONE)
         return try {
             val res = sshClient.execute(server, latestServers, UpdateProbes.updateListScript(server.capabilities), OS_UPDATE_SCAN_TIMEOUT_MS)
             if (res.exitCode != 0 || !res.stdout.contains("===OSUPD===")) {
@@ -937,6 +1007,7 @@ class HomelabController(
     }
 
     private fun privilegePathLabel(mode: PrivilegeMode): String = when (mode) {
+        PrivilegeMode.NOT_RESOLVED -> "no privilege path was needed"
         PrivilegeMode.ROOT -> "root login"
         PrivilegeMode.PASSWORDLESS_SUDO -> "passwordless sudo"
         PrivilegeMode.SUDO_WITH_CREDENTIAL -> "stored sudo password"
@@ -967,7 +1038,19 @@ class HomelabController(
         vault: SecureVault,
         triggerSource: TriggerSource = TriggerSource.UI,
         onOsScanned: (suspend (NodeUpdateReport) -> Unit)? = null,
-    ): NodeUpdateReport {
+    ): NodeUpdateReport = scanNodeUpdatesOperation(server, vault, triggerSource, onOsScanned).report
+
+    /**
+     * [scanNodeUpdates] with the typed receipt of every command it dispatched. The single
+     * ledger entry's id and real duration are on the receipt; the report stays the return
+     * value of the legacy method so external callers keep compiling unchanged.
+     */
+    suspend fun scanNodeUpdatesOperation(
+        server: Server,
+        vault: SecureVault,
+        triggerSource: TriggerSource = TriggerSource.UI,
+        onOsScanned: (suspend (NodeUpdateReport) -> Unit)? = null,
+    ): NodeUpdateOperationResult {
         val started = currentTimeEpochMs()
         val run = OsScanRun(distroFamilyForDistroId(server.capabilities.distroId))
         val report = try {
@@ -979,10 +1062,28 @@ class HomelabController(
             }
             throw cancelled
         }
-        withContext(NonCancellable) {
-            recordScanAudit(server, run, triggerSource, report, currentTimeEpochMs() - started)
+        val durationMs = currentTimeEpochMs() - started
+        val auditId = withContext(NonCancellable) {
+            recordScanAudit(server, run, triggerSource, report, durationMs)
         }
-        return report
+        val outcome = scanOutcome(run, report)
+        return NodeUpdateOperationResult(
+            report = report,
+            receipt = OperationReceipt(
+                command = run.calls.joinToString("; ") { it.command }.ifBlank { "(no command was sent)" },
+                privilegeMode = run.privilegeMode,
+                credentialSurface = run.calls.firstOrNull { it.deliversCredential }?.stdinTextSurface ?: CredentialSurface.NONE,
+                outcome = outcome,
+                exec = SshExecResult(
+                    if (outcome == AuditOutcome.SUCCESS) 0 else -1,
+                    "",
+                    "",
+                    durationMs,
+                ),
+                auditId = auditId,
+                calls = run.calls.toList(),
+            ),
+        )
     }
 
     /** Both halves of [scanNodeUpdates] in order; throws only on caller cancellation. */
@@ -1006,7 +1107,7 @@ class HomelabController(
         onOsScanned?.invoke(partial)
 
         run.hadDocker = server.capabilities.hasDocker
-        val containerScan = if (run.hadDocker) containerPass(server, partial, run) else null
+        val containerScan = if (run.hadDocker) containerPass(server, partial, run, run.calls) else null
         val report = partial.copy(
             containers = containerScan?.entries.orEmpty(),
             containerScanDetail = containerScan?.let { containerScanDetail(it, partial.containers.isNotEmpty()) }.orEmpty(),
@@ -1030,9 +1131,14 @@ class HomelabController(
      * result that keeps the previous verdicts and says why they are not fresh. Caller
      * cancellation propagates.
      */
-    private suspend fun containerPass(server: Server, partial: NodeUpdateReport, run: OsScanRun): ContainerUpdateScanResult {
+    private suspend fun containerPass(
+        server: Server,
+        partial: NodeUpdateReport,
+        run: OsScanRun,
+        collectCalls: MutableList<OperationCall>,
+    ): ContainerUpdateScanResult {
         val result = try {
-            scanContainerUpdates(server)
+            scanContainerUpdatesImpl(server, collectCalls)
         } catch (timeout: TimeoutCancellationException) {
             // The container listing itself ran out of its budget.
             run.timedOut = true
@@ -1073,16 +1179,9 @@ class HomelabController(
         triggerSource: TriggerSource,
         report: NodeUpdateReport?,
         durationMs: Long,
-    ) {
-        val os = report?.os ?: run.section
-        val outcome = when {
-            report == null -> AuditOutcome.CANCELLED
-            run.timedOut -> AuditOutcome.TIMEOUT
-            run.refresh.blocked -> AuditOutcome.BLOCKED
-            os.status == OsScanStatus.FAILED || os.status == OsScanStatus.STALE -> AuditOutcome.FAILED
-            else -> AuditOutcome.SUCCESS
-        }
-        repository.recordAudit(
+    ): String? {
+        val outcome = scanOutcome(run, report)
+        return repository.recordAudit(
             timestampEpochMs = currentTimeEpochMs(),
             serverId = server.id,
             serverNameSnapshot = server.name,
@@ -1094,7 +1193,19 @@ class HomelabController(
             exitCode = if (outcome == AuditOutcome.SUCCESS) 0 else -1,
             durationMs = durationMs,
             outputSnippet = scanAuditSnippet(run, report),
-        )
+        ).id
+    }
+
+    /** The scan's single honest outcome, shared by its ledger entry and its receipt. */
+    private fun scanOutcome(run: OsScanRun, report: NodeUpdateReport?): AuditOutcome {
+        val os = report?.os ?: run.section
+        return when {
+            report == null -> AuditOutcome.CANCELLED
+            run.timedOut -> AuditOutcome.TIMEOUT
+            run.refresh.blocked -> AuditOutcome.BLOCKED
+            os.status == OsScanStatus.FAILED || os.status == OsScanStatus.STALE -> AuditOutcome.FAILED
+            else -> AuditOutcome.SUCCESS
+        }
     }
 
     private fun scanAuditSnippet(run: OsScanRun, report: NodeUpdateReport?): String {
@@ -1152,8 +1263,45 @@ class HomelabController(
      * Sequential per-image probes took well over a minute on a node with ~20 images, and
      * "Scan now" looked like it did nothing.
      */
-    suspend fun scanContainerUpdates(server: Server): ContainerUpdateScanResult {
-        val containers = fetchContainers(server)
+    suspend fun scanContainerUpdates(server: Server): ContainerUpdateScanResult =
+        scanContainerUpdatesImpl(server, null)
+
+    /**
+     * [scanContainerUpdates] with the ordered call records (ps, images, registry batches) on
+     * a typed receipt. This read path writes no ledger entry of its own — the enclosing
+     * [scanNodeUpdatesOperation] owns the one audit entry for a full node scan.
+     */
+    suspend fun scanContainerUpdatesOperation(server: Server): ContainerUpdateOperationResult {
+        val calls = mutableListOf<OperationCall>()
+        val started = currentTimeEpochMs()
+        val result = scanContainerUpdatesImpl(server, calls)
+        val outcome = when {
+            result.timedOut -> AuditOutcome.TIMEOUT
+            result.detail != null -> AuditOutcome.FAILED
+            else -> AuditOutcome.SUCCESS
+        }
+        return ContainerUpdateOperationResult(
+            result = result,
+            receipt = OperationReceipt(
+                command = calls.joinToString("; ") { it.command }.ifBlank { "(no command was sent)" },
+                privilegeMode = PrivilegeMode.NOT_RESOLVED,
+                credentialSurface = CredentialSurface.NONE,
+                outcome = outcome,
+                exec = SshExecResult(
+                    if (outcome == AuditOutcome.SUCCESS) 0 else -1,
+                    "", "", currentTimeEpochMs() - started,
+                ),
+                auditId = null,
+                calls = calls.toList(),
+            ),
+        )
+    }
+
+    private suspend fun scanContainerUpdatesImpl(
+        server: Server,
+        collectCalls: MutableList<OperationCall>?,
+    ): ContainerUpdateScanResult {
+        val containers = fetchContainersImpl(server, collectCalls)
         if (containers.isEmpty()) return ContainerUpdateScanResult(emptyList(), containers)
         if (containerRuntimeFor(server) == ContainerRuntime.PODMAN) {
             // Podman: registry digest comparison is not stable (per-arch manifests, no index
@@ -1165,7 +1313,7 @@ class HomelabController(
             )
         }
         val bin = ContainerRuntime.DOCKER.binaryName
-        val images = runCatching { fetchImagesForUpdateScan(server) }
+        val images = runCatching { fetchImagesForUpdateScan(server, collectCalls) }
             .onFailure { Logger.w(it) { "Image listing failed during update scan" } }
             .getOrDefault(emptyList())
         val imageByRef = images.associateBy { normalizedImageRef(it.repository, it.tag) }
@@ -1194,7 +1342,9 @@ class HomelabController(
                 server,
                 UpdateProbes.containerDigestBatchScript(bin, refsToProbe),
                 registryBatchTimeoutMs(refsToProbe.size),
-            ) { reason, timedOut -> batchFailed(reason, timedOut) }
+                { reason, timedOut -> batchFailed(reason, timedOut) },
+                collectCalls,
+            )
         }
         val driver = UpdateParsers.parseStoreDriver(buildxOutput)
         val buildxAvailable = UpdateParsers.parseBuildxAvailable(buildxOutput)
@@ -1215,7 +1365,9 @@ class HomelabController(
                 server,
                 UpdateProbes.containerManifestBatchScript(bin, fallbackRefs),
                 registryBatchTimeoutMs(fallbackRefs.size),
-            ) { reason, timedOut -> batchFailed(reason, timedOut) }
+                { reason, timedOut -> batchFailed(reason, timedOut) },
+                collectCalls,
+            )
         }
         val fallbackProbes = UpdateParsers.parseContainerManifestBatch(fallbackOutput, fallbackRefs, driver)
         val probes = buildxProbes.mapValues { (ref, probe) ->
@@ -1284,8 +1436,13 @@ class HomelabController(
     }
 
     /** Full image ids for the update scan ([UpdateProbes.updateScanImagesScript]); parsed like the Images tab's listing. */
-    private suspend fun fetchImagesForUpdateScan(server: Server): List<ContainerImageInfo> {
-        val res = sshClient.execute(server, latestServers, UpdateProbes.updateScanImagesScript(ContainerRuntime.DOCKER.binaryName), 15_000L)
+    private suspend fun fetchImagesForUpdateScan(
+        server: Server,
+        collectCalls: MutableList<OperationCall>? = null,
+    ): List<ContainerImageInfo> {
+        val script = UpdateProbes.updateScanImagesScript(ContainerRuntime.DOCKER.binaryName)
+        collectCalls?.add(OperationCall(script, 15_000L, CredentialSurface.NONE))
+        val res = sshClient.execute(server, latestServers, script, 15_000L)
         if (res.exitCode != 0) throw SshCommandException(res)
         return TelemetryParsers.parseImages(res.stdout)
     }
@@ -1313,7 +1470,9 @@ class HomelabController(
         script: String,
         timeoutMs: Long,
         onFailure: (reason: String, timedOut: Boolean) -> Unit,
+        collectCalls: MutableList<OperationCall>? = null,
     ): String? = try {
+        collectCalls?.add(OperationCall(script, timeoutMs, CredentialSurface.NONE))
         sshClient.execute(server, latestServers, script, timeoutMs).stdout
     } catch (timeout: TimeoutCancellationException) {
         onFailure("registry probes timed out after ${timeoutMs / 1000}s", true)
@@ -1350,32 +1509,43 @@ class HomelabController(
         vault: SecureVault,
         triggerSource: TriggerSource = TriggerSource.UI,
     ): OsApplyResult {
+        val result = applyOsUpdatesOperation(server, vault, triggerSource)
+        return OsApplyResult(result.receipt.exec, result.rebootRecommended, result.family)
+    }
+
+    /** [applyOsUpdates] with the typed receipt of the privileged apply command. */
+    suspend fun applyOsUpdatesOperation(
+        server: Server,
+        vault: SecureVault,
+        triggerSource: TriggerSource = TriggerSource.UI,
+    ): OsApplyOperationResult {
         val family = distroFamilyForDistroId(server.capabilities.distroId)
-        val command = UpdateProbes.osUpdateApplyCommand(family)
-        if (command.isBlank()) {
-            recordBlockedAction(
+        val resolved = CommandResolver.resolve(server, OperationIntent.ApplyOsUpdates)
+        if (resolved.command.isBlank()) {
+            val reason = "Unsupported distro '${server.capabilities.distroId}' for OS updates"
+            val receipt = recordBlockedOperation(
                 server = server,
-                category = AuditCategory.SYSTEM,
-                actionTitle = "Apply OS updates",
+                category = resolved.category,
+                actionTitle = resolved.title,
                 command = "",
-                reason = "Unsupported distro '${server.capabilities.distroId}' for OS updates",
+                reason = reason,
                 triggerSource = triggerSource,
             )
-            return OsApplyResult(SshExecResult(-1, "", "Unsupported distro for OS updates", 0), false, family)
+            return OsApplyOperationResult(receipt, false, family)
         }
         return withUpdateApplyLock(server.id) {
-            val exec = executePrivileged(
+            val receipt = executePrivilegedOperation(
                 server = server,
-                command = command,
-                category = AuditCategory.SYSTEM,
-                actionTitle = "Apply OS updates",
+                command = resolved.command,
+                category = resolved.category,
+                actionTitle = resolved.title,
                 vault = vault,
                 triggerSource = triggerSource,
                 timeoutMs = OS_APPLY_TIMEOUT_MS,
                 streaming = true,
             )
-            val rebootRecommended = if (exec.exitCode == 0) probeRebootRecommended(server) else false
-            OsApplyResult(exec, rebootRecommended, family)
+            val rebootRecommended = if (receipt.exitCode == 0) probeRebootRecommended(server) else false
+            OsApplyOperationResult(receipt, rebootRecommended, family)
         }
     }
 
@@ -1409,8 +1579,17 @@ class HomelabController(
         workingDir: String?,
         configFiles: String?,
         triggerSource: TriggerSource = TriggerSource.UI,
-    ): SshExecResult = withUpdateApplyLock(server.id) {
-        performComposeStackAction(
+    ): SshExecResult = applyStackUpdateOperation(server, projectName, workingDir, configFiles, triggerSource).exec
+
+    /** [applyStackUpdate] with its typed receipt, under the same per-server apply mutex. */
+    suspend fun applyStackUpdateOperation(
+        server: Server,
+        projectName: String,
+        workingDir: String?,
+        configFiles: String?,
+        triggerSource: TriggerSource = TriggerSource.UI,
+    ): OperationReceipt = withUpdateApplyLock(server.id) {
+        performComposeStackActionOperation(
             server = server,
             projectName = projectName,
             workingDir = workingDir,
@@ -1429,8 +1608,15 @@ class HomelabController(
         server: Server,
         container: ContainerInfo,
         triggerSource: TriggerSource = TriggerSource.UI,
-    ): SshExecResult = withUpdateApplyLock(server.id) {
-        performContainerAction(server, container, ContainerAction.PULL_RECREATE, triggerSource)
+    ): SshExecResult = applyContainerPullOperation(server, container, triggerSource).exec
+
+    /** [applyContainerPull] with its typed receipt, under the same per-server apply mutex. */
+    suspend fun applyContainerPullOperation(
+        server: Server,
+        container: ContainerInfo,
+        triggerSource: TriggerSource = TriggerSource.UI,
+    ): OperationReceipt = withUpdateApplyLock(server.id) {
+        performContainerActionOperation(server, container, ContainerAction.PULL_RECREATE, triggerSource)
     }
 
     /**
@@ -1477,9 +1663,16 @@ class HomelabController(
         server: Server,
         image: ContainerImageInfo,
         triggerSource: TriggerSource = TriggerSource.UI,
-    ): SshExecResult {
+    ): SshExecResult = performImageRemoveOperation(server, image, triggerSource).exec
+
+    /** [performImageRemove] with its typed receipt. */
+    suspend fun performImageRemoveOperation(
+        server: Server,
+        image: ContainerImageInfo,
+        triggerSource: TriggerSource = TriggerSource.UI,
+    ): OperationReceipt {
         val bin = containerRuntimeFor(server).binaryName
-        return executeAuditedAction(
+        return executeAuditedOperation(
             server = server,
             category = AuditCategory.CONTAINER,
             actionTitle = "Remove image: ${image.repoTag}",
@@ -1492,9 +1685,15 @@ class HomelabController(
     suspend fun performDanglingImagePrune(
         server: Server,
         triggerSource: TriggerSource = TriggerSource.UI,
-    ): SshExecResult {
+    ): SshExecResult = performDanglingImagePruneOperation(server, triggerSource).exec
+
+    /** [performDanglingImagePrune] with its typed receipt. */
+    suspend fun performDanglingImagePruneOperation(
+        server: Server,
+        triggerSource: TriggerSource = TriggerSource.UI,
+    ): OperationReceipt {
         val bin = containerRuntimeFor(server).binaryName
-        return executeAuditedAction(
+        return executeAuditedOperation(
             server = server,
             category = AuditCategory.CONTAINER,
             actionTitle = "Prune dangling images",
@@ -1519,15 +1718,21 @@ class HomelabController(
         unitName: String,
         verb: String,
         vault: SecureVault,
-    ): SshExecResult {
-        return executePrivileged(
-            server = server,
-            command = "systemctl $verb ${shellQuote(unitName)}",
-            category = AuditCategory.SERVICE,
-            actionTitle = "Service $verb: $unitName",
-            vault = vault,
-        )
-    }
+    ): SshExecResult = performSystemdActionOperation(server, unitName, verb, vault).exec
+
+    /** [performSystemdAction] with its typed receipt. */
+    suspend fun performSystemdActionOperation(
+        server: Server,
+        unitName: String,
+        verb: String,
+        vault: SecureVault,
+    ): OperationReceipt = executePrivilegedOperation(
+        server = server,
+        command = "systemctl $verb ${shellQuote(unitName)}",
+        category = AuditCategory.SERVICE,
+        actionTitle = "Service $verb: $unitName",
+        vault = vault,
+    )
 
     suspend fun fetchProcesses(server: Server): List<ProcessInfo> {
         val res = sshClient.execute(server, latestServers, TelemetryProbes.processesScript(), 10_000L)
@@ -1541,15 +1746,21 @@ class HomelabController(
         process: ProcessInfo,
         signal: ProcessSignal,
         vault: SecureVault,
-    ): SshExecResult {
-        return executePrivileged(
-            server = server,
-            command = "kill -${signal.code} ${process.pid}",
-            category = AuditCategory.PROCESS,
-            actionTitle = "Signal ${signal.signalName} PID ${process.pid}",
-            vault = vault,
-        )
-    }
+    ): SshExecResult = sendProcessSignalOperation(server, process, signal, vault).exec
+
+    /** [sendProcessSignal] with its typed receipt. */
+    suspend fun sendProcessSignalOperation(
+        server: Server,
+        process: ProcessInfo,
+        signal: ProcessSignal,
+        vault: SecureVault,
+    ): OperationReceipt = executePrivilegedOperation(
+        server = server,
+        command = "kill -${signal.code} ${process.pid}",
+        category = AuditCategory.PROCESS,
+        actionTitle = "Signal ${signal.signalName} PID ${process.pid}",
+        vault = vault,
+    )
 
     suspend fun fetchNetworkDetails(server: Server): Pair<List<NetworkInterfaceInfo>, List<NetworkPortInfo>> {
         val res = sshClient.execute(server, latestServers, TelemetryProbes.networkDetailScript(), 10_000L)
@@ -2109,9 +2320,13 @@ class HomelabController(
     }
 
     /** Reboot / shutdown, routed through [executePrivileged] so stored sudo credentials work. */
-    suspend fun rebootOrShutdown(server: Server, reboot: Boolean, vault: SecureVault): SshExecResult {
+    suspend fun rebootOrShutdown(server: Server, reboot: Boolean, vault: SecureVault): SshExecResult =
+        rebootOrShutdownOperation(server, reboot, vault).exec
+
+    /** [rebootOrShutdown] with its typed receipt. */
+    suspend fun rebootOrShutdownOperation(server: Server, reboot: Boolean, vault: SecureVault): OperationReceipt {
         val command = if (reboot) "reboot" else "shutdown -h now"
-        return executePrivileged(
+        return executePrivilegedOperation(
             server = server,
             command = command,
             category = AuditCategory.POWER,

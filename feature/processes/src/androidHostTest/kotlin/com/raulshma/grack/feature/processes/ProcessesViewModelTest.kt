@@ -32,6 +32,8 @@ import com.raulshma.grack.core.ssh.SshShellSession
 import com.raulshma.grack.core.ssh.TelemetryParsers
 import com.raulshma.grack.core.ssh.TransferSink
 import com.raulshma.grack.core.ssh.TransferSource
+import com.raulshma.grack.feature.actiongate.OperationOutcome
+import com.raulshma.grack.feature.actiongate.toOperationFeedback
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers

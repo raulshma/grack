@@ -4,7 +4,6 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.raulshma.grack.core.database.GlassrackRepository
 import com.raulshma.grack.core.model.AuditCategory
-import com.raulshma.grack.core.model.ConfirmationLevel
 import com.raulshma.grack.core.model.CronEntry
 import com.raulshma.grack.core.model.ProcessInfo
 import com.raulshma.grack.core.model.ProcessSignal
@@ -12,37 +11,32 @@ import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.model.SystemdUnit
 import com.raulshma.grack.core.model.UserPreferences
 import com.raulshma.grack.core.model.isDestructiveServiceVerb
-import com.raulshma.grack.core.model.requiresConfirmation
 import com.raulshma.grack.core.security.BiometricGate
 import com.raulshma.grack.core.security.SecureVault
+import com.raulshma.grack.feature.actiongate.ActionGate
+import com.raulshma.grack.feature.actiongate.GateEffect
+import com.raulshma.grack.feature.actiongate.OperationFeedback
+import com.raulshma.grack.feature.actiongate.OperationOutcome
+import com.raulshma.grack.feature.actiongate.PendingActionConfirmation
+import com.raulshma.grack.feature.actiongate.cancelledOperationFeedback
+import com.raulshma.grack.feature.actiongate.toOperationFeedback
+import com.raulshma.grack.feature.actiongate.withRefreshFailure
 import com.raulshma.grack.core.ssh.HomelabController
 import com.raulshma.grack.core.ssh.UpdateParsers
 import com.raulshma.grack.core.ssh.shellQuote
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 enum class ProcessSort { CPU, MEMORY, PID, COMMAND }
-
-data class PendingActionConfirmation(
-    val server: Server,
-    val category: AuditCategory,
-    val actionTitle: String,
-    val command: String,
-    val dialogTitle: String,
-    val dialogDescription: String,
-    internal val execute: suspend () -> Unit,
-)
 
 data class ProcessesUiState(
     val isLoading: Boolean = false,
@@ -60,16 +54,11 @@ data class ProcessesUiState(
     val feedback: OperationFeedback? = null,
 )
 
-private interface ProcessBiometrics {
-    fun canAuthenticate(): Boolean
-    suspend fun authenticate(title: String, subtitle: String): Boolean
-}
-
 class ProcessesViewModel private constructor(
     private val controller: HomelabController,
     private val repository: GlassrackRepository,
     private val vault: SecureVault,
-    private val biometrics: ProcessBiometrics,
+    private val biometrics: ActionGate.BiometricAdapter,
 ) : ViewModel() {
 
     constructor(
@@ -77,7 +66,7 @@ class ProcessesViewModel private constructor(
         repository: GlassrackRepository,
         biometricGate: BiometricGate,
         vault: SecureVault,
-    ) : this(controller, repository, vault, object : ProcessBiometrics {
+    ) : this(controller, repository, vault, object : ActionGate.BiometricAdapter {
         override fun canAuthenticate(): Boolean = biometricGate.canAuthenticate()
         override suspend fun authenticate(title: String, subtitle: String): Boolean =
             biometricGate.authenticate(title, subtitle)
@@ -89,7 +78,7 @@ class ProcessesViewModel private constructor(
         vault: SecureVault,
         canAuthenticate: () -> Boolean,
         authenticate: suspend (String, String) -> Boolean,
-    ) : this(controller, repository, vault, object : ProcessBiometrics {
+    ) : this(controller, repository, vault, object : ActionGate.BiometricAdapter {
         override fun canAuthenticate(): Boolean = canAuthenticate()
         override suspend fun authenticate(title: String, subtitle: String): Boolean =
             authenticate(title, subtitle)
@@ -102,7 +91,22 @@ class ProcessesViewModel private constructor(
     val uiState: StateFlow<ProcessesUiState> = _uiState.asStateFlow()
 
     private var journalJob: Job? = null
-    private var biometricJob: Job? = null
+
+    private val gate = ActionGate(
+        scope = viewModelScope,
+        preferences = { preferences.value },
+        biometrics = biometrics,
+        onEffect = ::applyGateEffect,
+        recordRefusal = { request, reason ->
+            controller.recordBlockedAction(
+                server = request.server,
+                category = request.category,
+                actionTitle = "Blocked ${request.actionTitle}",
+                command = request.command,
+                reason = reason,
+            )
+        },
+    )
 
     fun loadProcesses(server: Server) {
         viewModelScope.launch {
@@ -170,7 +174,7 @@ class ProcessesViewModel private constructor(
     fun setSort(sort: ProcessSort) = _uiState.update { it.copy(sort = sort) }
 
     fun requestSignal(server: Server, proc: ProcessInfo, signal: ProcessSignal) {
-        requestConfirmation(
+        gate.submit(
             PendingActionConfirmation(
                 server = server,
                 category = AuditCategory.PROCESS,
@@ -185,7 +189,7 @@ class ProcessesViewModel private constructor(
     }
 
     fun performServiceVerb(server: Server, unit: SystemdUnit, verb: String) {
-        requestConfirmation(
+        gate.submit(
             PendingActionConfirmation(
                 server = server,
                 category = AuditCategory.SERVICE,
@@ -200,131 +204,51 @@ class ProcessesViewModel private constructor(
         )
     }
 
-    fun confirmPendingConfirmation() {
-        val pending = _uiState.getAndUpdate { state ->
-            if (state.pendingConfirmation == null) state else state.copy(pendingConfirmation = null)
-        }.pendingConfirmation ?: return
-        executeConfirmed(pending)
-    }
+    fun confirmPendingConfirmation() = gate.confirm()
 
-    fun dismissPendingConfirmation() {
-        val pending = _uiState.getAndUpdate { state ->
-            if (state.pendingConfirmation == null) state else state.copy(
-                pendingConfirmation = null,
-                feedback = cancelledOperationFeedback("confirmation for ${state.pendingConfirmation.actionTitle}"),
-            )
-        }.pendingConfirmation ?: return
-        recordPendingBlocked(pending, "Destructive confirmation dismissed")
-    }
+    fun dismissPendingConfirmation() = gate.dismiss()
 
-    fun cancelPendingActions() {
-        val pending = _uiState.getAndUpdate { state ->
-            if (state.pendingConfirmation == null) state else state.copy(
-                pendingConfirmation = null,
-                feedback = cancelledOperationFeedback("confirmation for ${state.pendingConfirmation.actionTitle}"),
-            )
-        }.pendingConfirmation
-        pending?.let { recordPendingBlocked(it, "Confirmation screen closed before approval") }
-        biometricJob?.takeIf { it.isActive }?.cancel()
-    }
+    /** Called when the pane leaves composition so a visible confirmation is not left silently pending. */
+    fun cancelPendingActions() = gate.cancel()
 
-    private fun requestConfirmation(request: PendingActionConfirmation, destructive: Boolean) {
-        val prefs = preferences.value
-        if (prefs.safeReadOnlyMode) {
-            blockConfirmation(request, "Safe Read-Only Mode is active")
-            return
-        }
-        if (_uiState.value.pendingConfirmation != null || biometricJob?.isActive == true) return
-        if (!requiresConfirmation(actionIsDestructive = destructive, prefs = prefs)) {
-            executeConfirmed(request)
-            return
-        }
-        if (prefs.destructiveConfirmation == ConfirmationLevel.BIOMETRIC) {
-            authenticateConfirmation(request)
-        } else {
-            _uiState.update { it.copy(pendingConfirmation = request) }
-        }
-    }
-
-    private fun authenticateConfirmation(request: PendingActionConfirmation) {
-        val available = try {
-            biometrics.canAuthenticate()
-        } catch (_: Throwable) {
-            false
-        }
-        if (!available) {
-            blockConfirmation(request, "Biometric confirmation is unavailable on this device")
-            return
-        }
-        _uiState.update { it.copy(isAuthenticating = true, feedback = null) }
-        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
-            val currentJob = coroutineContext[Job]
-            try {
-                val approved = biometrics.authenticate(request.actionTitle, "Confirm operation on ${request.server.name}")
-                if (approved) {
-                    executeConfirmed(request)
-                } else {
-                    blockConfirmation(request, "Biometric confirmation cancelled")
-                }
-            } catch (cancel: CancellationException) {
-                withContext(NonCancellable) { recordBlocked(request, "Biometric confirmation cancelled") }
-                _uiState.update {
-                    it.copy(
-                        isAuthenticating = false,
-                        feedback = cancelledOperationFeedback("biometric confirmation for ${request.actionTitle}"),
-                    )
-                }
-                throw cancel
-            } catch (_: Throwable) {
-                blockConfirmation(request, "Biometric confirmation failed")
-            } finally {
-                if (biometricJob === currentJob) biometricJob = null
-                _uiState.update { it.copy(isAuthenticating = false) }
+    private fun applyGateEffect(effect: GateEffect) {
+        when (effect) {
+            is GateEffect.Stage -> _uiState.update {
+                it.copy(pendingConfirmation = effect.request, feedback = null)
+            }
+            is GateEffect.Execute -> {
+                _uiState.update { it.copy(pendingConfirmation = null) }
+                viewModelScope.launch { effect.request.execute() }
+            }
+            is GateEffect.Blocked -> _uiState.update {
+                it.copy(
+                    pendingConfirmation = null,
+                    feedback = if (effect.reason.contains("cancelled", ignoreCase = true)) {
+                        cancelledOperationFeedback("confirmation for ${effect.request.actionTitle}")
+                    } else {
+                        OperationFeedback(
+                            OperationOutcome.BLOCKED,
+                            "Blocked: ${effect.request.actionTitle}. ${effect.reason}.",
+                        )
+                    },
+                )
+            }
+            is GateEffect.Cancelled -> _uiState.update {
+                it.copy(
+                    pendingConfirmation = null,
+                    feedback = cancelledOperationFeedback(
+                        if (effect.reason == "Biometric confirmation cancelled") {
+                            "biometric confirmation for ${effect.request.actionTitle}"
+                        } else {
+                            "confirmation for ${effect.request.actionTitle}"
+                        },
+                    ),
+                )
+            }
+            is GateEffect.Authenticating -> _uiState.update {
+                it.copy(isAuthenticating = effect.active, feedback = if (effect.active) null else it.feedback)
             }
         }
-        biometricJob = job
-        job.start()
-    }
-
-    private fun executeConfirmed(request: PendingActionConfirmation) {
-        viewModelScope.launch {
-            if (preferences.value.safeReadOnlyMode) {
-                blockConfirmation(request, "Safe Read-Only Mode was enabled before execution")
-                return@launch
-            }
-            request.execute()
-        }
-    }
-
-    private fun blockConfirmation(request: PendingActionConfirmation, reason: String) {
-        _uiState.update {
-            it.copy(
-                pendingConfirmation = null,
-                feedback = if (reason.contains("cancelled", ignoreCase = true)) {
-                    cancelledOperationFeedback("confirmation for ${request.actionTitle}")
-                } else {
-                    OperationFeedback(OperationOutcome.BLOCKED, "Blocked: ${request.actionTitle}. $reason.")
-                },
-            )
-        }
-        recordPendingBlocked(request, reason)
-    }
-
-    private fun recordPendingBlocked(request: PendingActionConfirmation, reason: String) {
-        viewModelScope.launch {
-            // A refusal is already a fact; clearing the screen must not drop its audit entry.
-            withContext(NonCancellable) { recordBlocked(request, reason) }
-        }
-    }
-
-    private suspend fun recordBlocked(request: PendingActionConfirmation, reason: String) {
-        controller.recordBlockedAction(
-            server = request.server,
-            category = request.category,
-            actionTitle = "Blocked ${request.actionTitle}",
-            command = request.command,
-            reason = reason,
-        )
     }
 
     private suspend fun executeSignal(server: Server, proc: ProcessInfo, signal: ProcessSignal) {
@@ -454,7 +378,7 @@ class ProcessesViewModel private constructor(
 
     override fun onCleared() {
         journalJob?.cancel()
-        biometricJob?.cancel()
+        gate.dispose()
         super.onCleared()
     }
 }

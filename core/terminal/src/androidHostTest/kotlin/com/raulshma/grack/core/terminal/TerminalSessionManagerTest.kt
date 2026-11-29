@@ -109,26 +109,26 @@ class TerminalSessionManagerTest {
     }
 
     private class RecordingNotifier : SshSessionNotifier {
-        data class Event(val kind: Kind, val count: Int? = null, val names: List<String> = emptyList())
+        data class Event(val kind: Kind, val count: Int? = null, val targets: List<SessionTarget> = emptyList())
 
         enum class Kind { UPDATE, CLEAR, LOST, TIMED_OUT }
 
         val events = mutableListOf<Event>()
 
-        override fun updateSessionNotification(count: Int, nodeNames: List<String>) {
-            events += Event(Kind.UPDATE, count, nodeNames)
+        override fun updateSessionNotification(targets: List<SessionTarget>) {
+            events += Event(Kind.UPDATE, targets.size, targets)
         }
 
         override fun clearSessionNotification() {
             events += Event(Kind.CLEAR)
         }
 
-        override fun notifySessionLost(serverName: String) {
-            events += Event(Kind.LOST, names = listOf(serverName))
+        override fun notifySessionLost(target: SessionTarget) {
+            events += Event(Kind.LOST, targets = listOf(target))
         }
 
-        override fun notifyServiceTimedOut(nodeNames: List<String>) {
-            events += Event(Kind.TIMED_OUT, names = nodeNames)
+        override fun notifyServiceTimedOut(targets: List<SessionTarget>) {
+            events += Event(Kind.TIMED_OUT, targets = targets)
         }
     }
 
@@ -200,6 +200,7 @@ class TerminalSessionManagerTest {
             assertEquals(TerminalConnectionState.CONNECTED, h.manager.tabs.value.single().state)
             val handle = h.handles.single()
             val shell = h.opener.shells.single()
+            val tabId = h.manager.tabs.value.single().tabId
             assertFalse(handle.closed)
             assertFalse(shell.closed)
 
@@ -218,7 +219,11 @@ class TerminalSessionManagerTest {
 
             assertEquals(
                 listOf(
-                    RecordingNotifier.Event(RecordingNotifier.Kind.UPDATE, 1, listOf("node1.example.com")),
+                    RecordingNotifier.Event(
+                        RecordingNotifier.Kind.UPDATE,
+                        1,
+                        listOf(SessionTarget(h.server.id, tabId, "node1.example.com")),
+                    ),
                     RecordingNotifier.Event(RecordingNotifier.Kind.CLEAR),
                 ),
                 h.notifier.events,
@@ -258,7 +263,12 @@ class TerminalSessionManagerTest {
             assertEquals(null, h.manager.tabs.value.single().reconnectAttempt)
             assertEquals("node unreachable", h.manager.tabs.value.single().failureReason)
             assertEquals(
-                listOf(RecordingNotifier.Event(RecordingNotifier.Kind.LOST, names = listOf("node1.example.com"))),
+                listOf(
+                    RecordingNotifier.Event(
+                        RecordingNotifier.Kind.LOST,
+                        targets = listOf(SessionTarget(h.server.id, tabId, "node1.example.com")),
+                    ),
+                ),
                 h.notifier.events.filter { it.kind == RecordingNotifier.Kind.LOST },
             )
 
@@ -405,13 +415,26 @@ class TerminalSessionManagerTest {
             val second = Server(id = "srv-2", name = "node2.example.com", primaryHost = "10.0.0.2")
             h.manager.openSession(h.server)
             runCurrent()
+            val firstTabId = h.manager.tabs.value.single().tabId
             h.manager.openSession(second)
             runCurrent()
+            val secondTabId = h.manager.tabs.value.single { it.server.id == second.id }.tabId
 
             assertEquals(
                 listOf(
-                    RecordingNotifier.Event(RecordingNotifier.Kind.UPDATE, 1, listOf("node1.example.com")),
-                    RecordingNotifier.Event(RecordingNotifier.Kind.UPDATE, 2, listOf("node1.example.com", "node2.example.com")),
+                    RecordingNotifier.Event(
+                        RecordingNotifier.Kind.UPDATE,
+                        1,
+                        listOf(SessionTarget(h.server.id, firstTabId, "node1.example.com")),
+                    ),
+                    RecordingNotifier.Event(
+                        RecordingNotifier.Kind.UPDATE,
+                        2,
+                        listOf(
+                            SessionTarget(h.server.id, firstTabId, "node1.example.com"),
+                            SessionTarget(second.id, secondTabId, "node2.example.com"),
+                        ),
+                    ),
                 ),
                 h.notifier.events,
             )

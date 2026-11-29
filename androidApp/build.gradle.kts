@@ -23,6 +23,8 @@ dependencies {
     implementation(projects.feature.servers)
     // MainActivity builds the SnippetScheduleHealth map passed into the shared App shell.
     implementation(projects.feature.settings)
+    // Widget taps reuse the one gated-action decision rule; callbacks stay thin adapters.
+    implementation(projects.feature.actionGate)
 
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.appcompat)

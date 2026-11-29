@@ -1,35 +1,29 @@
 package com.raulshma.grack.notify
 
-import android.Manifest
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.raulshma.grack.GlassrackApplication
-import com.raulshma.grack.MainActivity
+import com.raulshma.grack.core.terminal.SessionTarget
 import com.raulshma.grack.core.terminal.SshSessionNotifier
-import com.raulshma.grack.core.terminal.TerminalSessionManager
 import com.raulshma.grack.service.SshForegroundService
-import org.koin.core.context.GlobalContext
 
-data class SshNotificationTarget(
-    val serverId: String?,
-    val tabId: String?,
-    val serverName: String,
-)
-
-/** Android implementation of the terminal notifier plus ID-aware overloads for service timeout. */
+/**
+ * Android implementation of the terminal notifier. The common contract hands over typed
+ * [SessionTarget]s, so this adapter owns all Android notification construction and never
+ * reaches back into Koin for the terminal manager.
+ */
 class AndroidSshSessionNotifier(private val context: Context) : SshSessionNotifier {
-    override fun updateSessionNotification(count: Int, nodeNames: List<String>) {
-        val targets = targetsFor(nodeNames)
+    override fun updateSessionNotification(targets: List<SessionTarget>) {
+        val nodeNames = targets.map { it.serverName }.distinct()
         runCatching {
             ContextCompat.startForegroundService(
                 context,
                 Intent(context, SshForegroundService::class.java)
-                    .putExtra(SshForegroundService.EXTRA_COUNT, count)
+                    .putExtra(SshForegroundService.EXTRA_COUNT, targets.size)
                     .putExtra(SshForegroundService.EXTRA_NODE_NAMES, nodeNames.toTypedArray())
                     .putExtra(SshForegroundService.EXTRA_SERVER_IDS, targets.mapNotNull { it.serverId }.toTypedArray())
                     .putExtra(SshForegroundService.EXTRA_TAB_IDS, targets.mapNotNull { it.tabId }.toTypedArray()),
@@ -47,15 +41,7 @@ class AndroidSshSessionNotifier(private val context: Context) : SshSessionNotifi
         }
     }
 
-    override fun notifySessionLost(serverName: String) {
-        // The common contract currently carries only a name. Resolve the still-live manager tab so
-        // production notifications carry stable IDs; the shared contract should carry them directly.
-        val target = targetsFor(listOf(serverName)).firstOrNull()
-            ?: SshNotificationTarget(null, null, serverName)
-        notifySessionLost(target)
-    }
-
-    fun notifySessionLost(target: SshNotificationTarget) {
+    override fun notifySessionLost(target: SessionTarget) {
         post(
             notificationId = ("session-lost-${target.tabId ?: target.serverId ?: target.serverName}").hashCode(),
             title = "GRack · ${target.serverName.substringBefore('.')} disconnected",
@@ -64,11 +50,7 @@ class AndroidSshSessionNotifier(private val context: Context) : SshSessionNotifi
         )
     }
 
-    override fun notifyServiceTimedOut(nodeNames: List<String>) {
-        notifyServiceTimedOutTargets(targetsFor(nodeNames).ifEmpty { nodeNames.map { SshNotificationTarget(null, null, it) } })
-    }
-
-    fun notifyServiceTimedOutTargets(targets: List<SshNotificationTarget>) {
+    override fun notifyServiceTimedOut(targets: List<SessionTarget>) {
         post(
             notificationId = SERVICE_TIMED_OUT_ID,
             title = "GRack SSH service stopped",
@@ -77,21 +59,14 @@ class AndroidSshSessionNotifier(private val context: Context) : SshSessionNotifi
         )
     }
 
-    private fun targetsFor(nodeNames: List<String>): List<SshNotificationTarget> = runCatching {
-        val manager = GlobalContext.get().get<TerminalSessionManager>()
-        manager.tabs.value
-            .filter { tab -> tab.server.name in nodeNames || tab.title in nodeNames }
-            .map { SshNotificationTarget(it.server.id, it.tabId, it.server.name) }
-    }.getOrDefault(emptyList())
-
     private fun canPost(): Boolean = SurfaceNotifications.canPost(context)
 
     private fun post(
         notificationId: Int,
         title: String,
         text: String,
-        target: SshNotificationTarget? = null,
-        targets: List<SshNotificationTarget> = emptyList(),
+        target: SessionTarget? = null,
+        targets: List<SessionTarget> = emptyList(),
     ) {
         if (!canPost()) return
         val affected = targets.ifEmpty { listOfNotNull(target) }

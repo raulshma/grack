@@ -137,14 +137,17 @@ class OsApplyPathTest {
         withController { h ->
             val root = server("debian", isRoot = true)
 
-            h.controller.applyOsUpdates(root, h.vault)
+            val operation = h.controller.applyOsUpdatesOperation(root, h.vault)
 
-            val request = h.fake.streamRequests.single()
-            assertEquals(UpdateProbes.osUpdateApplyCommand(DistroFamily.DEBIAN), request.command)
-            assertEquals(HomelabController.OS_APPLY_TIMEOUT_MS, request.timeoutMs)
-            assertNull(request.stdinText)
+            val call = operation.receipt.singleCall()
+            assertEquals(PrivilegeMode.ROOT, operation.receipt.privilegeMode)
+            assertEquals(UpdateProbes.osUpdateApplyCommand(DistroFamily.DEBIAN), call.command)
+            assertEquals(HomelabController.OS_APPLY_TIMEOUT_MS, call.timeoutMs)
+            assertEquals(CredentialSurface.NONE, call.stdinTextSurface)
+            assertNull(h.fake.streamRequests.single().stdinText) // transport-level: stdin truly empty
 
             val audit = h.repository.auditEntries.first { it.isNotEmpty() }.last()
+            assertEquals(operation.receipt.auditId, audit.id)
             assertEquals(AuditCategory.SYSTEM, audit.category)
             assertEquals("Apply OS updates", audit.actionTitle)
             assertEquals(AuditOutcome.SUCCESS, audit.outcome)
@@ -159,15 +162,18 @@ class OsApplyPathTest {
             h.vault.putSecret(sudoSecretVaultId("srv-1"), secret)
             val credNode = server("fedora", sudoAuth = SudoAuth.SEPARATE_PASSWORD)
 
-            h.controller.applyOsUpdates(credNode, h.vault)
+            val operation = h.controller.applyOsUpdatesOperation(credNode, h.vault)
+            val receipt = operation.receipt
 
-            val request = h.fake.streamRequests.single()
+            assertEquals(PrivilegeMode.SUDO_WITH_CREDENTIAL, receipt.privilegeMode)
             assertEquals(
                 "sudo -S -p '' bash -c '${UpdateProbes.osUpdateApplyCommand(DistroFamily.RHEL)}'",
-                request.command,
+                receipt.singleCall().command,
             )
-            assertEquals("$secret\n", request.stdinText)
-            assertFalse(request.command.contains(secret), request.command)
+            // Receipts only name the surface; the transport-level delivery check stays below.
+            assertEquals(CredentialSurface.STDIN_TEXT, receipt.credentialSurface)
+            assertEquals("$secret\n", h.fake.streamRequests.single().stdinText)
+            assertFalse(receipt.command.contains(secret), receipt.command)
         }
     }
 
@@ -177,11 +183,11 @@ class OsApplyPathTest {
             val arch = server("arch", isRoot = true)
             val alpine = server("alpine", isRoot = true)
 
-            val archResult = h.controller.applyOsUpdates(arch, h.vault)
-            val alpineResult = h.controller.applyOsUpdates(alpine, h.vault)
+            val archResult = h.controller.applyOsUpdatesOperation(arch, h.vault)
+            val alpineResult = h.controller.applyOsUpdatesOperation(alpine, h.vault)
 
-            assertEquals("pacman -Syu --noconfirm", h.fake.streamRequests[0].command)
-            assertEquals("apk upgrade", h.fake.streamRequests[1].command)
+            assertEquals("pacman -Syu --noconfirm", archResult.receipt.singleCall().command)
+            assertEquals("apk upgrade", alpineResult.receipt.singleCall().command)
             // No reliable pre-reboot marker exists on Arch/Alpine: never recommended.
             assertFalse(archResult.rebootRecommended)
             assertFalse(alpineResult.rebootRecommended)
@@ -194,9 +200,12 @@ class OsApplyPathTest {
         withController { h ->
             val unknown = server("nixos", isRoot = true)
 
-            val result = h.controller.applyOsUpdates(unknown, h.vault)
+            val result = h.controller.applyOsUpdatesOperation(unknown, h.vault)
 
-            assertEquals(-1, result.exec.exitCode)
+            assertEquals(-1, result.receipt.exitCode)
+            assertEquals(AuditOutcome.BLOCKED, result.receipt.outcome)
+            assertTrue(result.receipt.calls.isEmpty())
+            // Transport-level: a blocked apply dispatches nothing at all.
             assertTrue(h.fake.streamRequests.isEmpty())
             assertTrue(h.fake.executeRequests.isEmpty())
             val audit = h.repository.auditEntries.first { it.isNotEmpty() }.single()
@@ -301,13 +310,13 @@ class OsApplyPathTest {
                 SshExecResult(0, "applied", "", 1_000L)
             }
 
-            val first = async { h.controller.applyOsUpdates(root, h.vault) }
-            val second = async { h.controller.applyOsUpdates(root, h.vault) }
-            first.await()
-            second.await()
+            val first = async { h.controller.applyOsUpdatesOperation(root, h.vault) }
+            val second = async { h.controller.applyOsUpdatesOperation(root, h.vault) }
+            val receipts = listOf(first.await().receipt, second.await().receipt)
 
             assertFalse(overlap, "applies to the same server overlapped")
-            assertEquals(2, h.fake.streamRequests.size)
+            assertEquals(2, receipts.size)
+            assertTrue(receipts.all { it.calls.size == 1 })
         }
     }
 

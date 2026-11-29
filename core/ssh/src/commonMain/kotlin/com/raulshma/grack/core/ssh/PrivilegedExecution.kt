@@ -7,8 +7,15 @@ package com.raulshma.grack.core.ssh
  */
 fun shellQuote(raw: String): String = "'" + raw.replace("'", "'\"'\"'") + "'"
 
-/** How [com.raulshma.grack.core.ssh.HomelabController.executePrivileged] runs a command on the node. */
-internal enum class PrivilegeMode {
+/**
+ * How [com.raulshma.grack.core.ssh.HomelabController.executePrivileged] runs a command on the
+ * node. Public because it is reported on [OperationReceipt] — the mode is safe to expose,
+ * unlike the credential itself.
+ */
+enum class PrivilegeMode {
+    /** No privilege path was resolved (a read-only scan, a refused action, an unprivileged audit). */
+    NOT_RESOLVED,
+
     /** Login user is root (`capabilities.isRoot`): run the command as-is. */
     ROOT,
 

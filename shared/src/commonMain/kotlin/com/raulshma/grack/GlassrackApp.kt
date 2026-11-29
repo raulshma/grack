@@ -289,25 +289,8 @@ fun GlassrackApp(
     var pendingAddNode by remember { mutableStateOf(false) }
     var pendingTermServerId by remember { mutableStateOf<String?>(null) }
     var pendingTermCmd by remember { mutableStateOf<String?>(null) }
-    // Destructive widget tap (Phase 8): staged until the node-detail dialog resolves it.
-    var pendingWidgetServerId by remember { mutableStateOf<String?>(null) }
-    var pendingWidgetContainer by remember { mutableStateOf<String?>(null) }
-    var pendingWidgetAction by remember { mutableStateOf<String?>(null) }
-
-    // The staged extras as the typed marker ServersScreen renders the confirmation dialog
-    // from; an unparseable action name stages nothing (plain node deep link remains).
-    val stagedWidgetAction: WidgetPendingContainerAction? = remember(
-        pendingWidgetServerId,
-        pendingWidgetContainer,
-        pendingWidgetAction,
-    ) {
-        val serverId = pendingWidgetServerId ?: return@remember null
-        val container = pendingWidgetContainer ?: return@remember null
-        val actionName = pendingWidgetAction ?: return@remember null
-        runCatching { ContainerAction.valueOf(actionName) }.getOrNull()?.let {
-            WidgetPendingContainerAction(serverId, container, it)
-        }
-    }
+    // Destructive widget tap (Phase 8): one typed staged intent, resolved by the node-detail dialog.
+    var stagedWidgetAction by remember { mutableStateOf<WidgetPendingContainerAction?>(null) }
 
     val backStack = rememberNavBackStack(
         configuration = GlassrackRouteSavedStateConfiguration,
@@ -376,18 +359,21 @@ fun GlassrackApp(
                 val status = nodeTargetStatus(deepLinkServerId, servers, serversLoaded)
                 if (status == NodeTargetStatus.LOADING) return@LaunchedEffect
                 if (status != NodeTargetStatus.AVAILABLE) {
-                    pendingWidgetServerId = null
-                    pendingWidgetContainer = null
-                    pendingWidgetAction = null
+                    stagedWidgetAction = null
                 } else {
                     if (deepLinkServerId != null && backStack.singleOrNull() == GlassrackRoute.Overview) {
                         backStack[0] = GlassrackRoute.Servers()
                     }
-                    // A destructive widget tap is staged only for a node that still exists.
-                    if (deepLinkPendingContainer != null && deepLinkPendingAction != null) {
-                        pendingWidgetServerId = deepLinkServerId
-                        pendingWidgetContainer = deepLinkPendingContainer
-                        pendingWidgetAction = deepLinkPendingAction
+                    // A destructive widget tap is staged only for a node that still exists,
+                    // and only when the action name resolves to a real ContainerAction.
+                    val pendingContainer = deepLinkPendingContainer
+                    val pendingAction = deepLinkPendingAction
+                    stagedWidgetAction = if (pendingContainer != null && pendingAction != null && deepLinkServerId != null) {
+                        runCatching { ContainerAction.valueOf(pendingAction) }.getOrNull()?.let {
+                            WidgetPendingContainerAction(deepLinkServerId, pendingContainer, it)
+                        }
+                    } else {
+                        null
                     }
                 }
                 backStack.navigateTo(GlassrackRoute.Servers(deepLinkServerId))
@@ -409,12 +395,9 @@ fun GlassrackApp(
     // If a staged action's node disappears while the app is alive, drop only that action;
     // the route remains available for explicit recovery.
     LaunchedEffect(serversLoaded, servers, stagedWidgetAction) {
-        if (serversLoaded && stagedWidgetAction != null &&
-            servers.none { it.id == stagedWidgetAction.serverId }
-        ) {
-            pendingWidgetServerId = null
-            pendingWidgetContainer = null
-            pendingWidgetAction = null
+        val staged = stagedWidgetAction
+        if (serversLoaded && staged != null && servers.none { it.id == staged.serverId }) {
+            stagedWidgetAction = null
         }
     }
 
@@ -583,9 +566,7 @@ fun GlassrackApp(
                                     onConsumedOpenAddSheet = { pendingAddNode = false },
                                     pendingWidgetAction = stagedWidgetAction,
                                     onConsumePendingWidgetAction = {
-                                        pendingWidgetServerId = null
-                                        pendingWidgetContainer = null
-                                        pendingWidgetAction = null
+                                        stagedWidgetAction = null
                                     },
                                     scheduleHealth = scheduleHealth,
                                     onResumeSchedule = onResumeSchedule,
@@ -675,9 +656,7 @@ fun GlassrackApp(
                                 onConsumedOpenAddSheet = { pendingAddNode = false },
                                 pendingWidgetAction = stagedWidgetAction,
                                 onConsumePendingWidgetAction = {
-                                    pendingWidgetServerId = null
-                                    pendingWidgetContainer = null
-                                    pendingWidgetAction = null
+                                    stagedWidgetAction = null
                                 },
                                 scheduleHealth = scheduleHealth,
                                 onResumeSchedule = onResumeSchedule,

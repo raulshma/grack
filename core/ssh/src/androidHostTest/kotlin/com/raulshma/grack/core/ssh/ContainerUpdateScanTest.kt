@@ -328,9 +328,9 @@ class ContainerUpdateScanTest {
         withController { h ->
             h.serveRealHost()
 
-            h.controller.scanContainerUpdates(dockerServer)
+            val operation = h.controller.scanContainerUpdatesOperation(dockerServer)
 
-            val commands = h.fake.executeRequests.map { it.command }
+            val commands = operation.receipt.calls.map { it.command }
             // Listing, image listing, one buildx batch, one manifest batch: four round trips for five images.
             assertEquals(4, commands.size, commands.toString())
             assertTrue(commands[1].contains("images --no-trunc"), commands[1])
@@ -345,7 +345,7 @@ class ContainerUpdateScanTest {
             assertFalse(manifest.contains("radarr"), manifest)
             assertFalse(manifest.contains("jellyfin"), manifest)
             // The batch budget is one probe timeout per wave of six plus headroom.
-            val budgets = h.fake.executeRequests.filter { it.command.contains("===BUILDX===") || it.command.contains("===MANIFESTV===") }
+            val budgets = operation.receipt.calls.filter { it.command.contains("===BUILDX===") || it.command.contains("===MANIFESTV===") }
             assertEquals(listOf(45_000L, 45_000L), budgets.map { it.timeoutMs })
         }
     }
@@ -381,12 +381,12 @@ class ContainerUpdateScanTest {
                 buildx = buildxMissing.replace("===DRIVER===\noverlay2", "===DRIVER===\noverlayfs"),
             )
 
-            val result = h.controller.scanContainerUpdates(dockerServer)
+            val operation = h.controller.scanContainerUpdatesOperation(dockerServer)
 
             // On the containerd store an image id is not a config digest: nothing to compare.
-            assertEquals(5, result.entries.count { it.status == ContainerUpdateStatus.UNKNOWN })
-            assertTrue(h.fake.executeRequests.none { it.command.contains("===MANIFESTV===") })
-            assertEquals("buildx is not installed on this node (5 of 5 images undetermined)", result.detail)
+            assertEquals(5, operation.result.entries.count { it.status == ContainerUpdateStatus.UNKNOWN })
+            assertTrue(operation.receipt.calls.none { it.command.contains("===MANIFESTV===") })
+            assertEquals("buildx is not installed on this node (5 of 5 images undetermined)", operation.result.detail)
         }
     }
 
@@ -452,12 +452,12 @@ class ContainerUpdateScanTest {
             val pinnedRef = "registry.example.com/custom/app@sha256:pinneddigest5555"
             h.serveRealHost(ps = psFixture + "\n0123456789abcdef|pinned|$pinnedRef|running|Up 1 hour|||||")
 
-            val result = h.controller.scanContainerUpdates(dockerServer)
+            val operation = h.controller.scanContainerUpdatesOperation(dockerServer)
 
-            val pinned = result.entries.single { it.containerName == "pinned" }
+            val pinned = operation.result.entries.single { it.containerName == "pinned" }
             assertEquals(ContainerUpdateStatus.PINNED, pinned.status)
             assertEquals("sha256:pinneddigest5555", pinned.localRepoDigest)
-            assertTrue(h.fake.executeRequests.none { it.command.contains("registry.example.com") })
+            assertTrue(operation.receipt.calls.none { it.command.contains("registry.example.com") })
         }
     }
 
@@ -492,11 +492,11 @@ class ContainerUpdateScanTest {
         withController { h ->
             h.serveRealHost(ps = "===PS===\n")
 
-            val result = h.controller.scanContainerUpdates(dockerServer)
+            val operation = h.controller.scanContainerUpdatesOperation(dockerServer)
 
-            assertTrue(result.entries.isEmpty())
-            assertTrue(result.containers.isEmpty())
-            assertTrue(h.fake.executeRequests.none { it.command.contains("===IMAGES===") })
+            assertTrue(operation.result.entries.isEmpty())
+            assertTrue(operation.result.containers.isEmpty())
+            assertTrue(operation.receipt.calls.none { it.command.contains("===IMAGES===") })
         }
     }
 
@@ -513,13 +513,15 @@ class ContainerUpdateScanTest {
                 if (request.command.contains("===BUILDX===")) withTimeout(1_000) { delay(2_000); SshExecResult(0, "", "", 1L) } else serve(request)
             }
 
-            val result = h.controller.scanContainerUpdates(dockerServer)
+            val operation = h.controller.scanContainerUpdatesOperation(dockerServer)
+            val result = operation.result
 
             assertEquals(5, result.entries.count { it.status == ContainerUpdateStatus.UNKNOWN })
             assertTrue(result.detail!!.startsWith("registry probes timed out after 45s"), result.detail)
             assertTrue(result.timedOut)
+            assertEquals(AuditOutcome.TIMEOUT, operation.receipt.outcome)
             // No driver was learned, so the fallback's interpretation would be a guess.
-            assertTrue(h.fake.executeRequests.none { it.command.contains("===MANIFESTV===") })
+            assertTrue(operation.receipt.calls.none { it.command.contains("===MANIFESTV===") })
         }
     }
 
@@ -674,11 +676,12 @@ class ContainerUpdateScanTest {
             h.serveWholeScan()
             val plain = dockerServer.copy(capabilities = OsCapabilities(distroId = "debian", hasDocker = false))
 
-            val report = h.controller.scanNodeUpdates(plain, h.vault)
+            val operation = h.controller.scanNodeUpdatesOperation(plain, h.vault)
+            val report = operation.report
 
             assertTrue(report.containers.isEmpty())
             assertEquals("", report.containerScanDetail)
-            assertTrue(h.fake.executeRequests.none { it.command.contains("===PS===") })
+            assertTrue(operation.receipt.calls.none { it.command.contains("===PS===") })
             assertTrue(h.repository.auditEntries.first { it.isNotEmpty() }.single().outputSnippet.endsWith("containers: none (no docker on this node)."))
         }
     }

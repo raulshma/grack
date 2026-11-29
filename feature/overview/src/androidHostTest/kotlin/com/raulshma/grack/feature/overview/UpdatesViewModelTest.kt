@@ -669,7 +669,7 @@ class UpdatesViewModelTest {
             )
             assertEquals(AuditOutcome.BLOCKED, blocked("Compose update: webstack").outcome)
             assertEquals(AuditCategory.CONTAINER, blocked("Compose update: webstack").category)
-            assertEquals("docker compose pull webstack && docker compose up -d webstack", blocked("Compose update: webstack").commandSanitized)
+            assertEquals("cd '/opt/webstack' && docker compose pull && docker compose up -d", blocked("Compose update: webstack").commandSanitized)
             assertEquals(AuditOutcome.BLOCKED, blocked("Container pull: web").outcome)
             assertEquals("docker pull 'nginx:1.27'", blocked("Container pull: web").commandSanitized)
             assertTrue(audits.all { it.outputSnippet == "Blocked: Safe Read-Only Mode is active" })
