@@ -101,6 +101,7 @@ import com.raulshma.grack.core.designsystem.ActionSafetyDialog
 import com.raulshma.grack.core.designsystem.ExpressiveSeedSwatches
 import com.raulshma.grack.core.designsystem.ExpressiveSegmentedPillGroup
 import com.raulshma.grack.core.designsystem.LocalGlassrackDesign
+import com.raulshma.grack.core.designsystem.NavigationMenuButton
 import com.raulshma.grack.core.designsystem.OperationAction
 import com.raulshma.grack.core.designsystem.OperationFeedback
 import com.raulshma.grack.core.designsystem.OperationFeedbackBanner
@@ -168,6 +169,7 @@ private fun runbookTargetLabel(targetTags: List<String>, servers: List<Server>):
 fun SettingsScreen(
     modifier: Modifier = Modifier,
     onOpenAudit: (String) -> Unit = {},
+    onOpenDrawer: () -> Unit = {},
     viewModel: SettingsViewModel = koinViewModel(),
     biometricGate: BiometricGate = koinInject(),
     // TerminalSessionManager currently exposes read-only history. The shared caller can wire
@@ -276,15 +278,16 @@ fun SettingsScreen(
     ) {
         // Editorial Header
         item {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = "Settings & Vault",
-                    style = MaterialTheme.typography.displaySmall,
-                )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                NavigationMenuButton(onClick = onOpenDrawer)
                 Text(
                     text = "Appearance, safety gates, SSH keys, runbooks, and encrypted backups",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
                 )
             }
         }

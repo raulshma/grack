@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.HourglassEmpty
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
@@ -54,8 +55,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularWavyProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LoadingIndicator
@@ -694,6 +697,27 @@ fun ExpressiveSectionHeader(
                 )
             }
         }
+    }
+}
+
+/**
+ * Leading header control that opens the expressive navigation drawer. One shared control keeps
+ * the drawer trigger in the same spot — where the screen title used to be — on every destination.
+ */
+@Composable
+fun NavigationMenuButton(onClick: () -> Unit) {
+    FilledTonalIconButton(
+        onClick = onClick,
+        shape = RoundedCornerShape(999.dp),
+        colors = IconButtonDefaults.filledTonalIconButtonColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        ),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Menu,
+            contentDescription = "Open navigation menu",
+        )
     }
 }
 

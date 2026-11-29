@@ -64,6 +64,7 @@ import com.raulshma.grack.core.designsystem.ExpressiveIconTile
 import com.raulshma.grack.core.designsystem.ExpressiveSearchField
 import com.raulshma.grack.core.designsystem.ExpressiveSectionHeader
 import com.raulshma.grack.core.designsystem.LocalGlassrackDesign
+import com.raulshma.grack.core.designsystem.NavigationMenuButton
 import com.raulshma.grack.core.designsystem.monoNumericStyle
 import com.raulshma.grack.core.model.Formatters
 import com.raulshma.grack.core.model.StorageUnit
@@ -83,6 +84,7 @@ import org.koin.compose.koinInject
 fun FilesScreen(
     selectedServerId: String?,
     onSelectServer: (String?) -> Unit,
+    onOpenDrawer: () -> Unit = {},
     modifier: Modifier = Modifier,
     viewModel: FilesViewModel = koinInject(),
 ) {
@@ -158,27 +160,34 @@ fun FilesScreen(
     }
 
     Column(modifier = modifier.fillMaxSize()) {
-        // Node picker lives on this screen, not in a node detail pane.
-        Box {
-            FilledTonalButton(
-                onClick = { nodeMenuExpanded = true },
-                shape = RoundedCornerShape(999.dp),
-            ) {
-                Text(if (server != null) "Node: ${server.name}" else "Select a node")
-            }
-            DropdownMenu(
-                expanded = nodeMenuExpanded,
-                onDismissRequest = { nodeMenuExpanded = false },
-            ) {
-                uiState.servers.forEach { node ->
-                    DropdownMenuItem(
-                        text = { Text(node.name) },
-                        onClick = {
-                            nodeMenuExpanded = false
-                            viewModel.selectServer(node.id)
-                            onSelectServer(node.id)
-                        },
-                    )
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            NavigationMenuButton(onClick = onOpenDrawer)
+            // Node picker lives on this screen, not in a node detail pane.
+            Box {
+                FilledTonalButton(
+                    onClick = { nodeMenuExpanded = true },
+                    shape = RoundedCornerShape(999.dp),
+                ) {
+                    Text(if (server != null) "Node: ${server.name}" else "Select a node")
+                }
+                DropdownMenu(
+                    expanded = nodeMenuExpanded,
+                    onDismissRequest = { nodeMenuExpanded = false },
+                ) {
+                    uiState.servers.forEach { node ->
+                        DropdownMenuItem(
+                            text = { Text(node.name) },
+                            onClick = {
+                                nodeMenuExpanded = false
+                                viewModel.selectServer(node.id)
+                                onSelectServer(node.id)
+                            },
+                        )
+                    }
                 }
             }
         }

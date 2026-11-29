@@ -112,6 +112,7 @@ import com.raulshma.grack.core.designsystem.ExpressiveSegmentedPillGroup
 import com.raulshma.grack.core.designsystem.ExpressiveShapeBadge
 import com.raulshma.grack.core.designsystem.HoldToConfirmPill
 import com.raulshma.grack.core.designsystem.LocalGlassrackDesign
+import com.raulshma.grack.core.designsystem.NavigationMenuButton
 import com.raulshma.grack.core.designsystem.StatusBeacon
 import com.raulshma.grack.core.designsystem.VicoSparkline
 import com.raulshma.grack.core.designsystem.VicoTelemetryChart
@@ -150,6 +151,7 @@ fun ServersScreen(
     /** Destructive widget tap staged for in-app confirmation (Phase 8); null when none. */
     pendingWidgetContainerAction: WidgetPendingContainerAction? = null,
     onConsumePendingWidgetAction: () -> Unit = {},
+    onOpenDrawer: () -> Unit = {},
     viewModel: ServersViewModel = koinViewModel(),
 ) {
     val state by viewModel.uiState.collectAsState()
@@ -211,6 +213,7 @@ fun ServersScreen(
                         onTag = viewModel::setSelectedTag,
                         onSelect = onSelectServer,
                         onAddClick = ::openNewEditor,
+                        onOpenDrawer = onOpenDrawer,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -260,6 +263,7 @@ fun ServersScreen(
                     onTag = viewModel::setSelectedTag,
                     onSelect = onSelectServer,
                     onAddClick = ::openNewEditor,
+                    onOpenDrawer = onOpenDrawer,
                     modifier = Modifier.fillMaxSize(),
                 )
             } else {
@@ -321,6 +325,7 @@ private fun ServersInventoryPane(
     onTag: (String) -> Unit,
     onSelect: (String) -> Unit,
     onAddClick: () -> Unit,
+    onOpenDrawer: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val design = LocalGlassrackDesign.current
@@ -359,12 +364,7 @@ private fun ServersInventoryPane(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.weight(1f),
             ) {
-                Text(
-                    text = "Nodes",
-                    style = MaterialTheme.typography.displaySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                NavigationMenuButton(onClick = onOpenDrawer)
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = MaterialTheme.colorScheme.secondaryContainer,

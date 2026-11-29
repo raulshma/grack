@@ -51,20 +51,28 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FloatingToolbarDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.HorizontalFloatingToolbar
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.NavigationDrawerItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -105,6 +113,7 @@ import com.raulshma.grack.core.designsystem.AmoledPalette
 import com.raulshma.grack.core.designsystem.GlassrackTheme
 import com.raulshma.grack.core.designsystem.LocalGlassrackDesign
 import com.raulshma.grack.core.designsystem.WindowWidths
+import com.raulshma.grack.core.designsystem.expressiveGroupItemShape
 import com.raulshma.grack.core.model.ContainerAction
 import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.model.UserPreferences
@@ -190,16 +199,46 @@ internal val GlassrackRouteSavedStateConfiguration = SavedStateConfiguration {
     }
 }
 
+private interface NavDestination {
+    val label: String
+    val icon: ImageVector
+    val route: GlassrackRoute
+}
+
+/** The three always-available destinations on the floating nav / rail. */
 private enum class TopTab(
-    val label: String,
-    val icon: ImageVector,
-) {
-    OVERVIEW("Rack", Icons.Rounded.Dashboard),
-    SERVERS("Nodes", Icons.Rounded.Dns),
-    FILES("Files", Icons.Rounded.Folder),
-    TERMINAL("SSH", Icons.Rounded.Terminal),
-    AUDIT("Audit", Icons.Rounded.History),
-    SETTINGS("Vault", Icons.Rounded.Settings),
+    override val label: String,
+    override val icon: ImageVector,
+    override val route: GlassrackRoute,
+) : NavDestination {
+    OVERVIEW("Rack", Icons.Rounded.Dashboard, GlassrackRoute.Overview),
+    SERVERS("Nodes", Icons.Rounded.Dns, GlassrackRoute.Servers(null)),
+    TERMINAL("SSH", Icons.Rounded.Terminal, GlassrackRoute.Terminal(null)),
+}
+
+/** Secondary destinations live in the expressive navigation drawer, not on the floating nav. */
+private enum class DrawerDestination(
+    override val label: String,
+    override val icon: ImageVector,
+    override val route: GlassrackRoute,
+) : NavDestination {
+    FILES("Files", Icons.Rounded.Folder, GlassrackRoute.Files(null)),
+    AUDIT("Audit", Icons.Rounded.History, GlassrackRoute.Audit(null)),
+    SETTINGS("Vault", Icons.Rounded.Settings, GlassrackRoute.Settings),
+}
+
+private fun topTabFor(route: GlassrackRoute?): TopTab? = when (route) {
+    is GlassrackRoute.Overview -> TopTab.OVERVIEW
+    is GlassrackRoute.Servers -> TopTab.SERVERS
+    is GlassrackRoute.Terminal -> TopTab.TERMINAL
+    else -> null
+}
+
+private fun drawerDestinationFor(route: GlassrackRoute?): DrawerDestination? = when (route) {
+    is GlassrackRoute.Files -> DrawerDestination.FILES
+    is GlassrackRoute.Audit -> DrawerDestination.AUDIT
+    is GlassrackRoute.Settings -> DrawerDestination.SETTINGS
+    else -> null
 }
 
 // NavDisplay uses route equality as its entry key, so revisit a destination without duplicating it.
@@ -313,6 +352,7 @@ fun GlassrackApp(
     var authenticationUnavailable by remember { mutableStateOf(false) }
     var previousLockEnabled by remember { mutableStateOf<Boolean?>(null) }
     var fabMenuOpen by remember { mutableStateOf(false) }
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     var quickAction by remember { mutableStateOf<QuickAction?>(null) }
     var lastQuickSshServerId by rememberSaveable { mutableStateOf<String?>(null) }
     var lastWakeServerId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -452,29 +492,29 @@ fun GlassrackApp(
         fabMenuOpen = false
         quickAction = null
         val current = backStack.lastOrNull() as? GlassrackRoute
-        val currentTab = when (current) {
-            is GlassrackRoute.Overview -> TopTab.OVERVIEW
-            is GlassrackRoute.Servers -> TopTab.SERVERS
-            is GlassrackRoute.Files -> TopTab.FILES
-            is GlassrackRoute.Terminal -> TopTab.TERMINAL
-            is GlassrackRoute.Audit -> TopTab.AUDIT
-            is GlassrackRoute.Settings -> TopTab.SETTINGS
-            null -> TopTab.OVERVIEW
-        }
-        if (currentTab == tab) {
+        if (topTabFor(current) == tab) {
             if (tab == TopTab.SERVERS) backStack.selectServer(null)
-            if (tab == TopTab.FILES) backStack.selectFilesNode(null)
             return
         }
-        val route = when (tab) {
-            TopTab.OVERVIEW -> GlassrackRoute.Overview
-            TopTab.SERVERS -> GlassrackRoute.Servers(null)
-            TopTab.FILES -> GlassrackRoute.Files()
-            TopTab.TERMINAL -> GlassrackRoute.Terminal()
-            TopTab.AUDIT -> GlassrackRoute.Audit(null)
-            TopTab.SETTINGS -> GlassrackRoute.Settings
+        backStack.navigateTo(tab.route)
+    }
+
+    fun openDrawer() {
+        fabMenuOpen = false
+        quickAction = null
+        scope.launch { drawerState.open() }
+    }
+
+    fun navigateDrawer(destination: DrawerDestination) {
+        fabMenuOpen = false
+        quickAction = null
+        scope.launch { drawerState.close() }
+        val current = backStack.lastOrNull() as? GlassrackRoute
+        if (current == destination.route) {
+            if (destination == DrawerDestination.FILES) backStack.selectFilesNode(null)
+            return
         }
-        backStack.navigateTo(route)
+        backStack.navigateTo(destination.route)
     }
 
     fun openTerminal(serverId: String?, command: String?) {
@@ -520,72 +560,172 @@ fun GlassrackApp(
                 val fastEffectsSpec = motionScheme.fastEffectsSpec<Float>()
 
                 val current = backStack.lastOrNull() as? GlassrackRoute ?: GlassrackRoute.Overview
-                val activeTab = when (current) {
-                    is GlassrackRoute.Overview -> TopTab.OVERVIEW
-                    is GlassrackRoute.Servers -> TopTab.SERVERS
-                    is GlassrackRoute.Files -> TopTab.FILES
-                    is GlassrackRoute.Terminal -> TopTab.TERMINAL
-                    is GlassrackRoute.Audit -> TopTab.AUDIT
-                    is GlassrackRoute.Settings -> TopTab.SETTINGS
-                }
+                val activeTopTab = topTabFor(current)
+                val activeDrawerDestination = drawerDestinationFor(current)
 
-                BoxWithConstraints(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(rootBackground),
+                ModalNavigationDrawer(
+                    drawerState = drawerState,
+                    gesturesEnabled = !fabMenuOpen,
+                    drawerContent = {
+                        GlassrackDrawerSheet(
+                            selected = activeDrawerDestination,
+                            onDestinationClick = { destination -> navigateDrawer(destination) },
+                            onClose = { scope.launch { drawerState.close() } },
+                        )
+                    },
                 ) {
-                    val isExpanded = maxWidth >= WindowWidths.navigationRail
+                    BackHandler(enabled = drawerState.isOpen) {
+                        scope.launch { drawerState.close() }
+                    }
+                    BoxWithConstraints(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(rootBackground),
+                    ) {
+                        val isExpanded = maxWidth >= WindowWidths.navigationRail
 
-                    if (isExpanded) {
-                        Row(modifier = Modifier.fillMaxSize()) {
-                            NavigationRail(
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                                header = {
-                                    FloatingActionButton(
-                                        onClick = { fabMenuOpen = !fabMenuOpen },
-                                        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-                                    ) {
-                                        MorphingFabIcon(fabMenuOpen = fabMenuOpen)
+                        if (isExpanded) {
+                            Row(modifier = Modifier.fillMaxSize()) {
+                                NavigationRail(
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    header = {
+                                        FloatingActionButton(
+                                            onClick = { fabMenuOpen = !fabMenuOpen },
+                                            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        ) {
+                                            MorphingFabIcon(fabMenuOpen = fabMenuOpen)
+                                        }
+                                    },
+                                ) {
+                                    TopTab.entries.forEach { tab ->
+                                        val selected = tab == activeTopTab
+                                        NavigationRailItem(
+                                            selected = selected,
+                                            onClick = { navigateTop(tab) },
+                                            icon = {
+                                                Icon(
+                                                    imageVector = tab.icon,
+                                                    contentDescription = tab.label,
+                                                )
+                                            },
+                                            label = {
+                                                Text(
+                                                    text = tab.label,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                )
+                                            },
+                                            alwaysShowLabel = true,
+                                            colors = NavigationRailItemDefaults.colors(
+                                                selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                                                indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                                                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            ),
+                                        )
                                     }
-                                },
-                            ) {
-                                TopTab.entries.forEach { tab ->
-                                    val selected = tab == activeTab
-                                    NavigationRailItem(
-                                        selected = selected,
-                                        onClick = { navigateTop(tab) },
-                                        icon = {
-                                            Icon(
-                                                imageVector = tab.icon,
-                                                contentDescription = tab.label,
-                                            )
+                                }
+
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                        .statusBarsPadding(),
+                                ) {
+                                    GlassrackNavDisplay(
+                                        onOpenDrawer = ::openDrawer,
+                                        backStack = backStack,
+                                        entryDecorator = navEntryDecorator,
+                                        servers = servers,
+                                        serversLoaded = serversLoaded,
+                                        onOpenNodes = { backStack.navigateTo(GlassrackRoute.Servers()) },
+                                        onChooseTerminalNode = {
+                                            pendingTermServerId = null
+                                            pendingTermCmd = null
+                                            backStack.navigateTo(GlassrackRoute.Terminal())
                                         },
-                                        label = {
-                                            Text(
-                                                text = tab.label,
-                                                style = MaterialTheme.typography.labelMedium,
-                                            )
+                                        quickActionsOpen = fabMenuOpen,
+                                        onDismissQuickActions = { fabMenuOpen = false },
+                                        onOpenTerminal = ::openTerminal,
+                                        onAddNode = ::openAddNodeSheet,
+                                        onConsumedPendingTerminal = {
+                                            pendingTermServerId = null
+                                            pendingTermCmd = null
                                         },
-                                        alwaysShowLabel = true,
-                                        colors = NavigationRailItemDefaults.colors(
-                                            selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            selectedTextColor = MaterialTheme.colorScheme.onSurface,
-                                            indicatorColor = MaterialTheme.colorScheme.primaryContainer,
-                                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        ),
+                                        pendingTermServerId = pendingTermServerId,
+                                        pendingTermCmd = pendingTermCmd,
+                                        pendingAddNode = pendingAddNode,
+                                        onConsumedOpenAddSheet = { pendingAddNode = false },
+                                        pendingWidgetAction = stagedWidgetAction,
+                                        onConsumePendingWidgetAction = {
+                                            stagedWidgetAction = null
+                                        },
+                                        scheduleHealth = scheduleHealth,
+                                        onResumeSchedule = onResumeSchedule,
+                                        onClearTerminalHistory = onClearTerminalHistory,
+                                        onQuickSsh = {
+                                            pendingTermServerId = null
+                                            pendingTermCmd = null
+                                            quickAction = QuickAction.SSH
+                                        },
                                     )
+
+                                    SpeedDialScrim(
+                                        visible = fabMenuOpen,
+                                        onDismiss = { fabMenuOpen = false },
+                                    )
+
+                                    androidx.compose.animation.AnimatedVisibility(
+                                        visible = fabMenuOpen,
+                                        modifier = Modifier
+                                            .align(Alignment.TopStart)
+                                            .padding(start = 16.dp, top = 16.dp),
+                                        enter = fadeIn(animationSpec = effectsSpec) +
+                                            slideInVertically(animationSpec = fastSpatialSpec) { -it / 3 },
+                                        exit = fadeOut(animationSpec = fastEffectsSpec) +
+                                            slideOutVertically(animationSpec = fastSpatialSpec) { -it / 3 },
+                                    ) {
+                                        SpeedDialActionsColumn(
+                                            onOpenWake = {
+                                                fabMenuOpen = false
+                                                quickAction = QuickAction.WAKE
+                                            },
+                                            onOpenQuickSsh = {
+                                                fabMenuOpen = false
+                                                quickAction = QuickAction.SSH
+                                            },
+                                            onAddNode = ::openAddNodeSheet,
+                                            horizontalAlignment = Alignment.Start,
+                                        )
+                                    }
                                 }
                             }
+                        } else {
+                            val textMeasurer = rememberTextMeasurer()
+                            val density = LocalDensity.current
+                            val labelStyle = MaterialTheme.typography.labelLarge
+                            val widestSelectedTabWidth = TopTab.entries.maxOf { tab ->
+                                val labelWidth = with(density) {
+                                    textMeasurer.measure(
+                                        text = AnnotatedString(tab.label),
+                                        style = labelStyle,
+                                        softWrap = false,
+                                        maxLines = 1,
+                                    ).size.width.toDp()
+                                }
+                                20.dp + 6.dp + labelWidth + 24.dp
+                            }
+                            // Clickable Surface keeps unselected pills at the 48dp minimum touch target.
+                            val toolbarContentWidth = 48.dp * (TopTab.entries.size - 1) + widestSelectedTabWidth
 
                             Box(
                                 modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight()
+                                    .fillMaxSize()
                                     .statusBarsPadding(),
                             ) {
                                 GlassrackNavDisplay(
+                                    onOpenDrawer = ::openDrawer,
                                     backStack = backStack,
                                     entryDecorator = navEntryDecorator,
                                     servers = servers,
@@ -627,154 +767,65 @@ fun GlassrackApp(
                                     onDismiss = { fabMenuOpen = false },
                                 )
 
-                                androidx.compose.animation.AnimatedVisibility(
-                                    visible = fabMenuOpen,
+                                Column(
                                     modifier = Modifier
-                                        .align(Alignment.TopStart)
-                                        .padding(start = 16.dp, top = 16.dp),
-                                    enter = fadeIn(animationSpec = effectsSpec) +
-                                        slideInVertically(animationSpec = fastSpatialSpec) { -it / 3 },
-                                    exit = fadeOut(animationSpec = fastEffectsSpec) +
-                                        slideOutVertically(animationSpec = fastSpatialSpec) { -it / 3 },
+                                        .align(Alignment.BottomCenter)
+                                        .navigationBarsPadding()
+                                        .padding(horizontal = 16.dp)
+                                        .fillMaxWidth(),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
                                 ) {
-                                    SpeedDialActionsColumn(
-                                        onOpenWake = {
-                                            fabMenuOpen = false
-                                            quickAction = QuickAction.WAKE
-                                        },
-                                        onOpenQuickSsh = {
-                                            fabMenuOpen = false
-                                            quickAction = QuickAction.SSH
-                                        },
-                                        onAddNode = ::openAddNodeSheet,
-                                        horizontalAlignment = Alignment.Start,
-                                    )
-                                }
-                            }
-                        }
-                    } else {
-                        val textMeasurer = rememberTextMeasurer()
-                        val density = LocalDensity.current
-                        val labelStyle = MaterialTheme.typography.labelLarge
-                        val widestSelectedTabWidth = TopTab.entries.maxOf { tab ->
-                            val labelWidth = with(density) {
-                                textMeasurer.measure(
-                                    text = AnnotatedString(tab.label),
-                                    style = labelStyle,
-                                    softWrap = false,
-                                    maxLines = 1,
-                                ).size.width.toDp()
-                            }
-                            20.dp + 6.dp + labelWidth + 24.dp
-                        }
-                        // Clickable Surface keeps unselected pills at the 48dp minimum touch target.
-                        val toolbarContentWidth = 48.dp * (TopTab.entries.size - 1) + widestSelectedTabWidth
-
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .statusBarsPadding(),
-                        ) {
-                            GlassrackNavDisplay(
-                                backStack = backStack,
-                                entryDecorator = navEntryDecorator,
-                                servers = servers,
-                                serversLoaded = serversLoaded,
-                                onOpenNodes = { backStack.navigateTo(GlassrackRoute.Servers()) },
-                                onChooseTerminalNode = {
-                                    pendingTermServerId = null
-                                    pendingTermCmd = null
-                                    backStack.navigateTo(GlassrackRoute.Terminal())
-                                },
-                                quickActionsOpen = fabMenuOpen,
-                                onDismissQuickActions = { fabMenuOpen = false },
-                                onOpenTerminal = ::openTerminal,
-                                onAddNode = ::openAddNodeSheet,
-                                onConsumedPendingTerminal = {
-                                    pendingTermServerId = null
-                                    pendingTermCmd = null
-                                },
-                                pendingTermServerId = pendingTermServerId,
-                                pendingTermCmd = pendingTermCmd,
-                                pendingAddNode = pendingAddNode,
-                                onConsumedOpenAddSheet = { pendingAddNode = false },
-                                pendingWidgetAction = stagedWidgetAction,
-                                onConsumePendingWidgetAction = {
-                                    stagedWidgetAction = null
-                                },
-                                scheduleHealth = scheduleHealth,
-                                onResumeSchedule = onResumeSchedule,
-                                onClearTerminalHistory = onClearTerminalHistory,
-                                onQuickSsh = {
-                                    pendingTermServerId = null
-                                    pendingTermCmd = null
-                                    quickAction = QuickAction.SSH
-                                },
-                            )
-
-                            SpeedDialScrim(
-                                visible = fabMenuOpen,
-                                onDismiss = { fabMenuOpen = false },
-                            )
-
-                            Column(
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .navigationBarsPadding()
-                                    .padding(horizontal = 16.dp)
-                                    .fillMaxWidth(),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                            ) {
-                                AnimatedVisibility(
-                                    visible = fabMenuOpen,
-                                    modifier = Modifier.align(Alignment.End),
-                                    enter = fadeIn(animationSpec = effectsSpec) +
-                                        slideInVertically(animationSpec = spatialSpec) { it / 3 },
-                                    exit = fadeOut(animationSpec = fastEffectsSpec) +
-                                        slideOutVertically(animationSpec = spatialSpec) { it / 3 },
-                                ) {
-                                    SpeedDialActionsColumn(
-                                        onOpenWake = {
-                                            fabMenuOpen = false
-                                            quickAction = QuickAction.WAKE
-                                        },
-                                        onOpenQuickSsh = {
-                                            fabMenuOpen = false
-                                            quickAction = QuickAction.SSH
-                                        },
-                                        onAddNode = ::openAddNodeSheet,
-                                        horizontalAlignment = Alignment.End,
-                                        modifier = Modifier.padding(bottom = 12.dp),
-                                    )
-                                }
-
-                                HorizontalFloatingToolbar(
-                                    expanded = true,
-                                    shape = RoundedCornerShape(32.dp),
-                                    expandedShadowElevation = 6.dp,
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
-                                    colors = FloatingToolbarDefaults.standardFloatingToolbarColors(
-                                        toolbarContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                    ),
-                                    floatingActionButton = {
-                                        FloatingToolbarDefaults.VibrantFloatingActionButton(
-                                            onClick = { fabMenuOpen = !fabMenuOpen },
-                                        ) {
-                                            MorphingFabIcon(fabMenuOpen = fabMenuOpen)
-                                        }
-                                    },
-                                ) {
-                                    Row(
-                                        modifier = Modifier.width(toolbarContentWidth),
-                                        horizontalArrangement = Arrangement.Center,
-                                        verticalAlignment = Alignment.CenterVertically,
+                                    AnimatedVisibility(
+                                        visible = fabMenuOpen,
+                                        modifier = Modifier.align(Alignment.End),
+                                        enter = fadeIn(animationSpec = effectsSpec) +
+                                            slideInVertically(animationSpec = spatialSpec) { it / 3 },
+                                        exit = fadeOut(animationSpec = fastEffectsSpec) +
+                                            slideOutVertically(animationSpec = spatialSpec) { it / 3 },
                                     ) {
-                                        TopTab.entries.forEach { tab ->
-                                            FloatingToolbarTabPill(
-                                                tab = tab,
-                                                selected = tab == activeTab,
-                                                onClick = { navigateTop(tab) },
-                                            )
+                                        SpeedDialActionsColumn(
+                                            onOpenWake = {
+                                                fabMenuOpen = false
+                                                quickAction = QuickAction.WAKE
+                                            },
+                                            onOpenQuickSsh = {
+                                                fabMenuOpen = false
+                                                quickAction = QuickAction.SSH
+                                            },
+                                            onAddNode = ::openAddNodeSheet,
+                                            horizontalAlignment = Alignment.End,
+                                            modifier = Modifier.padding(bottom = 12.dp),
+                                        )
+                                    }
+
+                                    HorizontalFloatingToolbar(
+                                        expanded = true,
+                                        shape = RoundedCornerShape(32.dp),
+                                        expandedShadowElevation = 6.dp,
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                        colors = FloatingToolbarDefaults.standardFloatingToolbarColors(
+                                            toolbarContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        ),
+                                        floatingActionButton = {
+                                            FloatingToolbarDefaults.VibrantFloatingActionButton(
+                                                onClick = { fabMenuOpen = !fabMenuOpen },
+                                            ) {
+                                                MorphingFabIcon(fabMenuOpen = fabMenuOpen)
+                                            }
+                                        },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.width(toolbarContentWidth),
+                                            horizontalArrangement = Arrangement.Center,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            TopTab.entries.forEach { tab ->
+                                                FloatingToolbarTabPill(
+                                                    tab = tab,
+                                                    selected = tab == activeTopTab,
+                                                    onClick = { navigateTop(tab) },
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -827,6 +878,7 @@ private fun RestorableServersScreen(
     onConsumedOpenAddSheet: () -> Unit,
     pendingWidgetContainerAction: WidgetPendingContainerAction?,
     onConsumePendingWidgetAction: () -> Unit,
+    onOpenDrawer: () -> Unit,
 ) {
     val viewModel: ServersViewModel = koinViewModel()
     val state by viewModel.uiState.collectAsState()
@@ -857,6 +909,7 @@ private fun RestorableServersScreen(
         onConsumedOpenAddSheet = onConsumedOpenAddSheet,
         pendingWidgetContainerAction = pendingWidgetContainerAction,
         onConsumePendingWidgetAction = onConsumePendingWidgetAction,
+        onOpenDrawer = onOpenDrawer,
         viewModel = viewModel,
     )
 }
@@ -872,6 +925,7 @@ private fun RestorableOverviewScreen(
     onQuickSsh: () -> Unit,
     onAddNode: () -> Unit,
     onOpenAudit: (String) -> Unit,
+    onOpenDrawer: () -> Unit,
 ) {
     val viewModel: OverviewViewModel = koinViewModel()
     val state by viewModel.uiState.collectAsState()
@@ -900,13 +954,17 @@ private fun RestorableOverviewScreen(
         onQuickSsh = onQuickSsh,
         onAddNode = onAddNode,
         onOpenAudit = onOpenAudit,
+        onOpenDrawer = onOpenDrawer,
         viewModel = viewModel,
     )
 }
 
 /** Persist only the query and named filter; audit verification/export state stays transient. */
 @Composable
-private fun RestorableAuditScreen(initialSearchQuery: String?) {
+private fun RestorableAuditScreen(
+    initialSearchQuery: String?,
+    onOpenDrawer: () -> Unit,
+) {
     val viewModel: AuditViewModel = koinViewModel()
     val state by viewModel.uiState.collectAsState()
     var restoredQuery by rememberSaveable { mutableStateOf(initialSearchQuery.orEmpty()) }
@@ -933,6 +991,7 @@ private fun RestorableAuditScreen(initialSearchQuery: String?) {
 
     AuditScreen(
         initialSearchQuery = null,
+        onOpenDrawer = onOpenDrawer,
         viewModel = viewModel,
     )
 }
@@ -1132,6 +1191,7 @@ private fun GlassrackNavDisplay(
     onResumeSchedule: (String) -> Unit,
     onClearTerminalHistory: (() -> Unit)?,
     onQuickSsh: () -> Unit,
+    onOpenDrawer: () -> Unit,
 ) {
     val motionScheme = MaterialTheme.motionScheme
     val spatialSpec = motionScheme.defaultSpatialSpec<IntOffset>()
@@ -1169,6 +1229,7 @@ private fun GlassrackNavDisplay(
                     onQuickSsh = onQuickSsh,
                     onAddNode = onAddNode,
                     onOpenAudit = { query -> backStack.navigateTo(GlassrackRoute.Audit(searchQuery = query)) },
+                    onOpenDrawer = onOpenDrawer,
                 )
             }
             entry<GlassrackRoute.Servers> { route ->
@@ -1186,6 +1247,7 @@ private fun GlassrackNavDisplay(
                         onConsumedOpenAddSheet = onConsumedOpenAddSheet,
                         pendingWidgetContainerAction = pendingWidgetAction,
                         onConsumePendingWidgetAction = onConsumePendingWidgetAction,
+                        onOpenDrawer = onOpenDrawer,
                     )
                 }
             }
@@ -1199,6 +1261,7 @@ private fun GlassrackNavDisplay(
                     NodeTargetStatus.NONE, NodeTargetStatus.AVAILABLE -> FilesScreen(
                         selectedServerId = route.selectedServerId,
                         onSelectServer = backStack::selectFilesNode,
+                        onOpenDrawer = onOpenDrawer,
                     )
                 }
             }
@@ -1221,11 +1284,15 @@ private fun GlassrackNavDisplay(
                         pendingOpenServerId = pendingTermServerId?.takeIf { it == route.serverId },
                         pendingInitialCommand = pendingTermCmd?.takeIf { pendingTermServerId == route.serverId },
                         onConsumedPendingLaunch = onConsumedPendingTerminal,
+                        onOpenDrawer = onOpenDrawer,
                     )
                 }
             }
             entry<GlassrackRoute.Audit> { route ->
-                RestorableAuditScreen(initialSearchQuery = route.searchQuery)
+                RestorableAuditScreen(
+                    initialSearchQuery = route.searchQuery,
+                    onOpenDrawer = onOpenDrawer,
+                )
             }
             entry<GlassrackRoute.Settings> {
                 SettingsScreen(
@@ -1235,6 +1302,7 @@ private fun GlassrackNavDisplay(
                     scheduleHealth = scheduleHealth,
                     onResumeSchedule = onResumeSchedule,
                     onClearTerminalHistory = onClearTerminalHistory,
+                    onOpenDrawer = onOpenDrawer,
                 )
             }
         },
@@ -1314,6 +1382,91 @@ private fun BiometricLockGate(
                         else -> "Unlock with Biometrics"
                     },
                     style = MaterialTheme.typography.labelLarge,
+                )
+            }
+        }
+    }
+}
+
+/** Expressive drawer holding the destinations that no longer fit on the floating nav. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GlassrackDrawerSheet(
+    selected: DrawerDestination?,
+    onDestinationClick: (DrawerDestination) -> Unit,
+    onClose: () -> Unit,
+) {
+    val isAmoled = LocalGlassrackDesign.current.isAmoled
+    ModalDrawerSheet(
+        drawerShape = RoundedCornerShape(topEnd = 28.dp, bottomEnd = 28.dp),
+        drawerContainerColor = if (isAmoled) {
+            AmoledPalette.ContainerSurface
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        },
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                ExpressiveShapeBadge(
+                    shape = ExpressiveBadgeShape.Cookie12Sided,
+                    size = 40.dp,
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    icon = Icons.Rounded.Dashboard,
+                    contentDescription = "GRack navigation",
+                )
+                Text(
+                    text = "More",
+                    style = MaterialTheme.typography.headlineSmall,
+                )
+            }
+            FilledTonalIconButton(onClick = onClose) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Close navigation menu",
+                )
+            }
+        }
+        HorizontalDivider(
+            color = if (isAmoled) AmoledPalette.Border else MaterialTheme.colorScheme.outlineVariant,
+        )
+        Spacer(Modifier.height(12.dp))
+        ExpressiveSectionHeader(title = "Destinations")
+        Spacer(Modifier.height(4.dp))
+        Column(modifier = Modifier.padding(horizontal = 12.dp)) {
+            DrawerDestination.entries.forEachIndexed { index, destination ->
+                NavigationDrawerItem(
+                    label = {
+                        Text(
+                            text = destination.label,
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    },
+                    icon = { Icon(destination.icon, contentDescription = null) },
+                    selected = selected == destination,
+                    onClick = { onDestinationClick(destination) },
+                    shape = expressiveGroupItemShape(
+                        index = index,
+                        count = DrawerDestination.entries.size,
+                        outerRadius = 28.dp,
+                    ),
+                    colors = NavigationDrawerItemDefaults.colors(
+                        selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        unselectedContainerColor = Color.Transparent,
+                        selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        selectedTextColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    ),
                 )
             }
         }

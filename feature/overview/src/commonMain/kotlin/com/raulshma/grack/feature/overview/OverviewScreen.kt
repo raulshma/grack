@@ -111,6 +111,7 @@ import com.raulshma.grack.core.designsystem.ExpressiveSectionHeader
 import com.raulshma.grack.core.designsystem.ExpressiveSegmentedPillGroup
 import com.raulshma.grack.core.designsystem.ExpressiveShapeBadge
 import com.raulshma.grack.core.designsystem.LocalGlassrackDesign
+import com.raulshma.grack.core.designsystem.NavigationMenuButton
 import com.raulshma.grack.core.designsystem.SafeModeBadge
 import com.raulshma.grack.core.designsystem.StatusBeacon
 import com.raulshma.grack.core.designsystem.VicoSparkline
@@ -149,6 +150,7 @@ fun OverviewScreen(
     onQuickSsh: () -> Unit = {},
     onAddNode: () -> Unit = {},
     onOpenAudit: (String) -> Unit = {},
+    onOpenDrawer: () -> Unit = {},
     modifier: Modifier = Modifier,
     viewModel: OverviewViewModel = koinViewModel(),
 ) {
@@ -202,12 +204,7 @@ fun OverviewScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    text = "GRack",
-                    style = MaterialTheme.typography.displaySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                NavigationMenuButton(onClick = onOpenDrawer)
                 NodeStatusHeaderPill(
                     totalServers = state.servers.size,
                     onlineCount = onlineCount,

@@ -63,6 +63,7 @@ import com.raulshma.grack.core.designsystem.ExpressiveGroupedItem
 import com.raulshma.grack.core.designsystem.ExpressiveIconTile
 import com.raulshma.grack.core.designsystem.ExpressiveSectionHeader
 import com.raulshma.grack.core.designsystem.LocalGlassrackDesign
+import com.raulshma.grack.core.designsystem.NavigationMenuButton
 import com.raulshma.grack.core.designsystem.monoNumericStyle
 import com.raulshma.grack.core.model.effectivePreset
 import com.raulshma.grack.core.terminal.ExtraKeyCode
@@ -76,6 +77,7 @@ fun TerminalScreen(
     pendingOpenServerId: String? = null,
     pendingInitialCommand: String? = null,
     onConsumedPendingLaunch: () -> Unit = {},
+    onOpenDrawer: () -> Unit = {},
     modifier: Modifier = Modifier,
     viewModel: TerminalViewModel = koinViewModel(),
 ) {
@@ -110,12 +112,7 @@ fun TerminalScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    text = "Terminal",
-                    style = MaterialTheme.typography.displaySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                NavigationMenuButton(onClick = onOpenDrawer)
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = MaterialTheme.colorScheme.secondaryContainer,

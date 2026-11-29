@@ -72,6 +72,7 @@ import com.raulshma.grack.core.designsystem.ExpressiveIconTile
 import com.raulshma.grack.core.designsystem.ExpressiveSearchField
 import com.raulshma.grack.core.designsystem.ExpressiveSectionHeader
 import com.raulshma.grack.core.designsystem.LocalGlassrackDesign
+import com.raulshma.grack.core.designsystem.NavigationMenuButton
 import com.raulshma.grack.core.designsystem.expressiveHorizontalGroupShape
 import com.raulshma.grack.core.designsystem.monoNumericStyle
 import com.raulshma.grack.core.model.AuditEntry
@@ -95,6 +96,7 @@ internal const val AuditFeedbackCardTag = "audit-feedback-card"
 fun AuditScreen(
     modifier: Modifier = Modifier,
     initialSearchQuery: String? = null,
+    onOpenDrawer: () -> Unit = {},
     viewModel: AuditViewModel = koinViewModel(),
 ) {
     val state by viewModel.uiState.collectAsState()
@@ -146,12 +148,7 @@ fun AuditScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.weight(1f),
             ) {
-                Text(
-                    text = "Audit Log",
-                    style = MaterialTheme.typography.displaySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                NavigationMenuButton(onClick = onOpenDrawer)
                 Surface(
                     shape = RoundedCornerShape(999.dp),
                     color = MaterialTheme.colorScheme.secondaryContainer,
