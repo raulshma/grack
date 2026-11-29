@@ -45,6 +45,7 @@ Claims from roadmap v5 (`6785f77..7d3d346`) that rest on code reading and hermet
 
 ## App-level
 
+- [ ] Android device: self-update install completes with Kairn 0.2.1's mutable status receiver — 0.2.0's immutable `PendingIntent` made `PackageInstaller.commit()` fail with "The commit() status receiver should come from a mutable PendingIntent" after download and unknown-sources approval
 - [ ] `adb install -r` over a v1 database: nodes, snippets, tunnels and the audit hash chain intact (schema v2 migration)
 - [ ] POST_NOTIFICATIONS runtime prompt on first launch (Android 13+), once per install
 - [ ] Notification taps deep-link to the right node and screen

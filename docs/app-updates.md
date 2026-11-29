@@ -2,7 +2,7 @@
 
 Glassrack checks GitHub Releases for a newer Android build and can show the release notes
 from the version you upgraded from. The implementation is [Kairn](https://github.com/raulshma/Kairn)
-`0.2.0`, consumed as an Android-only dependency.
+`0.2.1`, consumed as an Android-only dependency.
 
 ## Scope
 
@@ -12,7 +12,7 @@ from the version you upgraded from. The implementation is [Kairn](https://github
   Settings entry, and is otherwise unchanged.
 - **Release source:** Kairn's `GitHubReleaseSource` over `raulshma/grack`, with
   `ReleaseChannel.ALL` for both the source fetch and the update policy. GRack marks every `0.x`
-  release as a prerelease with a plain tag; `ALL` is Kairn 0.2.0's generic way to include such
+  release as a prerelease with a plain tag; `ALL` is Kairn 0.2.1's generic way to include such
   releases. Hosts with other naming schemes can use `ChannelSelector` or `ChannelFilter` instead.
 - **Trigger:** one `STARTUP` check with Kairn's 12 h non-manual cadence, plus a manual check
   from Settings. Automatic checks use conditional requests (ETag/304); no GitHub token.
@@ -31,14 +31,14 @@ from the version you upgraded from. The implementation is [Kairn](https://github
   back to an ephemeral keystore and an installed APK cannot update in place.
 - **Distribution.** The update path assumes a sideloaded APK. `kairn-android` contributes
   `REQUEST_INSTALL_PACKAGES` and a non-exported install-status receiver through manifest
-  merging — do not duplicate either. Kairn 0.2.0 always opens Android Settings to request
+  merging — do not duplicate either. Kairn 0.2.1 always opens Android Settings to request
   unknown-sources permission; it has no grant-only transition. A Play/AAB install cannot
   self-update.
 
 ## Verification
 
 - Android host tests cover the bridge registration and action dispatch.
-- Full verification gate: `./scripts/gate.sh`; `0.2.0` resolves from JitPack.
+- Full verification gate: `./scripts/gate.sh`; `0.2.1` resolves from JitPack.
 
 ### Verified on device — 2026-11-29
 
