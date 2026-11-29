@@ -42,6 +42,8 @@ import com.raulshma.grack.core.ssh.HomelabController
 import com.raulshma.grack.core.terminal.TerminalSessionManager
 import com.raulshma.grack.notify.SurfaceNotifications
 import com.raulshma.grack.notify.WidgetNotifier
+import com.raulshma.grack.updates.AppUpdateOverlays
+import com.raulshma.grack.updates.KairnAppRuntime
 import com.raulshma.grack.feature.settings.SnippetScheduleHealth
 import com.raulshma.grack.worker.TelemetryRefreshWorker
 import com.raulshma.grack.worker.WorkScheduler
@@ -96,6 +98,7 @@ class MainActivity : FragmentActivity(), KoinComponent {
             val preferences by repository.preferences.collectAsState(initial = UserPreferences())
             val servers by repository.servers.collectAsState(initial = emptyList())
             val scheduler: WorkScheduler = koinInject()
+            val appUpdates: KairnAppRuntime = koinInject()
             val scheduleHealth by scheduler.scheduleHealth.collectAsState()
             val refreshHealth by scheduler.refreshHealth.collectAsState()
 
@@ -175,6 +178,7 @@ class MainActivity : FragmentActivity(), KoinComponent {
                         onDismissRecoveryDialog = { recoveryVisible = false },
                         onRetryRefresh = ::retryBackgroundRefresh,
                     )
+                    AppUpdateOverlays(runtime = appUpdates)
                 }
             }
         }

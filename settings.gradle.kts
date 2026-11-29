@@ -25,6 +25,8 @@ dependencyResolutionManagement {
             }
         }
         mavenCentral()
+        // Kairn (app self-update + what's new) is published as a JitPack artifact.
+        maven { url = uri("https://jitpack.io") }
     }
 }
 

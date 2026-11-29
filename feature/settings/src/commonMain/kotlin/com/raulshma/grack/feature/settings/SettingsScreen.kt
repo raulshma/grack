@@ -24,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Animation
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.ManageHistory
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.NetworkCheck
+import androidx.compose.material.icons.rounded.NewReleases
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -49,6 +51,7 @@ import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.Thermostat
@@ -104,6 +107,8 @@ import com.raulshma.grack.core.designsystem.OperationFeedbackBanner
 import com.raulshma.grack.core.designsystem.OperationFeedbackKind
 import com.raulshma.grack.core.designsystem.monoNumericStyle
 import com.raulshma.grack.core.database.BackupRestorePreview
+import com.raulshma.grack.core.model.AppUpdateAction
+import com.raulshma.grack.core.model.AppUpdatesBridge
 import com.raulshma.grack.core.model.AlertMetric
 import com.raulshma.grack.core.model.AlertRule
 import com.raulshma.grack.core.model.ConfirmationLevel
@@ -118,7 +123,9 @@ import com.raulshma.grack.core.model.TemperatureUnit
 import com.raulshma.grack.core.model.TerminalCursorShape
 import com.raulshma.grack.core.model.TerminalThemePreset
 import com.raulshma.grack.core.model.ThemeVariant
+import com.raulshma.grack.core.model.appUpdatesSupported
 import com.raulshma.grack.core.model.currentTimeEpochMs
+import com.raulshma.grack.core.model.openAppUpdates
 import com.raulshma.grack.core.model.parseScheduleSpec
 import com.raulshma.grack.core.model.scheduleStatusLabel
 import com.raulshma.grack.core.model.snippetTargetServers
@@ -1669,6 +1676,139 @@ fun SettingsScreen(
                                 shape = RoundedCornerShape(999.dp),
                             ) {
                                 Text("Restore")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 8. App & updates. Hosted by the Android app; iOS hides the whole section.
+        if (appUpdatesSupported) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ExpressiveSectionHeader("App & Updates")
+                    ExpressiveGroupedCard(itemSpacing = 2.dp) {
+                        ExpressiveGroupedItem(index = 0, count = 4) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                ExpressiveIconTile(
+                                    icon = Icons.Rounded.SystemUpdate,
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
+                                Column {
+                                    Text("Installed version", style = MaterialTheme.typography.bodyLarge)
+                                    Text(
+                                        text = AppUpdatesBridge.versionName?.let { name ->
+                                            "GRack v$name (${AppUpdatesBridge.versionCode})"
+                                        } ?: "Unavailable",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                        ExpressiveGroupedItem(index = 1, count = 4) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    ExpressiveIconTile(
+                                        icon = Icons.Rounded.SystemUpdate,
+                                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    )
+                                    Column {
+                                        Text("Check for updates", style = MaterialTheme.typography.bodyLarge)
+                                        Text(
+                                            text = "Look for a newer release on GitHub",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                FilledTonalButton(
+                                    onClick = { openAppUpdates(AppUpdateAction.CHECK_FOR_UPDATES) },
+                                    shape = RoundedCornerShape(999.dp),
+                                ) {
+                                    Text("Check")
+                                }
+                            }
+                        }
+                        ExpressiveGroupedItem(index = 2, count = 4) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    ExpressiveIconTile(
+                                        icon = Icons.Rounded.NewReleases,
+                                        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    )
+                                    Column {
+                                        Text("What's new", style = MaterialTheme.typography.bodyLarge)
+                                        Text(
+                                            text = "Changes since the version you installed",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                FilledTonalButton(
+                                    onClick = { openAppUpdates(AppUpdateAction.WHATS_NEW) },
+                                    shape = RoundedCornerShape(999.dp),
+                                ) {
+                                    Text("View")
+                                }
+                            }
+                        }
+                        ExpressiveGroupedItem(index = 3, count = 4) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    ExpressiveIconTile(
+                                        icon = Icons.AutoMirrored.Rounded.OpenInNew,
+                                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Column {
+                                        Text("Release history", style = MaterialTheme.typography.bodyLarge)
+                                        Text(
+                                            text = "Open raulshma/grack releases in a browser",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                FilledTonalButton(
+                                    onClick = { openAppUpdates(AppUpdateAction.VIEW_RELEASES) },
+                                    shape = RoundedCornerShape(999.dp),
+                                ) {
+                                    Text("Open")
+                                }
                             }
                         }
                     }

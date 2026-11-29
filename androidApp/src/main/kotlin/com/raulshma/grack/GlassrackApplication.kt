@@ -6,8 +6,10 @@ import android.app.NotificationManager
 import com.raulshma.grack.di.initGlassrackKoin
 import com.raulshma.grack.core.database.AuditRetentionCoordinator
 import com.raulshma.grack.core.database.GlassrackRepository
+import com.raulshma.grack.core.model.AppUpdatesBridge
 import com.raulshma.grack.core.ssh.HomelabController
 import com.raulshma.grack.notify.AlertNotificationCoordinator
+import com.raulshma.grack.updates.KairnAppRuntime
 import com.raulshma.grack.notify.AndroidAlertNotifier
 import com.raulshma.grack.polling.PollingPauseCoordinator
 import com.raulshma.grack.widget.WidgetContainerCache
@@ -25,6 +27,7 @@ class GlassrackApplication : Application(), KoinComponent {
     private val controller: HomelabController by inject()
     private val repository: GlassrackRepository by inject()
     private val workScheduler: WorkScheduler by inject()
+    private val appUpdates: KairnAppRuntime by inject()
 
     override fun onCreate() {
         super.onCreate()
@@ -32,6 +35,7 @@ class GlassrackApplication : Application(), KoinComponent {
             androidContext(this@GlassrackApplication)
             modules(grackAndroidModule)
         }
+        bindAppUpdates()
         createNotificationChannels()
         // Placeholder until the preferences flow immediately supplies the current constraints.
         scheduleBackgroundPolling(pauseOnMetered = false, globalPollIntervalSec = 900)
@@ -39,6 +43,17 @@ class GlassrackApplication : Application(), KoinComponent {
         startPollingHygiene()
         startAuditRetentionPruning()
         startScheduledRuns()
+    }
+
+    /**
+     * Exposes the Android-only update runtime to shared Settings and starts the automatic
+     * startup check. iOS leaves the bridge unbound and hides the entry point.
+     */
+    private fun bindAppUpdates() {
+        AppUpdatesBridge.versionName = appUpdates.versionName
+        AppUpdatesBridge.versionCode = appUpdates.versionCode
+        AppUpdatesBridge.actionHandler = appUpdates::handle
+        appUpdates.start()
     }
 
     private fun startAlertNotifications() {

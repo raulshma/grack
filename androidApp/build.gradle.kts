@@ -39,6 +39,16 @@ dependencies {
     implementation(libs.koin.compose)
     implementation(libs.kermit)
 
+    // Kairn self-update stack. All of these are Android/JVM-only artifacts; the shared
+    // module never references them (see AppUpdatesBridge in core:model).
+    implementation(libs.kairn.core)
+    implementation(libs.kairn.whatsnew)
+    implementation(libs.kairn.http.okhttp)
+    implementation(libs.kairn.source.github)
+    implementation(libs.kairn.storage.datastore)
+    implementation(libs.kairn.android)
+    implementation(libs.kairn.ui.compose)
+
     implementation(libs.compose.uiToolingPreview)
     debugImplementation(libs.compose.uiTooling)
 

@@ -6,6 +6,7 @@ import com.raulshma.grack.core.terminal.SshSessionNotifier
 import com.raulshma.grack.feature.servers.ContentResolverTransferStreams
 import com.raulshma.grack.feature.servers.TransferStreams
 import com.raulshma.grack.notify.AndroidSshSessionNotifier
+import com.raulshma.grack.updates.KairnAppRuntime
 import com.raulshma.grack.worker.WorkScheduler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,4 +26,6 @@ val grackAndroidModule: Module = module {
     single<TransferStreams> { ContentResolverTransferStreams(androidContext()) }
     // Phase 7: foreground-service lifecycle + heads-ups for live terminal sessions.
     single<SshSessionNotifier> { AndroidSshSessionNotifier(androidContext()) }
+    // App self-update: Android-only Kairn runtime, reachable from shared UI via AppUpdatesBridge.
+    single { KairnAppRuntime.create(androidContext(), get()) }
 }
