@@ -228,6 +228,18 @@ fun ContainersPane(
             }
         }
 
+        val shownContainers = filteredStacks.sumOf { (_, containers) -> containers.size } + filteredStandalone.size
+        Text(
+            text = "${
+                containerStateSummary(
+                    filteredStacks.flatMap { (_, containers) -> containers } + filteredStandalone,
+                )
+            } · showing $shownContainers of $totalContainers",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+        )
+
         ContainerFeedbackBanner(
             feedback = state.feedback,
             onDismiss = viewModel::clearFeedback,

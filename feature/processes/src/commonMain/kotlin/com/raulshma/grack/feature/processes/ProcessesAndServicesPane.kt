@@ -191,6 +191,13 @@ fun ProcessesPane(
             }
         }
 
+        Text(
+            text = processResultSummary(filtered.size, state.processes.size),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+        )
+
         ProcessFeedbackBanner(
             feedback = state.feedback,
             onDismiss = viewModel::clearMessage,
