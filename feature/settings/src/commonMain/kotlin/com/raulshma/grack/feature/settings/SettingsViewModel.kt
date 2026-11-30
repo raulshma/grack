@@ -463,7 +463,9 @@ class SettingsViewModel private constructor(
 
     /** Snapshot the fully resolved command and target list before any node is dispatched. */
     fun prepareRunbookExecution(snippet: Snippet, values: Map<String, String> = emptyMap()) {
-        if (_runbookExecution.value.isRunning) return
+        // Re-preparing under a staged gate or biometric prompt would leave confirm() holding
+        // the old command/targets while the sheet displays the new ones.
+        if (!canReprepareRunbook(_runbookExecution.value)) return
         val resolved = substituteRunbookVariables(snippet.commandTemplate, values)
         val targets = snippetTargetServers(uiState.value.servers, snippet.targetTags)
         val preview = RunbookExecutionPreview(
@@ -549,7 +551,10 @@ class SettingsViewModel private constructor(
                 .map { it.serverId }.toSet()
             allTargets.filter { it.id in retryIds }
         } else allTargets
-        if (targets.isEmpty()) return
+        if (targets.isEmpty()) {
+            _runbookExecution.update { it.copy(isRunning = false) }
+            return
+        }
 
         _runbookExecution.update { state ->
             state.copy(
@@ -642,7 +647,10 @@ class SettingsViewModel private constructor(
     }
 
     fun retryFailedRunbookNodes() {
+        // Reserve synchronously: two rapid taps before the coroutine starts would otherwise
+        // dispatch the same failed rows twice.
         if (_runbookExecution.value.isRunning) return
+        _runbookExecution.update { it.copy(isRunning = true) }
         runbookJob = viewModelScope.launch { executeRunbook(retryFailuresOnly = true) }
     }
 

@@ -25,7 +25,14 @@ fun filterLogLinesDetailed(
             reason = "Invalid regular expression: $query",
             text = logsText,
         )
-    val lines = logsText.lines().filter { regex.containsMatchIn(it) }
+    // Matching itself can throw for pathological patterns; report that as an invalid pattern
+    // instead of letting it escape into composition.
+    val lines = runCatching { logsText.lines().filter { regex.containsMatchIn(it) } }.getOrNull()
+        ?: return LogLineFilterResult.InvalidPattern(
+            pattern = query,
+            reason = "Invalid regular expression: $query",
+            text = logsText,
+        )
     return LogLineFilterResult.Filtered(lines, lines.joinToString("\n"))
 }
 

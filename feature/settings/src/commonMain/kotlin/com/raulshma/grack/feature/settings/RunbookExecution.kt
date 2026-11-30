@@ -20,6 +20,10 @@ object RunbookInputPolicy {
         missingFor(preview, values).isEmpty() && preview.targetIds.isNotEmpty()
 }
 
+/** Re-preparing over a staged gate would leave confirm() holding the old snapshot. */
+internal fun canReprepareRunbook(state: RunbookExecutionState): Boolean =
+    !state.isRunning && !state.pendingConfirmation && !state.isAuthenticating
+
 /** Sheet subtitle: terminal nodes over the whole captured target set, plus live work. */
 internal fun runbookProgressLabel(state: RunbookExecutionState): String {
     val rows = state.rows

@@ -46,8 +46,10 @@ fun operationDetail(raw: String, maxChars: Int = 400, headChars: Int = 200): Str
         .filter(String::isNotEmpty)
         .joinToString(" ")
     if (normalized.length <= maxChars) return normalized
-    val tailChars = (maxChars - headChars - 1).coerceAtLeast(0)
-    return normalized.take(headChars) + "…" + normalized.takeLast(tailChars)
+    // Reserve one character for the ellipsis so even a tiny budget is respected exactly.
+    val head = headChars.coerceAtMost((maxChars - 1).coerceAtLeast(0))
+    val tailChars = (maxChars - head - 1).coerceAtLeast(0)
+    return normalized.take(head) + "…" + normalized.takeLast(tailChars)
 }
 
 fun SshExecResult.toOperationFeedback(

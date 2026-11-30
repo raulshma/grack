@@ -80,6 +80,23 @@ fun transferBatchSummary(decisions: List<TransferTargetDecision>): String {
     }.joinToString(" · ")
 }
 
+/** A partial batch names the successful mutations as well as the one that stopped it. */
+internal fun batchFailureMessage(
+    verb: String,
+    completed: Int,
+    itemName: String,
+    reason: String,
+    detail: String? = null,
+): String {
+    val suffix = detail?.takeIf(String::isNotBlank)?.let { " — $it" }.orEmpty()
+    return if (completed == 0) {
+        "$verb $reason: $itemName$suffix"
+    } else {
+        "$verb completed for $completed ${if (completed == 1) "item" else "items"} " +
+            "before it $reason: $itemName$suffix"
+    }
+}
+
 /** Keep session transfer history and visible transfer rows bounded. */
 const val MAX_RETAINED_TRANSFER_RECEIPTS = 100
 const val MAX_ACTIVE_TRANSFER_ROWS = 50

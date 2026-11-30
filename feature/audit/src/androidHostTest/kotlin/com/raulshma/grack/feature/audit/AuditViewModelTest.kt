@@ -322,6 +322,13 @@ class AuditViewModelTest {
             h.viewModel.reportExportSuccess("csv", AuditExportScope.CURRENT_VIEW, csv.inScopeEventCount)
             val success = h.viewModel.uiState.first { it.feedback != null }
             assertTrue(success.feedback!!.message.contains("1 filtered audit event as CSV"))
+
+            // An unknown count must never be reported as a fabricated zero.
+            h.viewModel.clearFeedback()
+            h.viewModel.reportExportSuccess("json", AuditExportScope.CURRENT_VIEW, null)
+            val unknown = h.viewModel.uiState.first { it.feedback != null }
+            assertTrue(unknown.feedback!!.message.contains("exact event count was not available"))
+            assertFalse(unknown.feedback!!.message.contains("0 filtered"))
         }
     }
 

@@ -4,6 +4,14 @@ import com.raulshma.grack.core.terminal.ExtraKeyCode
 import com.raulshma.grack.core.terminal.ManagedTerminalTab
 import com.raulshma.grack.core.terminal.TerminalConnectionState
 
+/** A key confirmation without its captured key cannot deliver anything; report it instead. */
+internal fun broadcastKeyError(kind: TerminalConfirmationKind, hasKey: Boolean): String? =
+    if (kind == TerminalConfirmationKind.BROADCAST_KEY && !hasKey) {
+        "Cannot send the confirmed key: its key code was missing"
+    } else {
+        null
+    }
+
 /** CTRL/ALT are latched locally around the next keystroke, never broadcast as input. */
 fun isLocalModifierKey(code: ExtraKeyCode): Boolean =
     code == ExtraKeyCode.CTRL || code == ExtraKeyCode.ALT

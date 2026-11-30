@@ -1131,11 +1131,18 @@ class OverviewViewModel(
             try {
                 val container = pinnedContainer(pending.server, pending.containerName)
                 val res = controller.performContainerAction(pending.server, container, pending.action)
-                refreshPinnedServer(pending.server)
-                _statusBanner.value = if (res.exitCode == 0) {
+                val refreshError = refreshPinnedServer(pending.server)
+                val outcome = if (res.exitCode == 0) {
                     "${container.name}: ${pending.action.label} succeeded"
                 } else {
                     "${container.name}: ${pending.action.label} failed (exit ${res.exitCode})"
+                }
+                // A successful action whose refresh failed is only partially successful;
+                // hiding that would leave stale pinned tiles looking current.
+                _statusBanner.value = if (refreshError == null) {
+                    outcome
+                } else {
+                    "$outcome · refresh: $refreshError"
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled

@@ -143,6 +143,31 @@ class ProcessDisplayPolicyTest {
     }
 
     @Test
+    fun ascendingCpuSortDoesNotPromoteNonFiniteReadings() {
+        val unknown = proc(101, Float.NEGATIVE_INFINITY, 1f, "unknown")
+        val real = proc(102, 20f, 1f, "real")
+        assertEquals(
+            listOf(101, 102),
+            filterAndSortProcesses(
+                listOf(unknown, real),
+                "",
+                ProcessSort.CPU,
+                ProcessSortDirection.ASCENDING,
+            ).map { it.pid },
+        )
+        val original = SystemdUnit(
+            name = "web.service",
+            loadState = "loaded",
+            activeState = SystemdActiveState.ACTIVE,
+            subState = "running",
+            description = "old description",
+        )
+        val refreshed = original.copy(description = "new description")
+        assertEquals(refreshed, refreshedJournalUnit(listOf(refreshed), original))
+        assertEquals(null, refreshedJournalUnit(emptyList(), original))
+    }
+
+    @Test
     fun unknownSystemdStateIsReachableUnderInactive() {
         assertTrue(matchesServiceStateFilter(SystemdActiveState.UNKNOWN, ServiceStateFilter.INACTIVE))
         assertFalse(matchesServiceStateFilter(SystemdActiveState.UNKNOWN, ServiceStateFilter.ACTIVE))

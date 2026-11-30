@@ -206,7 +206,9 @@ class ActionGate(
                 if (approved) {
                     executeConfirmed(request)
                 } else {
-                    block(request, "Biometric confirmation cancelled")
+                    // The operator declined the prompt; that is a cancellation everywhere
+                    // else in the app, not a BLOCKED policy refusal.
+                    cancelEffect(request, "Biometric confirmation cancelled")
                 }
             } catch (cancel: CancellationException) {
                 withContext(NonCancellable) {

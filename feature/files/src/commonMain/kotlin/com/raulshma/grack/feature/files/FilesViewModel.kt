@@ -683,6 +683,10 @@ class FilesViewModel(
 
     /** Streams [entry] into the FileKit-saver destination [destination]. */
     fun prepareFileDownload(server: Server, entry: RemoteFileEntry, destination: PlatformFile) {
+        if (filesState(server.id).pendingTransferConfirmation != null) {
+            setFilesMessage(server.id, "A transfer confirmation is already open; approve or dismiss it first")
+            return
+        }
         if (requiresTransferConfirmation(entry.sizeBytes)) {
             pendingDownloads[server.id] = PendingDownloadPick(server, entry, destination)
             updateFiles(server.id) {
@@ -715,13 +719,19 @@ class FilesViewModel(
         // Capture the directory before asynchronous FileKit metadata lookup. A later node or
         // directory selection must not redirect this upload or its retry.
         val directory = normalizeRemotePath(destinationDirectory) ?: filesState(server.id).currentPath
+        if (filesState(server.id).pendingTransferConfirmation != null) {
+            setFilesMessage(server.id, "A transfer confirmation is already open; approve or dismiss it first")
+            return
+        }
         val started = currentTimeEpochMs()
         viewModelScope.launch {
             var localName: String? = null
             var size: Long? = null
             try {
                 localName = safeTransferFileName(withContext(ioDispatcher) { streams.displayName(source) })
-                size = withContext(ioDispatcher) { streams.sizeOf(source) }
+                // A negative size means the platform could not stat the file; never carry it
+                // as a real byte count into preflight/progress.
+                size = withContext(ioDispatcher) { streams.sizeOf(source) }.takeIf { it >= 0L } ?: -1L
                 preflightFileUpload(server, source, directory, localName, size)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1389,13 +1399,14 @@ class FilesViewModel(
         }
     }
 
-    /**
+/**
      * Runs one audited controller operation per item (delete when [ManagedItem.toPath] is
      * null, move otherwise), mirroring the node-copy queue: the batch stops at the first
      * failed or cancelled item, and the listing is refreshed whatever the outcome.
      */
     private suspend fun runManagedBatch(server: Server, verb: String, items: List<ManagedItem>) {
         var stopped = false
+        var completed = 0
         for (item in items) {
             try {
                 if (item.toPath == null) {
@@ -1403,18 +1414,22 @@ class FilesViewModel(
                 } else {
                     controller.moveRemotePath(server, item.fromPath, item.toPath)
                 }
+                completed++
             } catch (timeout: TimeoutCancellationException) {
-                setFilesMessage(server.id, "$verb timed out: ${item.displayName}")
+                setFilesMessage(server.id, batchFailureMessage(verb, completed, item.displayName, "timed out"))
                 stopped = true
                 break
             } catch (cancelled: CancellationException) {
                 // Scope teardown rethrows; an explicit user cancel surfaces as a status.
                 if (!viewModelScope.isActive) throw cancelled
-                setFilesMessage(server.id, "$verb cancelled: ${item.displayName}")
+                setFilesMessage(server.id, batchFailureMessage(verb, completed, item.displayName, "cancelled"))
                 stopped = true
                 break
             } catch (failed: Throwable) {
-                setFilesMessage(server.id, "$verb failed: ${item.displayName} — ${failed.message}")
+                setFilesMessage(
+                    server.id,
+                    batchFailureMessage(verb, completed, item.displayName, "failed", failed.message),
+                )
                 stopped = true
                 break
             }

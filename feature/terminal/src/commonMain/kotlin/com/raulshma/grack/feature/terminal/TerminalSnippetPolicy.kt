@@ -3,6 +3,9 @@ package com.raulshma.grack.feature.terminal
 import com.raulshma.grack.core.ssh.extractRunbookVariables
 import com.raulshma.grack.core.ssh.substituteRunbookVariables
 
+/** Settings and Terminal must reject the same literally typed placeholder text. */
+private val PLACEHOLDER_VALUE = Regex("\\{\\{[^}]+\\}\\}")
+
 /** Live input status for the snippet variable dialog, shared by the sheet and the VM. */
 data class SnippetInputStatus(
     val missing: List<String>,
@@ -18,7 +21,10 @@ fun evaluateSnippetInputs(commandTemplate: String, values: Map<String, String>):
     val filled = values.mapValues { it.value.trim() }.filterValues { it.isNotEmpty() }
     val missing = extractRunbookVariables(commandTemplate)
         .distinct()
-        .filter { filled[it].isNullOrBlank() }
+        .filter { name ->
+            val value = filled[name]
+            value.isNullOrBlank() || PLACEHOLDER_VALUE.containsMatchIn(value)
+        }
     return SnippetInputStatus(
         missing = missing,
         resolvedCommand = substituteRunbookVariables(commandTemplate, filled),

@@ -197,7 +197,15 @@ internal fun mergeActionFeedback(
         current.retryAction == AuditRetryAction.PRUNE &&
         incoming.severity == AuditFeedbackSeverity.FAILURE &&
         incoming.retryAction != AuditRetryAction.PRUNE
-    return if (keepPrune) incoming.copy(retryAction = AuditRetryAction.PRUNE) else incoming
+    val merged = if (keepPrune) incoming.copy(retryAction = AuditRetryAction.PRUNE) else incoming
+    // A later failed check must not erase the fact that a prune actually removed entries.
+    return if (current?.severity == AuditFeedbackSeverity.SUCCESS &&
+        incoming.severity == AuditFeedbackSeverity.FAILURE
+    ) {
+        merged.copy(message = "${merged.message} ${current.message}")
+    } else {
+        merged
+    }
 }
 
 /**
@@ -498,8 +506,12 @@ class AuditViewModel(
         _feedback.value = AuditActionFeedback(
             message = when (scope) {
                 AuditExportScope.FULL_LEDGER -> AuditExportContract.successMessage(format)
-                AuditExportScope.CURRENT_VIEW ->
-                    AuditExportContract.filteredSuccessMessage(format, eventCount ?: 0)
+                AuditExportScope.CURRENT_VIEW -> if (eventCount == null) {
+                    "Exported ${AuditExportContract.displayName(format)}. Search, category, outcome, and " +
+                        "date range were applied; the exact event count was not available."
+                } else {
+                    AuditExportContract.filteredSuccessMessage(format, eventCount)
+                }
             },
             severity = AuditFeedbackSeverity.SUCCESS,
         )

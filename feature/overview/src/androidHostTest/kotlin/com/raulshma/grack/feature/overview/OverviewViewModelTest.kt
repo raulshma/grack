@@ -617,6 +617,32 @@ class OverviewViewModelTest {
     }
 
     @Test
+    fun aSucceededTileActionStillReportsAFailedContainerRefresh() = runTest {
+        val pinned = DashboardTile(
+            id = "tile-web",
+            dashboardId = "dash-main",
+            serverId = nodeA.id,
+            tileType = TileType.PINNED_CONTAINER,
+            containerName = "web",
+        )
+        withHarness(listOf(nodeA), listOf(pinned)) { h ->
+            h.ssh.handler = { _, command ->
+                if (command.contains("===PS===")) {
+                    SshExecResult(-1, "", "container listing unreachable", 1L)
+                } else {
+                    SshExecResult(0, "ok", "", 1L)
+                }
+            }
+            h.viewModel.triggerPinnedContainer(nodeA, "web", ContainerAction.STOP)
+            h.viewModel.confirmTileContainerAction()
+            testScheduler.runCurrent()
+
+            val banner = h.state().statusBanner.orEmpty()
+            assertTrue(banner.contains("· refresh:"))
+        }
+    }
+
+    @Test
     fun definitiveIdempotentFailureCanRetryButTransportFailureCannot() = runTest {
         withHarness { h ->
             val definitive = h.repository.startJob(nodeA.id, nodeA.name, "Container Start: web", "docker start web", 1_000L)

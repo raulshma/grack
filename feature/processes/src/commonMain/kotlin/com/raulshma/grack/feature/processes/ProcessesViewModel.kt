@@ -326,7 +326,15 @@ class ProcessesViewModel private constructor(
 
     private suspend fun refreshServicesAfterMutation(server: Server): OperationFeedback? = try {
         val (units, crons) = controller.fetchSystemdAndCron(server)
-        _uiState.update { it.copy(units = units, crons = crons) }
+        _uiState.update { state ->
+            val journal = refreshedJournalUnit(units, state.journalUnit)
+            state.copy(
+                units = units,
+                crons = crons,
+                journalUnit = journal,
+                journalTarget = journal?.let { journalKey(server.id, it) },
+            )
+        }
         null
     } catch (_: CancellationException) {
         cancelledOperationFeedback("refresh services and cron jobs on ${server.name}")

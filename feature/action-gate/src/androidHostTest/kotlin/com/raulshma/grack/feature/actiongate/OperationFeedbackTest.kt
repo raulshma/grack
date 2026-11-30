@@ -62,6 +62,13 @@ class OperationFeedbackTest {
     }
 
     @Test
+    fun detailNeverExceedsItsBudgetWhenTheHeadIsLargerThanTheMax() {
+        val detail = operationDetail("abcdefghij", maxChars = 5, headChars = 10)
+        assertEquals(5, detail.length)
+        assertEquals("abcd…", detail)
+    }
+
+    @Test
     fun retryAffordanceOnlyAppearsForASafeCallback() {
         assertNull(primary.safeRetryLabel())
         assertNull(

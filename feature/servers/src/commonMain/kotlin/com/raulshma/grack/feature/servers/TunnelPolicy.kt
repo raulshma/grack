@@ -2,6 +2,19 @@ package com.raulshma.grack.feature.servers
 
 import com.raulshma.grack.core.model.PortForwardTunnel
 
+/** Tunnel ids are generated from a bounded attempt sequence, never an unbounded random loop. */
+internal fun nextTunnelId(existing: Set<String>, attempt: Int, sizeFallback: Int = 0): String {
+    val base = 10_000 + (kotlin.math.abs(attempt) % 90_000)
+    var candidate = "tun-$base"
+    var step = 0
+    while (candidate in existing && step < 90_000) {
+        step++
+        candidate = "tun-${10_000 + ((base - 10_000 + step) % 90_000)}"
+    }
+    // A saturated namespace still gets a distinct id from the current definition count.
+    return if (candidate in existing) "tun-$sizeFallback-$attempt" else candidate
+}
+
 enum class TunnelOperation { OPENING, CLOSING }
 
 data class TunnelRuntimeState(

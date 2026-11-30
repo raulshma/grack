@@ -10,6 +10,7 @@ import com.raulshma.grack.core.terminal.TerminalTabHandle
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -62,6 +63,22 @@ class TerminalPolicyTest {
         )
         assertEquals(listOf(BroadcastTarget("a", "title-a")), connectedBroadcastTargets(tabs))
         assertTrue(connectedBroadcastTargets(emptyList()).isEmpty())
+    }
+
+    @Test
+    fun aLiteralPlaceholderValueIsNotSentAsASubstitution() {
+        val status = evaluateSnippetInputs(
+            "systemctl {{action}} {{service}}",
+            mapOf("action" to "{{action}}", "service" to "sshd"),
+        )
+        assertEquals(listOf("action"), status.missing)
+        assertEquals(false, status.canRun)
+        assertNotNull(broadcastKeyError(TerminalConfirmationKind.BROADCAST_KEY, hasKey = false))
+        assertEquals(
+            null,
+            broadcastKeyError(TerminalConfirmationKind.BROADCAST_KEY, hasKey = true),
+        )
+        assertEquals(null, broadcastKeyError(TerminalConfirmationKind.SNIPPET, hasKey = false))
     }
 
     @Test

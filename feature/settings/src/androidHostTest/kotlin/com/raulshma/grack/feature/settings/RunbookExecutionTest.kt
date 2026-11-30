@@ -140,6 +140,15 @@ class RunbookExecutionTest {
     private suspend fun Harness.state() = viewModel.runbookExecution.first()
 
     @Test
+    fun aStagedConfirmationCannotBeRepreparedUnderneathItself() {
+        val idle = RunbookExecutionState()
+        assertTrue(canReprepareRunbook(idle))
+        assertEquals(false, canReprepareRunbook(idle.copy(isRunning = true)))
+        assertEquals(false, canReprepareRunbook(idle.copy(pendingConfirmation = true)))
+        assertEquals(false, canReprepareRunbook(idle.copy(isAuthenticating = true)))
+    }
+
+    @Test
     fun previewSnapshotsResolvedCommandTargetsAndMissingVariables() = runTest {
         withHarness(this) { h ->
             h.viewModel.prepareRunbookExecution(snippet, mapOf("service" to "sshd"))

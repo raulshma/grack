@@ -61,6 +61,8 @@ data class ContainersUiState(
     /** Counts behind [activeTransitionIds]; overlapping actions never clear each other's spinner. */
     val transitionCounts: Map<String, Int> = emptyMap(),
     val logsContainer: ContainerInfo? = null,
+    /** Container ids repeat across nodes; the log sheet is scoped to one node as well. */
+    val logsServerId: String? = null,
     val logsText: String = "",
     val isLoadingLogs: Boolean = false,
     val logsFeedback: OperationFeedback? = null,
@@ -507,7 +509,8 @@ class ContainersViewModel private constructor(
         _uiState.update { state ->
             state.copy(
                 logsContainer = container,
-                logsText = if (state.logsContainer?.id == container.id &&
+                logsServerId = server.id,
+                logsText = if (state.logsServerId == server.id && state.logsServerId == server.id && state.logsContainer?.id == container.id &&
                     state.logsText.isNotBlank() &&
                     !isContainerLogsPlaceholder(state.logsText) &&
                     !state.logsText.startsWith("Loading logs for ")
@@ -526,7 +529,7 @@ class ContainersViewModel private constructor(
             try {
                 val logs = controller.fetchContainerLogs(server, container)
                 _uiState.update { state ->
-                    if (state.logsContainer?.id != container.id) state else state.copy(
+                    if (state.logsServerId != server.id || state.logsContainer?.id != container.id) state else state.copy(
                         logsText = logs.ifBlank { "(no log output)" },
                         logsFeedback = null,
                     )
@@ -535,7 +538,7 @@ class ContainersViewModel private constructor(
                 throw cancel
             } catch (error: Throwable) {
                 _uiState.update { state ->
-                    if (state.logsContainer?.id != container.id) state else state.copy(
+                    if (state.logsServerId != server.id || state.logsContainer?.id != container.id) state else state.copy(
                         logsText = state.logsText.takeUnless {
                             it.isBlank() || it.startsWith("Loading logs for ")
                         } ?: "(logs unavailable)",
@@ -546,7 +549,7 @@ class ContainersViewModel private constructor(
                 if (logsLoadJob === currentJob) {
                     logsLoadJob = null
                     _uiState.update { state ->
-                        if (state.logsContainer?.id == container.id) state.copy(isLoadingLogs = false) else state
+                        if (state.logsServerId == server.id && state.logsContainer?.id == container.id) state.copy(isLoadingLogs = false) else state
                     }
                 }
             }
@@ -557,7 +560,7 @@ class ContainersViewModel private constructor(
 
     /** Toggles the untimed `logs -f` follow stream for the open logs sheet. */
     fun toggleFollowLogs(server: Server, container: ContainerInfo) {
-        if (_uiState.value.logsContainer?.id != container.id) return
+        if (_uiState.value.logsServerId != server.id || _uiState.value.logsContainer?.id != container.id) return
         val current = followJob
         if (current?.isActive == true) {
             current.cancel()
@@ -568,12 +571,12 @@ class ContainersViewModel private constructor(
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             val currentJob = coroutineContext[Job]
             _uiState.update { state ->
-                if (state.logsContainer?.id == container.id) state.copy(isFollowingLogs = true) else state
+                if (state.logsServerId == server.id && state.logsContainer?.id == container.id) state.copy(isFollowingLogs = true) else state
             }
             try {
                 val result = controller.followContainerLogs(server, container) { chunk ->
                     _uiState.update { state ->
-                        if (state.logsContainer?.id != container.id) return@update state
+                        if (state.logsServerId != server.id || state.logsContainer?.id != container.id) return@update state
                         state.copy(
                             logsText = appendLogChunk(state.logsText, chunk, MAX_FOLLOW_BUFFER_CHARS),
                         )
@@ -581,7 +584,7 @@ class ContainersViewModel private constructor(
                 }
                 if (result.exitCode != 0) {
                     _uiState.update { state ->
-                        if (state.logsContainer?.id != container.id) state else state.copy(
+                        if (state.logsServerId != server.id || state.logsContainer?.id != container.id) state else state.copy(
                             logsFeedback = result.toOperationFeedback(
                                 successMessage = "Completed: log follow for ${container.name}.",
                                 actionDescription = "follow logs for ${container.name}",
@@ -593,7 +596,7 @@ class ContainersViewModel private constructor(
                 throw cancel
             } catch (error: Throwable) {
                 _uiState.update { state ->
-                    if (state.logsContainer?.id != container.id) state else state.copy(
+                    if (state.logsServerId != server.id || state.logsContainer?.id != container.id) state else state.copy(
                         logsFeedback = error.toOperationFeedback("follow logs for ${container.name}"),
                     )
                 }
@@ -602,7 +605,7 @@ class ContainersViewModel private constructor(
                 if (stillCurrent) followJob = null
                 if (stillCurrent) {
                     _uiState.update { state ->
-                        if (state.logsContainer?.id == container.id) state.copy(isFollowingLogs = false) else state
+                        if (state.logsServerId == server.id && state.logsContainer?.id == container.id) state.copy(isFollowingLogs = false) else state
                     }
                 }
             }

@@ -16,6 +16,16 @@ class TunnelPolicyTest {
     )
 
     @Test
+    fun tunnelIdGenerationIsBoundedAndCollisionFree() {
+        val existing = (10_000..10_020).mapTo(mutableSetOf()) { "tun-$it" }
+        val next = nextTunnelId(existing, attempt = 3, sizeFallback = existing.size)
+        assertTrue(next !in existing)
+        assertEquals(next, nextTunnelId(existing, attempt = 3, sizeFallback = existing.size))
+        val outside = nextTunnelId(emptySet(), attempt = 0)
+        assertTrue(outside.startsWith("tun-"))
+    }
+
+    @Test
     fun everyKnownCauseIsClassifiedFromNestedExceptions() {
         assertEquals(TunnelFailureKind.PORT_IN_USE, tunnelFailureKind(Exception("Address already in use")))
         assertEquals(

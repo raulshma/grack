@@ -29,6 +29,23 @@ class AuditPolicyTest {
     }
 
     @Test
+    fun aFailedFollowUpCannotEraseASuccessfulPrune() {
+        val prune = AuditActionFeedback(
+            "Pruned 12 audit entries older than 90 days.",
+            AuditFeedbackSeverity.SUCCESS,
+        )
+        val failedVerify = AuditActionFeedback(
+            "The audit chain could not be checked.",
+            AuditFeedbackSeverity.FAILURE,
+            AuditRetryAction.VERIFY_CHAIN,
+        )
+        val merged = mergeActionFeedback(prune, failedVerify)
+        assertTrue(merged.message.contains("Pruned 12 audit entries"))
+        assertTrue(merged.message.contains("could not be checked"))
+        assertEquals(AuditRetryAction.VERIFY_CHAIN, merged.retryAction)
+    }
+
+    @Test
     fun equalTimestampsKeepOneStableOrder() {
         fun entry(id: String) = AuditEntry(
             id = id,

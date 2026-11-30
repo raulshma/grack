@@ -385,6 +385,12 @@ class TerminalViewModel(
     fun dismissSnippetVars() { _pendingVars.value = null }
     fun confirmPendingExecution() {
         val pending = _pendingConfirmation.value ?: return
+        val keyError = broadcastKeyError(pending.kind, pending.key != null)
+        if (keyError != null) {
+            _pendingConfirmation.value = null
+            _error.value = keyError
+            return
+        }
         _pendingConfirmation.value = null
         val delivery = reconcileConfirmationTargets(pending, _tabs())
         if (delivery.targetTabIds.isEmpty()) {
@@ -404,6 +410,7 @@ class TerminalViewModel(
                 targetIds.forEach { sessionManager.sendText(it, pending.command.orEmpty()) }
             }
             TerminalConfirmationKind.BROADCAST_KEY -> {
+                // Validated before the confirmation was consumed above.
                 val key = pending.key ?: return
                 targetIds.forEach { sessionManager.sendExtraKey(it, key) }
             }

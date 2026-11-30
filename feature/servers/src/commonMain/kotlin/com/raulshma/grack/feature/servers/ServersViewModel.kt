@@ -46,7 +46,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlin.random.Random
 
 data class ServersUiState(
     val servers: List<ServerRuntimeState> = emptyList(),
@@ -192,6 +191,8 @@ class ServersViewModel(
 
     private val _inventoryFilters = MutableStateFlow(InventoryFilters())
     private val _selectedNodeIds = MutableStateFlow<Set<String>>(emptySet())
+    private var tunnelIdAttempt = 0
+
     private val _bulkReceipts = MutableStateFlow<Map<String, String>>(emptyMap())
     private val _credentialReadiness = MutableStateFlow<Map<String, CredentialReadiness>>(emptyMap())
 
@@ -637,6 +638,9 @@ class ServersViewModel(
     fun runBulkAction(action: BulkNodeAction) {
         val ids = _selectedNodeIds.value
         if (ids.isEmpty()) return
+        // Receipts describe this bulk run only; keep results of earlier selections from
+        // appearing under nodes that were not part of it.
+        _bulkReceipts.value = emptyMap()
         viewModelScope.launch {
             val prefs = uiState.value.preferences
             ids.forEach { id ->
@@ -739,7 +743,14 @@ class ServersViewModel(
 
     /** Refreshes every node in the inventory — the pull-to-refresh path on the inventory pane. */
     fun pollAllServers() {
-        if (_polling.value.isNotEmpty()) return
+        if (_polling.value.isNotEmpty()) {
+            val busyId = _polling.value.firstOrNull()
+            if (busyId != null) {
+                val name = uiState.value.servers.firstOrNull { it.server.id == busyId }?.server?.name ?: busyId
+                setServerMessage(busyId, "Poll already in progress for $name")
+            }
+            return
+        }
         val servers = uiState.value.servers.map { it.server }
         if (servers.isEmpty()) return
         servers.forEach { pollServer(it) }
@@ -879,10 +890,11 @@ class ServersViewModel(
                 runtime.boundLocalPort?.let { id to it }
             }
         }.toMap()
-        var id: String
-        do {
-            id = "tun-${Random.nextInt(10000, 99999)}"
-        } while (uiState.value.tunnels.any { it.id == id })
+        val id = nextTunnelId(
+            uiState.value.tunnels.mapTo(mutableSetOf()) { it.id },
+            tunnelIdAttempt++,
+            uiState.value.tunnels.size,
+        )
         val candidate = PortForwardTunnel(
             id = id,
             serverId = serverId,

@@ -71,7 +71,7 @@ fun filterAndSortProcesses(
         ProcessSort.CPU -> if (direction == ProcessSortDirection.DESCENDING) {
             compareByDescending<ProcessInfo> { finite(it.cpuPct) }
         } else {
-            compareBy<ProcessInfo> { it.cpuPct }
+            compareBy<ProcessInfo> { finite(it.cpuPct) }
         }
         ProcessSort.MEMORY -> if (direction == ProcessSortDirection.DESCENDING) {
             compareByDescending<ProcessInfo> { finite(it.memPct) }
@@ -160,6 +160,10 @@ fun filterSystemdUnits(
 data class JournalTarget(val serverId: String, val unitName: String)
 
 fun journalKey(serverId: String, unit: SystemdUnit): JournalTarget = JournalTarget(serverId, unit.name)
+
+/** Re-resolves a tapped unit against a refreshed snapshot; a removed unit closes the sheet. */
+fun refreshedJournalUnit(units: List<SystemdUnit>, selected: SystemdUnit?): SystemdUnit? =
+    selected?.let { unit -> units.firstOrNull { it.name == unit.name } }
 
 /** The placeholder the ViewModel shows while a follow starts; one spelling shared by both sides. */
 const val JOURNAL_LOADING_PREFIX = "Loading journalctl for "

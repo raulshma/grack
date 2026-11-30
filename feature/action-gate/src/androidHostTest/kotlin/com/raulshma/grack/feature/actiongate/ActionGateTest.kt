@@ -97,7 +97,7 @@ class ActionGateTest {
     }
 
     @Test
-    fun rejectedBiometricsWriteExactlyOneBlockedEntry() = runTest {
+    fun decliningBiometricsIsACancellationNotAPolicyBlock() = runTest {
         val effects = mutableListOf<GateEffect>()
         val refusals = mutableListOf<String>()
         val biometrics = Biometrics(approved = false)
@@ -114,7 +114,8 @@ class ActionGateTest {
 
         assertEquals(1, biometrics.authenticateCalls)
         assertEquals(listOf("Biometric confirmation cancelled"), refusals)
-        assertEquals(1, effects.count { it is GateEffect.Blocked })
+        assertEquals(0, effects.count { it is GateEffect.Blocked })
+        assertEquals(1, effects.count { it is GateEffect.Cancelled })
     }
 
     @Test

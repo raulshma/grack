@@ -211,6 +211,19 @@ class FileTransferPolicyTest {
     }
 
     @Test
+    fun aPartialBatchStatesHowManyItemsSucceededBeforeItStopped() {
+        assertEquals("Delete failed: web", batchFailureMessage("Delete", 0, "web", "failed"))
+        assertEquals(
+            "Move completed for 2 items before it failed: db — permission denied",
+            batchFailureMessage("Move", 2, "db", "failed", "permission denied"),
+        )
+        assertEquals(
+            "Move completed for 1 item before it timed out: api",
+            batchFailureMessage("Move", 1, "api", "timed out"),
+        )
+    }
+
+    @Test
     fun preflightSummaryNamesSkipsAndOverwrites() {
         assertEquals("Nothing to transfer", transferBatchSummary(emptyList()))
         val decisions = planTransferTargets(
