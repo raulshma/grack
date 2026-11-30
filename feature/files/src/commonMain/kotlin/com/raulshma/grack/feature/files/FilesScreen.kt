@@ -74,6 +74,7 @@ import androidx.compose.ui.backhandler.BackHandler
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -154,8 +155,6 @@ fun FilesScreen(
     var transferOverwriteConfirmed by remember { mutableStateOf(false) }
     var pendingDownloadEntry by remember { mutableStateOf<com.raulshma.grack.core.model.RemoteFileEntry?>(null) }
     var pendingDownloadServerId by remember { mutableStateOf<String?>(null) }
-    var fileSearch by remember(server?.id) { mutableStateOf("") }
-    var fileSort by remember(server?.id) { mutableStateOf(RemoteFileSort.NAME) }
     var sortExpanded by remember { mutableStateOf(false) }
     var pathInput by remember(server?.id) { mutableStateOf(netFiles.currentPath) }
     var pathError by remember(server?.id) { mutableStateOf(false) }
@@ -184,10 +183,20 @@ fun FilesScreen(
     val stagedSourceName = uiState.servers.firstOrNull { it.id == stagedSourceId }?.name ?: "another node"
     val isStagedOnCurrentNode = server != null && server.id == stagedSourceId
     val nodeFolderSizes = folderSizes[server?.id].orEmpty()
-    val shownFiles = remember(netFiles.files, fileSearch, fileSort, nodeFolderSizes) {
-        filterAndSortRemoteFiles(netFiles.files, fileSearch, fileSort) { entry ->
-            nodeFolderSizes[entry.fullPath]?.bytes
-        }
+    val shownFiles = remember(
+        netFiles.files,
+        netFiles.fileQuery,
+        netFiles.fileSort,
+        netFiles.showHiddenFiles,
+        nodeFolderSizes,
+    ) {
+        filterAndSortRemoteFiles(
+            files = netFiles.files,
+            query = netFiles.fileQuery,
+            sort = netFiles.fileSort,
+            folderSizeBytes = { entry -> nodeFolderSizes[entry.fullPath]?.bytes },
+            showHidden = netFiles.showHiddenFiles,
+        )
     }
 
     LaunchedEffect(netFiles.pendingTransferConfirmation) {
@@ -704,8 +713,8 @@ fun FilesScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 ExpressiveSearchField(
-                                    query = fileSearch,
-                                    onQueryChange = { fileSearch = it },
+                                    query = netFiles.fileQuery,
+                                    onQueryChange = { viewModel.setFileQuery(server.id, it) },
                                     placeholder = "Search this folder",
                                     modifier = Modifier.weight(1f),
                                 )
@@ -713,7 +722,10 @@ fun FilesScreen(
                                     FilledTonalButton(
                                         onClick = { sortExpanded = true },
                                         shape = RoundedCornerShape(999.dp),
-                                    ) { Text(fileSort.label) }
+                                        modifier = Modifier.semantics {
+                                            contentDescription = "Sort files, currently ${netFiles.fileSort.label}"
+                                        },
+                                    ) { Text(netFiles.fileSort.label) }
                                     DropdownMenu(
                                         expanded = sortExpanded,
                                         onDismissRequest = { sortExpanded = false },
@@ -722,12 +734,28 @@ fun FilesScreen(
                                             DropdownMenuItem(
                                                 text = { Text("Sort: ${option.label}") },
                                                 onClick = {
-                                                    fileSort = option
+                                                    viewModel.setFileSort(server.id, option)
                                                     sortExpanded = false
                                                 },
                                             )
                                         }
                                     }
+                                }
+                                FilledTonalButton(
+                                    onClick = {
+                                        viewModel.setShowHiddenFiles(server.id, !netFiles.showHiddenFiles)
+                                    },
+                                    shape = RoundedCornerShape(999.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                    modifier = Modifier.semantics {
+                                        contentDescription = if (netFiles.showHiddenFiles) {
+                                            "Hide dotfiles"
+                                        } else {
+                                            "Show dotfiles"
+                                        }
+                                    },
+                                ) {
+                                    Text(if (netFiles.showHiddenFiles) "Hidden on" else "Hidden off", maxLines = 1)
                                 }
                             }
                         }
@@ -766,7 +794,7 @@ fun FilesScreen(
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
-                                    TextButton(onClick = { fileSearch = "" }) { Text("Clear search") }
+                                    TextButton(onClick = { viewModel.setFileQuery(server.id, "") }) { Text("Clear search") }
                                 }
                             }
                             shownFiles.isNotEmpty() -> ExpressiveGroupedCard {

@@ -1,0 +1,67 @@
+package com.raulshma.grack.feature.containers
+
+import com.raulshma.grack.core.model.ContainerInfo
+import com.raulshma.grack.core.model.ContainerState
+
+/** Presentation-only order for the container list. Stored state and the runtime are untouched. */
+enum class ContainerSortOption(val label: String) {
+    NAME("Name"),
+    STATE("State"),
+    IMAGE("Image"),
+}
+
+/**
+ * A running container first, unknown state last; the middle ranks follow the lifecycle order
+ * so a restarting container is not buried under stopped ones.
+ */
+internal fun containerStateRank(state: ContainerState): Int = when (state) {
+    ContainerState.RUNNING -> 0
+    ContainerState.RESTARTING -> 1
+    ContainerState.TRANSITIONING -> 2
+    ContainerState.PAUSED -> 3
+    ContainerState.CREATED -> 4
+    ContainerState.EXITED -> 5
+    ContainerState.DEAD -> 6
+    ContainerState.UNKNOWN -> 7
+}
+
+/**
+ * One display rule shared by Compose stacks and standalone containers: AND the text search
+ * with the state filter, then apply the chosen order with a stable name/id tiebreak so a
+ * telemetry refresh cannot shuffle equal rows.
+ */
+fun filterAndSortContainers(
+    containers: List<ContainerInfo>,
+    query: String,
+    filter: ContainerFilter,
+    sort: ContainerSortOption = ContainerSortOption.NAME,
+): List<ContainerInfo> {
+    val needle = query.trim().lowercase()
+    val matching = containers.filter { container ->
+        val textMatch = needle.isEmpty() ||
+            container.name.lowercase().contains(needle) ||
+            container.image.lowercase().contains(needle) ||
+            container.composeProject?.lowercase()?.contains(needle) == true
+        val stateMatch = when (filter) {
+            ContainerFilter.ALL, ContainerFilter.STACKS_ONLY -> true
+            ContainerFilter.RUNNING -> container.state == ContainerState.RUNNING
+            ContainerFilter.STOPPED -> container.state != ContainerState.RUNNING
+        }
+        textMatch && stateMatch
+    }
+    return when (sort) {
+        ContainerSortOption.NAME -> matching.sortedWith(
+            compareBy<ContainerInfo, String>(String.CASE_INSENSITIVE_ORDER) { it.name }.thenBy { it.id },
+        )
+        ContainerSortOption.STATE -> matching.sortedWith(
+            compareBy<ContainerInfo> { containerStateRank(it.state) }
+                .thenBy<ContainerInfo, String>(String.CASE_INSENSITIVE_ORDER) { it.name }
+                .thenBy { it.id },
+        )
+        ContainerSortOption.IMAGE -> matching.sortedWith(
+            compareBy<ContainerInfo, String>(String.CASE_INSENSITIVE_ORDER) { it.image }
+                .thenBy<ContainerInfo, String>(String.CASE_INSENSITIVE_ORDER) { it.name }
+                .thenBy { it.id },
+        )
+    }
+}

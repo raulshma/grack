@@ -130,6 +130,9 @@ data class UserPreferences(
     val savedInventoryViews: List<SavedInventoryView> = emptyList(),
     /** Node ids pinned to the top of the inventory; bounded and validated on import. */
     val pinnedServerIds: List<String> = emptyList(),
+    /** Inventory sort choice, stored as an enum name so core:model stays free of feature types. */
+    val inventorySortOption: String = "CUSTOM",
+    val inventorySortDirection: String = "NATURAL",
 )
 
 /**

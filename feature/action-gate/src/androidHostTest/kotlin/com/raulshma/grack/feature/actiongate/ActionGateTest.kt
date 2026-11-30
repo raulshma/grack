@@ -140,20 +140,46 @@ class ActionGateTest {
     }
 
     @Test
-    fun singlePendingGuardIgnoresASecondSubmit() = runTest {
+    fun secondSubmitWhilePendingIsAuditedInsteadOfSilentlyDropped() = runTest {
         val effects = mutableListOf<GateEffect>()
+        val refusals = mutableListOf<String>()
         val gate = ActionGate(
             scope = this,
             preferences = { UserPreferences() },
             biometrics = Biometrics(),
             onEffect = { effects += it },
-            recordRefusal = { _, _ -> },
+            recordRefusal = { _, reason -> refusals += reason },
         )
 
         gate.submit(request("Stop web"), destructive = true)
         gate.submit(request("Stop db"), destructive = true)
+        runCurrent()
 
         assertEquals(1, effects.count { it is GateEffect.Stage })
+        assertEquals(0, effects.count { it is GateEffect.Blocked })
+        assertEquals(1, effects.count { it is GateEffect.BusyRefusal })
+        assertEquals(listOf("Another destructive action is already awaiting confirmation"), refusals)
+        // The first intent is still the staged one; the refusal did not clear it.
+        val staged = effects.filterIsInstance<GateEffect.Stage>().single().request
+        assertEquals("Stop web", staged.actionTitle)
         gate.dispose()
+    }
+
+    @Test
+    fun busyGateReasonNamesTheBlockingState() {
+        assertEquals(null, busyGateReason(pending = false, authenticating = false))
+        assertEquals(
+            "Another destructive action is already awaiting confirmation",
+            busyGateReason(pending = true, authenticating = false),
+        )
+        assertEquals(
+            "Biometric confirmation is already in progress",
+            busyGateReason(pending = false, authenticating = true),
+        )
+        // A staged dialog is the more specific state when both flags are set.
+        assertEquals(
+            "Another destructive action is already awaiting confirmation",
+            busyGateReason(pending = true, authenticating = true),
+        )
     }
 }

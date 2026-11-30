@@ -45,6 +45,10 @@ data class ProcessesUiState(
     val crons: List<CronEntry> = emptyList(),
     val query: String = "",
     val sort: ProcessSort = ProcessSort.CPU,
+    val sortDirection: ProcessSortDirection = ProcessSortDirection.DESCENDING,
+    /** Service/cron pane state lives here so rotation does not lose the search. */
+    val serviceQuery: String = "",
+    val serviceFilter: ServiceStateFilter = ServiceStateFilter.ALL,
     val pendingConfirmation: PendingActionConfirmation? = null,
     val isAuthenticating: Boolean = false,
     val journalUnit: SystemdUnit? = null,
@@ -172,6 +176,9 @@ class ProcessesViewModel private constructor(
 
     fun setQuery(q: String) = _uiState.update { it.copy(query = q) }
     fun setSort(sort: ProcessSort) = _uiState.update { it.copy(sort = sort) }
+    fun setSortDirection(direction: ProcessSortDirection) = _uiState.update { it.copy(sortDirection = direction) }
+    fun setServiceQuery(q: String) = _uiState.update { it.copy(serviceQuery = q) }
+    fun setServiceFilter(filter: ServiceStateFilter) = _uiState.update { it.copy(serviceFilter = filter) }
 
     fun requestSignal(server: Server, proc: ProcessInfo, signal: ProcessSignal) {
         gate.submit(
@@ -231,6 +238,14 @@ class ProcessesViewModel private constructor(
                             "Blocked: ${effect.request.actionTitle}. ${effect.reason}.",
                         )
                     },
+                )
+            }
+            is GateEffect.BusyRefusal -> _uiState.update {
+                it.copy(
+                    feedback = OperationFeedback(
+                        OperationOutcome.BLOCKED,
+                        "Blocked: ${effect.request.actionTitle}. ${effect.reason}.",
+                    ),
                 )
             }
             is GateEffect.Cancelled -> _uiState.update {

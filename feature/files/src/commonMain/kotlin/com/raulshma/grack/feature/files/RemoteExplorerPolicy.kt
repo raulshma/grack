@@ -64,12 +64,17 @@ fun filterAndSortRemoteFiles(
     files: List<RemoteFileEntry>,
     query: String,
     sort: RemoteFileSort,
+    /** Dotfiles are hidden only on request; an explicit search for one still finds it. */
+    showHidden: Boolean = true,
     /** Known recursive on-disk sizes for folders; a folder with no value sorts last by size. */
     folderSizeBytes: (RemoteFileEntry) -> Long? = { null },
 ): List<RemoteFileEntry> {
     val needle = query.trim().lowercase()
     return files
-        .filter { needle.isEmpty() || it.name.lowercase().contains(needle) || it.fullPath.lowercase().contains(needle) }
+        .filter {
+            (showHidden || needle.isNotEmpty() || !it.name.startsWith(".")) &&
+                (needle.isEmpty() || it.name.lowercase().contains(needle) || it.fullPath.lowercase().contains(needle))
+        }
         .sortedWith(
             compareBy<RemoteFileEntry> { if (it.isDirectory) 0 else 1 }.then(
                 when (sort) {

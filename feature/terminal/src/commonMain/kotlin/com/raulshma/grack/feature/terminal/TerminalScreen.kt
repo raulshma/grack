@@ -70,6 +70,7 @@ import com.raulshma.grack.core.designsystem.ExpressiveCard
 import com.raulshma.grack.core.designsystem.ExpressiveEmptyState
 import com.raulshma.grack.core.designsystem.ExpressiveGroupedItem
 import com.raulshma.grack.core.designsystem.ExpressiveIconTile
+import com.raulshma.grack.core.designsystem.ExpressiveSearchField
 import com.raulshma.grack.core.designsystem.ExpressiveSectionHeader
 import com.raulshma.grack.core.designsystem.LocalGlassrackDesign
 import com.raulshma.grack.core.designsystem.NavigationMenuButton
@@ -860,10 +861,21 @@ fun TerminalScreen(
                     .padding(horizontal = 20.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                val shownHistory = filterCommandHistory(state.commandHistory, state.historyQuery)
                 ExpressiveSectionHeader(
                     title = "Command History",
-                    count = state.commandHistory.size,
+                    count = if (state.historyQuery.isBlank()) state.commandHistory.size else shownHistory.size,
                 )
+                if (state.commandHistory.isNotEmpty()) {
+                    ExpressiveSearchField(
+                        query = state.historyQuery,
+                        onQueryChange = viewModel::setHistoryQuery,
+                        placeholder = "Search recorded commands...",
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics { contentDescription = "Search command history" },
+                    )
+                }
                 Text(
                     text = "Recording ${if (state.preferences.recordTerminalCommands) "ON" else "OFF"}. " +
                         "Taps load the review field without running. Session-memory only; " +
@@ -878,6 +890,15 @@ fun TerminalScreen(
                         description = "Commands sent from GRack to this node appear here (governed by the command-recording preference).",
                         outerShape = ExpressiveBadgeShape.Cookie9Sided,
                     )
+                } else if (shownHistory.isEmpty()) {
+                    ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+                        Text(
+                            text = "No commands match '${state.historyQuery.trim()}'.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        TextButton(onClick = { viewModel.setHistoryQuery("") }) { Text("Clear search") }
+                    }
                 } else {
                     LazyColumn(
                         modifier = Modifier
@@ -886,12 +907,12 @@ fun TerminalScreen(
                         verticalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
                         itemsIndexed(
-                            state.commandHistory.asReversed(),
+                            shownHistory,
                             key = { index, _ -> "history-$index" },
                         ) { index, command ->
                             ExpressiveGroupedItem(
                                 index = index,
-                                count = state.commandHistory.size,
+                                count = shownHistory.size,
                                 containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                                 onClick = {
                                     viewModel.setShowHistory(false)

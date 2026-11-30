@@ -38,6 +38,8 @@ import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.WrapText
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
@@ -69,6 +71,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -116,6 +119,7 @@ fun ContainersPane(
     val state by viewModel.uiState.collectAsState()
     val prefs by viewModel.preferences.collectAsState()
     val design = LocalGlassrackDesign.current
+    var sortExpanded by remember { mutableStateOf(false) }
 
     LaunchedEffect(server.id) {
         viewModel.loadContainers(server)
@@ -127,28 +131,24 @@ fun ContainersPane(
         }
     }
 
-    val query = state.searchQuery.trim().lowercase()
-    fun matchesFilter(c: ContainerInfo): Boolean {
-        val textMatch = query.isEmpty() ||
-            c.name.lowercase().contains(query) ||
-            c.image.lowercase().contains(query) ||
-            (c.composeProject?.lowercase()?.contains(query) == true)
-        val stateMatch = when (state.filter) {
-            ContainerFilter.ALL, ContainerFilter.STACKS_ONLY -> true
-            ContainerFilter.RUNNING -> c.state == ContainerState.RUNNING
-            ContainerFilter.STOPPED -> c.state != ContainerState.RUNNING
-        }
-        return textMatch && stateMatch
-    }
-
     val filteredStacks = state.stacks.mapNotNull { stack ->
-        val items = stack.containers.filter(::matchesFilter)
+        val items = filterAndSortContainers(
+            containers = stack.containers,
+            query = state.searchQuery,
+            filter = state.filter,
+            sort = state.sort,
+        )
         if (items.isEmpty()) null else stack to items
     }
     val filteredStandalone = if (state.filter == ContainerFilter.STACKS_ONLY) {
         emptyList()
     } else {
-        state.standalone.filter(::matchesFilter)
+        filterAndSortContainers(
+            containers = state.standalone,
+            query = state.searchQuery,
+            filter = state.filter,
+            sort = state.sort,
+        )
     }
     val totalContainers = state.stacks.sumOf { it.totalCount } + state.standalone.size
 
@@ -188,6 +188,30 @@ fun ContainersPane(
                     },
                     modifier = Modifier.weight(1f),
                 )
+                Box {
+                    FilledTonalButton(
+                        onClick = { sortExpanded = true },
+                        shape = RoundedCornerShape(999.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier.semantics {
+                            contentDescription = "Sort containers, currently ${state.sort.label}"
+                        },
+                    ) { Text(state.sort.label, maxLines = 1) }
+                    DropdownMenu(
+                        expanded = sortExpanded,
+                        onDismissRequest = { sortExpanded = false },
+                    ) {
+                        ContainerSortOption.entries.forEach { option ->
+                            DropdownMenuItem(
+                                text = { Text("Sort: ${option.label}") },
+                                onClick = {
+                                    viewModel.setSort(option)
+                                    sortExpanded = false
+                                },
+                            )
+                        }
+                    }
+                }
                 FilledTonalButton(
                     onClick = { viewModel.loadContainers(server) },
                     shape = RoundedCornerShape(999.dp),

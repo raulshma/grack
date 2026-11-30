@@ -471,6 +471,7 @@ fun OverviewScreen(
                                 offlineCount = offlineCount,
                                 attentionCount = attentionCount,
                                 alertCount = state.alerts.size,
+                                freshnessSummary = summarizeClusterFreshness(state.servers, state.nodeFreshness),
                                 isPolling = state.pollProgress.isRunning,
                                 onPollCluster = viewModel::refreshAll,
                                 onQuickSsh = onQuickSsh,
@@ -845,6 +846,7 @@ private fun ClusterHeroCard(
     offlineCount: Int,
     attentionCount: Int,
     alertCount: Int,
+    freshnessSummary: ClusterFreshnessSummary,
     isPolling: Boolean,
     onPollCluster: () -> Unit,
     onQuickSsh: (() -> Unit)?,
@@ -893,6 +895,16 @@ private fun ClusterHeroCard(
         contentColor = contentColor,
         badgeIcon = badgeIcon,
         badgeShape = ExpressiveBadgeShape.Cookie9Sided,
+        body = {
+            Text(
+                text = "Freshness · ${freshnessSummary.summaryText(servers.size)}",
+                style = MaterialTheme.typography.labelMedium,
+                color = contentColor.copy(alpha = 0.78f),
+                modifier = Modifier.semantics(mergeDescendants = true) {
+                    contentDescription = "Node freshness: ${freshnessSummary.summaryText(servers.size)}"
+                },
+            )
+        },
         actions = {
             Button(
                 onClick = onPollCluster,

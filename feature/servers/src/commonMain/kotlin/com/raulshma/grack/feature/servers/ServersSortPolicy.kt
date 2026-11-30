@@ -25,6 +25,17 @@ enum class ServersSortOption(val label: String) {
 fun serversSortOptionFromStored(stored: String?): ServersSortOption =
     ServersSortOption.entries.firstOrNull { it.name == stored } ?: ServersSortOption.CUSTOM
 
+/** Direction of the chosen inventory order, also restored across process death. */
+enum class ServersSortDirection(val label: String) {
+    /** The option's documented order: A→Z, online first, biggest metric first, newest first. */
+    NATURAL("Natural"),
+    /** That exact order reversed; CUSTOM has no order to reverse. */
+    REVERSED("Reversed"),
+}
+
+fun serversSortDirectionFromStored(stored: String?): ServersSortDirection =
+    ServersSortDirection.entries.firstOrNull { it.name == stored } ?: ServersSortDirection.NATURAL
+
 /**
  * Rank for the Status sort. The task-specified order is online → offline → degraded
  * ([ServerHealth.WARNING] is the degraded state); the two states the spec does not name
@@ -46,31 +57,40 @@ private fun statusSortRank(health: ServerHealth): Int = when (health) {
  * tiebreak, so two snapshots with equal keys never swap rows and the list never thrashes.
  *
  * [ServersSortOption.CUSTOM] is a strict pass-through — the caller hands over the list in
- * stored `sortOrder`, and it is returned untouched.
+ * stored `sortOrder`, and it is returned untouched. [direction] reverses the chosen order;
+ * CUSTOM has no direction to reverse.
  */
 fun sortServersForInventory(
     nodes: List<ServerRuntimeState>,
     option: ServersSortOption,
-): List<ServerRuntimeState> = when (option) {
-    ServersSortOption.CUSTOM -> nodes
-    ServersSortOption.NAME -> nodes.sortedWith(nameTiebreak())
-    ServersSortOption.STATUS -> nodes.sortedWith(
-        compareBy(
-            { node: ServerRuntimeState -> statusSortRank(node.health) },
-            { node: ServerRuntimeState -> node.server.name.lowercase() },
-            { node: ServerRuntimeState -> node.server.name },
-        ),
-    )
-    ServersSortOption.CPU -> nodes.sortedWith(metricDescendingComparator { it.latestMetric?.cpuPct })
-    ServersSortOption.MEMORY -> nodes.sortedWith(metricDescendingComparator { it.latestMetric?.memPct })
-    ServersSortOption.LAST_SEEN -> nodes.sortedWith(
-        compareBy(
-            { node: ServerRuntimeState -> node.lastSeenEpochMs == null },
-            { node: ServerRuntimeState -> -(node.lastSeenEpochMs ?: 0L) },
-            { node: ServerRuntimeState -> node.server.name.lowercase() },
-            { node: ServerRuntimeState -> node.server.name },
-        ),
-    )
+    direction: ServersSortDirection = ServersSortDirection.NATURAL,
+): List<ServerRuntimeState> {
+    val ordered = when (option) {
+        ServersSortOption.CUSTOM -> nodes
+        ServersSortOption.NAME -> nodes.sortedWith(nameTiebreak())
+        ServersSortOption.STATUS -> nodes.sortedWith(
+            compareBy(
+                { node: ServerRuntimeState -> statusSortRank(node.health) },
+                { node: ServerRuntimeState -> node.server.name.lowercase() },
+                { node: ServerRuntimeState -> node.server.name },
+            ),
+        )
+        ServersSortOption.CPU -> nodes.sortedWith(metricDescendingComparator { it.latestMetric?.cpuPct })
+        ServersSortOption.MEMORY -> nodes.sortedWith(metricDescendingComparator { it.latestMetric?.memPct })
+        ServersSortOption.LAST_SEEN -> nodes.sortedWith(
+            compareBy(
+                { node: ServerRuntimeState -> node.lastSeenEpochMs == null },
+                { node: ServerRuntimeState -> -(node.lastSeenEpochMs ?: 0L) },
+                { node: ServerRuntimeState -> node.server.name.lowercase() },
+                { node: ServerRuntimeState -> node.server.name },
+            ),
+        )
+    }
+    return if (direction == ServersSortDirection.REVERSED && option != ServersSortOption.CUSTOM) {
+        ordered.reversed()
+    } else {
+        ordered
+    }
 }
 
 /** A→Z on the node name, case-insensitive; raw name settles case-only differences. */

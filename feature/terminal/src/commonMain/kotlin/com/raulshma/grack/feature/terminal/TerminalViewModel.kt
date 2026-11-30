@@ -38,6 +38,7 @@ data class TerminalUiState(
     val showHistoryDrawer: Boolean = false,
     /** Most recent commands for the active tab's node, oldest first. */
     val commandHistory: List<String> = emptyList(),
+    val historyQuery: String = "",
     val pendingSnippetVariables: Pair<Snippet, List<String>>? = null,
     /** Immutable preview captured before a snippet/broadcast execution is confirmed. */
     val pendingConfirmation: TerminalConfirmation? = null,
@@ -85,6 +86,7 @@ class TerminalViewModel(
     private val _showSnippets = MutableStateFlow(false)
     private val _showPicker = MutableStateFlow(false)
     private val _showHistory = MutableStateFlow(false)
+    private val _historyQuery = MutableStateFlow("")
     private val _pendingVars = MutableStateFlow<Pair<Snippet, List<String>>?>(null)
     private val _pendingConfirmation = MutableStateFlow<TerminalConfirmation?>(null)
     private val _error = MutableStateFlow<String?>(null)
@@ -125,6 +127,7 @@ class TerminalViewModel(
         _showSnippets,
         _showPicker,
         _showHistory,
+        _historyQuery,
         _pendingVars,
         _pendingConfirmation,
         _error,
@@ -147,12 +150,13 @@ class TerminalViewModel(
         val showSnip = arr[8] as Boolean
         val showPick = arr[9] as Boolean
         val showHistory = arr[10] as Boolean
+        val historyQuery = arr[11] as String
         @Suppress("UNCHECKED_CAST")
-        val pendingVars = arr[11] as Pair<Snippet, List<String>>?
-        val pendingConfirmation = arr[12] as TerminalConfirmation?
-        val err = arr[13] as String?
-        val fontSizeOverride = arr[14] as Float?
-        val captureNotice = arr[15] as String?
+        val pendingVars = arr[12] as Pair<Snippet, List<String>>?
+        val pendingConfirmation = arr[13] as TerminalConfirmation?
+        val err = arr[14] as String?
+        val fontSizeOverride = arr[15] as Float?
+        val captureNotice = arr[16] as String?
         val activeTab = tabs.firstOrNull { it.tabId == activeId }
         TerminalUiState(
             tabs = tabs,
@@ -169,6 +173,7 @@ class TerminalViewModel(
             commandHistory = activeId?.let { id ->
                 tabs.firstOrNull { it.tabId == id }?.server?.id?.let { serverId -> historyByServer[serverId].orEmpty() }
             }.orEmpty(),
+            historyQuery = historyQuery,
             pendingSnippetVariables = pendingVars,
             pendingConfirmation = pendingConfirmation,
             errorMessage = err,
@@ -345,7 +350,12 @@ class TerminalViewModel(
         if (!show) _pendingConfirmation.value = null
     }
     fun setShowServerPicker(show: Boolean) { _showPicker.value = show }
-    fun setShowHistory(show: Boolean) { _showHistory.value = show }
+    fun setShowHistory(show: Boolean) {
+        _showHistory.value = show
+        if (!show) _historyQuery.value = ""
+    }
+
+    fun setHistoryQuery(q: String) { _historyQuery.value = q }
 
     fun triggerSnippet(snippet: Snippet) {
         // One resolver for Terminal and Settings runbooks; identical prompts and substitution.

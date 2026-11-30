@@ -62,6 +62,7 @@ data class SettingsUiState(
     val preferences: UserPreferences = UserPreferences(),
     val sshKeys: List<SshKeyRecord> = emptyList(),
     val snippets: List<Snippet> = emptyList(),
+    val snippetQuery: String = "",
     val alertRules: List<AlertRule> = emptyList(),
     val servers: List<Server> = emptyList(),
     val statusMessage: String? = null,
@@ -125,6 +126,7 @@ class SettingsViewModel private constructor(
     })
 
     private val _message = MutableStateFlow<String?>(null)
+    private val _snippetQuery = MutableStateFlow("")
     private val _notificationsEnabled = MutableStateFlow(notificationGate.areNotificationsEnabled())
     private val _pendingBroadcastSnippet = MutableStateFlow<Snippet?>(null)
     private val _runbookExecution = MutableStateFlow(RunbookExecutionState())
@@ -170,6 +172,7 @@ class SettingsViewModel private constructor(
         repository.alertRules,
         repository.servers,
         _message,
+        _snippetQuery,
         _notificationsEnabled,
         repository.preferencesReadIssue,
         _pendingBroadcastSnippet,
@@ -185,14 +188,17 @@ class SettingsViewModel private constructor(
             alertRules = arr[3] as List<AlertRule>,
             servers = arr[4] as List<Server>,
             statusMessage = arr[5] as String?,
-            notificationsEnabled = arr[6] as Boolean,
-            preferencesReadIssue = arr[7] as PreferencesReadIssue?,
-            pendingBroadcastSnippet = arr[8] as Snippet?,
-            backupPreview = arr[9] as BackupRestorePreview?,
-            backupBusy = arr[10] as Boolean,
-            runbookExecution = arr[11] as RunbookExecutionState,
+            snippetQuery = arr[6] as String,
+            notificationsEnabled = arr[7] as Boolean,
+            preferencesReadIssue = arr[8] as PreferencesReadIssue?,
+            pendingBroadcastSnippet = arr[9] as Snippet?,
+            backupPreview = arr[10] as BackupRestorePreview?,
+            backupBusy = arr[11] as Boolean,
+            runbookExecution = arr[12] as RunbookExecutionState,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SettingsUiState())
+
+    fun setSnippetQuery(q: String) { _snippetQuery.value = q }
 
     fun updatePreferences(transform: (UserPreferences) -> UserPreferences) {
         viewModelScope.launch { repository.updatePreferences(transform) }
@@ -459,6 +465,7 @@ class SettingsViewModel private constructor(
             is GateEffect.Blocked -> _runbookExecution.update {
                 it.copy(pendingConfirmation = false, isAuthenticating = false)
             }
+            is GateEffect.BusyRefusal -> Unit // the running runbook keeps its staged confirmation
             is GateEffect.Cancelled -> _runbookExecution.update {
                 it.copy(pendingConfirmation = false, isAuthenticating = false)
             }

@@ -18,6 +18,8 @@ import com.raulshma.grack.core.model.ServerRuntimeState
 import com.raulshma.grack.core.model.TileType
 import com.raulshma.grack.core.model.TriggerSource
 import com.raulshma.grack.core.model.UserPreferences
+import com.raulshma.grack.core.ssh.NodeFreshness
+import com.raulshma.grack.core.ssh.NodeFreshnessState
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -308,6 +310,35 @@ class OverviewStateReducerTest {
         assertNull(retryContainerAction(job.copy(title = "Container Remove: web", commandPreview = "docker rm -f web")))
         assertNull(retryContainerAction(job.copy(title = "Run backup", commandPreview = "bash backup.sh")))
         assertNull(retryContainerAction(job.copy(phase = JobPhase.RUNNING, exitCode = null)))
+    }
+
+    @Test
+    fun clusterFreshnessCountsEveryNodeAndNeverCallsAnUnreportedNodeLive() {
+        val node = { id: String, health: ServerHealth -> ServerRuntimeState(server = Server(id = id, name = id, primaryHost = "10.0.0.1"), health = health) }
+        val servers = mapOf(
+            "a" to node("a", ServerHealth.ONLINE),
+            "b" to node("b", ServerHealth.ONLINE),
+            "c" to node("c", ServerHealth.OFFLINE),
+            "d" to node("d", ServerHealth.UNKNOWN),
+            "e" to node("e", ServerHealth.ONLINE),
+        )
+        val freshness = mapOf(
+            "a" to NodeFreshnessState(status = NodeFreshness.LIVE),
+            "b" to NodeFreshnessState(status = NodeFreshness.CACHED),
+            "c" to NodeFreshnessState(status = NodeFreshness.OFFLINE),
+            "d" to NodeFreshnessState(status = NodeFreshness.PAUSED),
+            // "e" has no entry: it must be reported unknown, not silently live.
+        )
+        val summary = summarizeClusterFreshness(servers, freshness)
+        assertEquals(0, summary.staleCount)
+        assertEquals(1, summary.cachedCount)
+        assertEquals(1, summary.pausedCount)
+        assertEquals(1, summary.offlineCount)
+        assertEquals(1, summary.unknownCount)
+        assertEquals(1, summary.needsAttentionCount)
+        assertEquals("1 cached · 1 paused · 1 offline · 1 unknown", summary.summaryText(5))
+        assertEquals("All nodes current", ClusterFreshnessSummary(0, 0, 0, 0, 0).summaryText(5))
+        assertEquals("No nodes to report on", summarizeClusterFreshness(emptyMap(), emptyMap()).summaryText(0))
     }
 
     @Test

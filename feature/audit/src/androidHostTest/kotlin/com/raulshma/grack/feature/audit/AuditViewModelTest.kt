@@ -316,7 +316,7 @@ class AuditViewModelTest {
             assertEquals("Export current view as JSON", AuditExportContract.filteredMenuLabel("json"))
             assertTrue(AuditExportContract.successMessage("json").contains("filters were not applied"))
             assertTrue(
-                AuditExportContract.filteredSuccessMessage("json", 1).contains("date range were applied"),
+                AuditExportContract.filteredSuccessMessage("json", 1).contains("outcome, and date range were applied"),
             )
 
             h.viewModel.reportExportSuccess("csv", AuditExportScope.CURRENT_VIEW, csv.inScopeEventCount)
@@ -346,6 +346,63 @@ class AuditViewModelTest {
             val feedback = h.viewModel.uiState.first { it.feedback != null }
             assertEquals(AuditExportContract.emptyViewMessage(), feedback.feedback?.message)
             assertNull(feedback.feedback?.retryAction)
+        }
+    }
+
+    @Test
+    fun outcomeFilterNarrowsTheTimelineAndItsScopedExport() = runTest {
+        withHarness { h ->
+            suspend fun recordOutcome(title: String, outcome: AuditOutcome) = h.repository.recordAudit(
+                timestampEpochMs = currentTimeEpochMs(),
+                serverId = "srv-1",
+                serverNameSnapshot = "node-a",
+                category = AuditCategory.CONTAINER,
+                actionTitle = title,
+                rawCommand = "docker stop $title",
+                triggerSource = TriggerSource.UI,
+                outcome = outcome,
+            )
+            val ok = recordOutcome("Stop web", AuditOutcome.SUCCESS)
+            val failed = recordOutcome("Stop db", AuditOutcome.FAILED)
+            val blocked = recordOutcome("Stop db again", AuditOutcome.BLOCKED)
+
+            h.viewModel.setOutcome(AuditOutcomeFilter.FAILED)
+            val failedView = h.viewModel.uiState.first {
+                it.selectedOutcome == AuditOutcomeFilter.FAILED && it.entries.size == 1
+            }
+            assertEquals(failed.id, failedView.entries.single().id)
+            assertEquals(3, failedView.totalEntryCount)
+
+            val export = h.viewModel.buildExport("csv", AuditExportScope.CURRENT_VIEW)
+            assertEquals(1, export.inScopeEventCount)
+            assertTrue(export.content.contains(failed.actionTitle))
+            assertFalse(export.content.contains(ok.actionTitle))
+            assertFalse(export.content.contains(blocked.actionTitle))
+            assertTrue(export.content.contains("outcome FAILED"))
+
+            h.viewModel.setOutcome(AuditOutcomeFilter.BLOCKED)
+            val blockedView = h.viewModel.uiState.first {
+                it.selectedOutcome == AuditOutcomeFilter.BLOCKED && it.entries.size == 1
+            }
+            assertEquals(blocked.id, blockedView.entries.single().id)
+        }
+    }
+
+    @Test
+    fun sortOrderReversesOnlyTheDisplayedTimeline() = runTest {
+        withHarness { h ->
+            val older = h.repository.record("Older event", TriggerSource.UI, ageMs = 60_000L)
+            val newer = h.repository.record("Newer event", TriggerSource.UI, ageMs = 2_000L)
+            val newestFirst = h.viewModel.uiState.first { it.totalEntryCount == 2 }
+            assertEquals(listOf(newer.id, older.id), newestFirst.entries.map { it.id })
+
+            h.viewModel.setSortOrder(AuditSortOrder.OLDEST_FIRST)
+            val oldestFirst = h.viewModel.uiState.first { it.entries.first().id == older.id }
+            assertEquals(listOf(older.id, newer.id), oldestFirst.entries.map { it.id })
+
+            // Verification and the full-ledger export are independent of display order.
+            assertTrue(oldestFirst.verification.result!!.isValid)
+            assertTrue(h.viewModel.buildExportContent("csv").contains(older.id))
         }
     }
 

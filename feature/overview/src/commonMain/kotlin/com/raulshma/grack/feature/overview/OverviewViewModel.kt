@@ -26,6 +26,7 @@ import com.raulshma.grack.core.model.currentTimeEpochMs
 import com.raulshma.grack.core.model.requiresConfirmation
 import com.raulshma.grack.core.ssh.CommandResolver
 import com.raulshma.grack.core.ssh.HomelabController
+import com.raulshma.grack.core.ssh.NodeFreshness
 import com.raulshma.grack.core.ssh.NodeFreshnessState
 import com.raulshma.grack.core.ssh.OperationIntent
 import kotlinx.coroutines.CancellationException
@@ -309,6 +310,55 @@ internal fun pinnedContainerStatus(snapshot: PinnedContainerSnapshot?, nowEpochM
     snapshot.container == null -> snapshot.error ?: "Unknown"
     snapshot.isStale -> "Stale · ${Formatters.formatWidgetAge(snapshot.refreshedAtEpochMs, nowEpochMs)}"
     else -> snapshot.container.statusText.ifBlank { snapshot.container.state.name.lowercase().replace('_', ' ') }
+}
+
+/**
+ * Counts one freshness truth per node. A node with no freshness entry yet is UNKNOWN, never
+ * silently treated as live; the summary is presentation-only and never changes stored state.
+ */
+data class ClusterFreshnessSummary(
+    val staleCount: Int,
+    val cachedCount: Int,
+    val pausedCount: Int,
+    val offlineCount: Int,
+    val unknownCount: Int,
+) {
+    val needsAttentionCount: Int get() = staleCount + offlineCount
+
+    /** Compact, honest wording for the hero subtitle; an empty rack says so explicitly. */
+    fun summaryText(nodeCount: Int): String {
+        if (nodeCount == 0) return "No nodes to report on"
+        val parts = buildList {
+            if (staleCount > 0) add("$staleCount stale")
+            if (cachedCount > 0) add("$cachedCount cached")
+            if (pausedCount > 0) add("$pausedCount paused")
+            if (offlineCount > 0) add("$offlineCount offline")
+            if (unknownCount > 0) add("$unknownCount unknown")
+        }
+        return parts.joinToString(" · ").ifEmpty { "All nodes current" }
+    }
+}
+
+fun summarizeClusterFreshness(
+    servers: Map<String, ServerRuntimeState>,
+    freshness: Map<String, NodeFreshnessState>,
+): ClusterFreshnessSummary {
+    var stale = 0
+    var cached = 0
+    var paused = 0
+    var offline = 0
+    var unknown = 0
+    servers.keys.forEach { id ->
+        when (freshness[id]?.status ?: NodeFreshness.UNKNOWN) {
+            NodeFreshness.LIVE -> Unit
+            NodeFreshness.CACHED -> cached++
+            NodeFreshness.STALE -> stale++
+            NodeFreshness.PAUSED -> paused++
+            NodeFreshness.OFFLINE -> offline++
+            NodeFreshness.UNKNOWN -> unknown++
+        }
+    }
+    return ClusterFreshnessSummary(stale, cached, paused, offline, unknown)
 }
 
 internal fun pollResultSummary(progress: ClusterPollProgress): String = when {

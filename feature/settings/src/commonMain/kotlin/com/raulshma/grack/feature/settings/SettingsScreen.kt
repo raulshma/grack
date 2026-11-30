@@ -98,6 +98,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.raulshma.grack.core.designsystem.ExpressiveCard
 import com.raulshma.grack.core.designsystem.ExpressiveGroupedCard
+import com.raulshma.grack.core.designsystem.ExpressiveSearchField
 import com.raulshma.grack.core.designsystem.ExpressiveGroupedItem
 import com.raulshma.grack.core.designsystem.ExpressiveIconTile
 import com.raulshma.grack.core.designsystem.ExpressiveSectionHeader
@@ -1343,13 +1344,26 @@ fun SettingsScreen(
 
         // 5. Command Runbooks
         item {
+            val shownSnippets = remember(state.snippets, state.snippetQuery) {
+                filterSnippets(state.snippets, state.snippetQuery)
+            }
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 ExpressiveSectionHeader(
                     title = "Command Runbooks",
-                    count = state.snippets.size,
+                    count = if (state.snippetQuery.isBlank()) state.snippets.size else shownSnippets.size,
                     actionLabel = "Add",
                     onAction = { showNewSnippetDialog = true },
                 )
+                if (state.snippets.isNotEmpty()) {
+                    ExpressiveSearchField(
+                        query = state.snippetQuery,
+                        onQueryChange = viewModel::setSnippetQuery,
+                        placeholder = "Search runbooks by name, command or tag...",
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics { contentDescription = "Search command runbooks" },
+                    )
+                }
                 if (state.snippets.isEmpty()) {
                     ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                         Row(
@@ -1372,10 +1386,19 @@ fun SettingsScreen(
                             }
                         }
                     }
+                } else if (shownSnippets.isEmpty()) {
+                    ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+                        Text(
+                            text = "No runbooks match '${state.snippetQuery.trim()}'.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        TextButton(onClick = { viewModel.setSnippetQuery("") }) { Text("Clear search") }
+                    }
                 } else {
                     ExpressiveGroupedCard(itemSpacing = 2.dp) {
-                        state.snippets.forEachIndexed { idx, snip ->
-                            ExpressiveGroupedItem(index = idx, count = state.snippets.size) {
+                        shownSnippets.forEachIndexed { idx, snip ->
+                            ExpressiveGroupedItem(index = idx, count = shownSnippets.size) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,

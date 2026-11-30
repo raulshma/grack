@@ -49,6 +49,10 @@ data class FilesState(
     val filesLoad: FileLoadState = FileLoadState(),
     val currentPath: String = "/",
     val files: List<RemoteFileEntry> = emptyList(),
+    /** Browser presentation state is per node so rotation and node switches keep the view. */
+    val fileQuery: String = "",
+    val fileSort: RemoteFileSort = RemoteFileSort.NAME,
+    val showHiddenFiles: Boolean = false,
     val openedFilePath: String? = null,
     val openedFileOriginal: String = "",
     val openedFileDraft: String = "",
@@ -411,6 +415,19 @@ class FilesViewModel(
             val state = current[serverId] ?: FilesState(serverId = serverId)
             current + (serverId to transform(state))
         }
+    }
+
+    /** Browser presentation state lives here, not in the screen, so it survives rotation. */
+    fun setFileQuery(serverId: String, query: String) {
+        updateFiles(serverId) { it.copy(fileQuery = query) }
+    }
+
+    fun setFileSort(serverId: String, sort: RemoteFileSort) {
+        updateFiles(serverId) { it.copy(fileSort = sort) }
+    }
+
+    fun setShowHiddenFiles(serverId: String, show: Boolean) {
+        updateFiles(serverId) { it.copy(showHiddenFiles = show) }
     }
 
     fun setFilesMessage(serverId: String, message: String?) {
@@ -1316,6 +1333,10 @@ class FilesViewModel(
                     pendingConfirmation = null,
                     statusMessage = "Blocked: ${effect.request.actionTitle}. ${effect.reason}.",
                 )
+            }
+            is GateEffect.BusyRefusal -> updateFiles(effect.request.server.id) {
+                // Do not clear the first staged intent: only this second request was refused.
+                it.copy(statusMessage = "Blocked: ${effect.request.actionTitle}. ${effect.reason}.")
             }
             is GateEffect.Cancelled -> updateFiles(effect.request.server.id) {
                 it.copy(

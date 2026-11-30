@@ -99,6 +99,18 @@ was available for this pass; the items below stay open.
 - [ ] Android device: tunnel duplicate-port preflight, active endpoint edit restriction, and global Active/Saved Tunnels start/stop/copy (`TunnelEditPolicyTest`)
 - [ ] Android device: TalkBack order, 200% font reflow, reduced motion and phone-width layouts across the new sheets (`NodeActionsSheetTest` covers large-font targets hermetically)
 
+## Enhancement pass III (2026-11-30)
+
+Pure policies, state plumbing and audit honesty are pinned hermetically and gated; every
+fixture that scripts SSH/SFTP/terminal behaviour is SYNTHETIC. The following need a device
+and/or real nodes.
+
+- [ ] Android device: the audit outcome chips and newest/oldest toggle keep TalkBack order, and an outcome-scoped current-view export states that outcome in its header
+- [ ] Android device: container sort menu, Files dotfile toggle and per-node browser state (search/sort/hidden) survive rotation and process death on a real build
+- [ ] Android device + node: the cluster pulse freshness line reports real STALE/CACHED/PAUSED/UNKNOWN states at the configured poll cadence
+- [ ] Android device: process sort direction, service state filter and persisted inventory sort direction round-trip through a real process death and encrypted backup
+- [ ] Android device: runbook-library search and command-history search keep 200% font reflow and reduced-motion behaviour readable in the sheets
+
 ## Files screen UX enhancements (2026-11-30)
 
 Hermetic coverage exists for the state transitions and policies; the items below need a real

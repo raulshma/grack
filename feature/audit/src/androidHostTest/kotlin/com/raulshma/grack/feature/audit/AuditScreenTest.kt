@@ -186,7 +186,7 @@ class AuditScreenTest {
 
         composeTestRule.onNodeWithText("CURRENT VIEW").assertIsDisplayed()
         composeTestRule.onNodeWithText(
-            "Applies the active search, category, and date range. 3 events in scope.",
+            "Applies the active search, category, outcome, and date range. 3 events in scope.",
         ).assertIsDisplayed()
         composeTestRule.onNodeWithText("Export current view as CSV")
             .assertIsDisplayed()
@@ -200,7 +200,7 @@ class AuditScreenTest {
         currentViewEventCount.value = 0
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithText(
-            "Applies the active search, category, and date range. " +
+            "Applies the active search, category, outcome, and date range. " +
                 "Nothing to export: no events match.",
         ).assertExists()
         composeTestRule.onNodeWithText("Export current view as CSV").assertIsNotEnabled()

@@ -67,6 +67,7 @@ data class ServersUiState(
     val pollingServerIds: Set<String> = emptySet(),
     /** Inventory sort selection (Phase E); applied in [servers] by [sortServersForInventory]. */
     val sortOption: ServersSortOption = ServersSortOption.CUSTOM,
+    val sortDirection: ServersSortDirection = ServersSortDirection.NATURAL,
     /** Node ids that have a dedicated sudo password stored at `srv_sudo_<serverId>`. */
     val sudoSecretServerIds: Set<String> = emptySet(),
     /** A destructive widget tap awaiting in-app confirmation on the node detail (Phase 8). */
@@ -178,8 +179,16 @@ class ServersViewModel(
     /** Destructive widget tap staged for in-app confirmation (Phase 8); null when none. */
     private val _pendingWidgetAction = MutableStateFlow<WidgetPendingContainerAction?>(null)
 
-    /** Inventory sort selection (Phase E); pure presentation applied in [uiState]. */
-    private val _sortOption = MutableStateFlow(ServersSortOption.CUSTOM)
+    /**
+     * Inventory sort selection and direction are persisted preferences, not local composable
+     * state: a process death must not silently return the admin to Custom order.
+     */
+    private val sortOption: Flow<ServersSortOption> = repository.preferences.map {
+        serversSortOptionFromStored(it.inventorySortOption)
+    }
+    private val sortDirection: Flow<ServersSortDirection> = repository.preferences.map {
+        serversSortDirectionFromStored(it.inventorySortDirection)
+    }
 
     private val _inventoryFilters = MutableStateFlow(InventoryFilters())
     private val _selectedNodeIds = MutableStateFlow<Set<String>>(emptySet())
@@ -211,7 +220,8 @@ class ServersViewModel(
         _sudoSecretServerIds,
         _pendingWidgetAction,
         _polling,
-        _sortOption,
+        sortOption,
+        sortDirection,
         _inventoryFilters,
         _selectedNodeIds,
         _bulkReceipts,
@@ -242,17 +252,22 @@ class ServersViewModel(
         @Suppress("UNCHECKED_CAST")
         val pollingIds = arr[14] as Set<String>
         val sortOption = arr[15] as ServersSortOption
-        val inventoryFilters = arr[16] as InventoryFilters
-        val selectedNodeIds = arr[17] as Set<String>
-        val bulkReceipts = arr[18] as Map<String, String>
+        val sortDirection = arr[16] as ServersSortDirection
+        val inventoryFilters = arr[17] as InventoryFilters
+        val selectedNodeIds = arr[18] as Set<String>
+        val bulkReceipts = arr[19] as Map<String, String>
         @Suppress("UNCHECKED_CAST")
-        val readiness = arr[19] as Map<String, CredentialReadiness>
+        val readiness = arr[20] as Map<String, CredentialReadiness>
         @Suppress("UNCHECKED_CAST")
-        val maintenanceErrors = arr[20] as Map<String, String>
+        val maintenanceErrors = arr[21] as Map<String, String>
 
         // The base order is the stored drag order; the sort policy re-orders the snapshot for
         // every non-Custom option (Custom is a pass-through of that base order).
-        val all = sortServersForInventory(runtimeMap.values.sortedBy { it.server.sortOrder }, sortOption)
+        val all = sortServersForInventory(
+            nodes = runtimeMap.values.sortedBy { it.server.sortOrder },
+            option = sortOption,
+            direction = sortDirection,
+        )
         val visibleChallenge = (challenge ?: all.firstNotNullOfOrNull { it.pendingHostKeyChallenge })
             ?.takeIf { it.serverId !in dismissedIds }
         val dismissedChallenge = all.firstNotNullOfOrNull { rt ->
@@ -275,6 +290,7 @@ class ServersViewModel(
             sudoSecretServerIds = sudoSecretIds,
             pendingWidgetContainerAction = pendingWidgetAction,
             sortOption = sortOption,
+            sortDirection = sortDirection,
             inventoryFilters = inventoryFilters,
             selectedNodeIds = selectedNodeIds,
             bulkReceipts = bulkReceipts,
@@ -307,8 +323,18 @@ class ServersViewModel(
         _inventoryFilters.update { it.copy(tag = t) }
     }
 
-    /** Inventory sort (Phase E); selection only — the policy owns the ordering rules. */
-    fun setSortOption(option: ServersSortOption) { _sortOption.value = option }
+    /** Inventory sort is a preference so the choice survives rotation and process death. */
+    fun setSortOption(option: ServersSortOption) {
+        viewModelScope.launch {
+            repository.updatePreferences { it.copy(inventorySortOption = option.name) }
+        }
+    }
+
+    fun setSortDirection(direction: ServersSortDirection) {
+        viewModelScope.launch {
+            repository.updatePreferences { it.copy(inventorySortDirection = direction.name) }
+        }
+    }
 
     /** Selected lookback window for the node detail History chart (Phase D). */
     private val _metricHistoryRange = MutableStateFlow(MetricHistoryRange.LAST_HOUR)

@@ -742,7 +742,7 @@ class UpdatesViewModelTest {
     }
 
     @Test
-    fun aSecondIntentWhileOneIsPendingIsIgnored() = runTest {
+    fun aSecondIntentWhileOneIsPendingIsAuditedAndDoesNotReplaceTheFirst() = runTest {
         val server = piNode.copy(
             id = "srv-docker",
             name = "docker-node",
@@ -757,12 +757,22 @@ class UpdatesViewModelTest {
             testScheduler.runCurrent()
 
             assertEquals("Apply OS updates", h.state().pendingConfirmation?.actionTitle)
-            assertTrue(h.repository.auditEntries.first().isEmpty(), "an ignored request must not write a refusal")
+            val refused = h.repository.auditEntries.first().single()
+            assertEquals("Container pull: web", refused.actionTitle)
+            assertEquals(AuditOutcome.BLOCKED, refused.outcome)
+            assertTrue(refused.outputSnippet.contains("already awaiting confirmation"))
+
             h.viewModel.cancelPendingActions()
             testScheduler.runCurrent()
             val audits = h.repository.auditEntries.first()
-            assertEquals(1, audits.size)
-            assertEquals("Confirmation screen closed before approval", audits.single().outputSnippet)
+            assertEquals(2, audits.size)
+            assertEquals(
+                setOf(
+                    "Another destructive action is already awaiting confirmation",
+                    "Confirmation screen closed before approval",
+                ),
+                audits.map { it.outputSnippet }.toSet(),
+            )
         }
     }
 

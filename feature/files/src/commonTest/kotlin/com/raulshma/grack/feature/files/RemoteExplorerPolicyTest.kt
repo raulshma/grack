@@ -81,6 +81,24 @@ class RemoteExplorerPolicyTest {
     }
 
     @Test
+    fun hiddenEntriesAreOmittedUnlessShownOrExplicitlySearched() {
+        val files = listOf(entry(".env"), entry("app.log"), entry(".config", directory = true))
+        assertEquals(
+            listOf("app.log"),
+            filterAndSortRemoteFiles(files, "", RemoteFileSort.NAME, showHidden = false).map { it.name },
+        )
+        assertEquals(
+            setOf(".env", "app.log", ".config"),
+            filterAndSortRemoteFiles(files, "", RemoteFileSort.NAME).map { it.name }.toSet(),
+        )
+        // An explicit search still reaches a dotfile while hidden mode is off.
+        assertEquals(
+            listOf(".env"),
+            filterAndSortRemoteFiles(files, ".env", RemoteFileSort.NAME, showHidden = false).map { it.name },
+        )
+    }
+
+    @Test
     fun permissionErrorsAreRecognizedOnlyForAccessFailures() {
         assertTrue(isRemoteFilePermissionError("Permission denied"))
         assertTrue(isRemoteFilePermissionError("EACCES"))

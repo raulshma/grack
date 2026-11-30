@@ -42,6 +42,7 @@ import java.io.File
 import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -657,6 +658,31 @@ class FilesViewModelManageTest {
             gate.complete(Unit)
             h.drain()
             assertTrue(h.viewModel.folderSizes.value[server.id].isNullOrEmpty())
+        }
+    }
+
+    @Test
+    fun browserPresentationStateIsPerNodeAndSurvivesANodeSwitch() = runTest {
+        withHarness(this) { h ->
+            val other = server.copy(id = "srv-2", name = "node-b")
+            h.viewModel.setFileQuery(server.id, "nginx")
+            h.viewModel.setFileSort(server.id, RemoteFileSort.MODIFIED)
+            h.viewModel.setShowHiddenFiles(server.id, true)
+            h.viewModel.selectServer(other.id)
+
+            val current = h.viewModel.filesState(server.id)
+            assertEquals("nginx", current.fileQuery)
+            assertEquals(RemoteFileSort.MODIFIED, current.fileSort)
+            assertTrue(current.showHiddenFiles)
+            // Another node starts with its own neutral presentation state.
+            val fresh = h.viewModel.filesState(other.id)
+            assertEquals("", fresh.fileQuery)
+            assertEquals(RemoteFileSort.NAME, fresh.fileSort)
+            assertFalse(fresh.showHiddenFiles)
+
+            h.viewModel.setFileQuery(other.id, "db")
+            assertEquals("nginx", h.viewModel.filesState(server.id).fileQuery)
+            assertEquals("db", h.viewModel.filesState(other.id).fileQuery)
         }
     }
 

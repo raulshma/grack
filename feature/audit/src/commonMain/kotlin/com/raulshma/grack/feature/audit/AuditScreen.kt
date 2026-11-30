@@ -253,6 +253,42 @@ fun AuditScreen(
                             contentDescription = "Filter audit events by date range"
                         },
                     )
+                    AuditPillRow(
+                        options = AuditOutcomeFilter.entries,
+                        label = { it.label },
+                        selectedOption = state.selectedOutcome,
+                        onSelect = viewModel::setOutcome,
+                        modifier = Modifier.semantics {
+                            contentDescription = "Filter audit events by outcome"
+                        },
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Timeline order · ${state.sortOrder.label}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        FilledTonalButton(
+                            onClick = {
+                                viewModel.setSortOrder(
+                                    if (state.sortOrder == AuditSortOrder.NEWEST_FIRST) {
+                                        AuditSortOrder.OLDEST_FIRST
+                                    } else {
+                                        AuditSortOrder.NEWEST_FIRST
+                                    },
+                                )
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier.semantics {
+                                contentDescription = "Reverse audit timeline order"
+                            },
+                        ) { Text(if (state.sortOrder == AuditSortOrder.NEWEST_FIRST) "Oldest first" else "Newest first") }
+                    }
                 }
             }
 
@@ -591,10 +627,10 @@ internal fun AuditExportMenu(
             )
             Text(
                 text = if (currentViewEventCount == 0) {
-                    "Applies the active search, category, and date range. " +
+                    "Applies the active search, category, outcome, and date range. " +
                         "Nothing to export: no events match."
                 } else {
-                    "Applies the active search, category, and date range. " +
+                    "Applies the active search, category, outcome, and date range. " +
                         "$currentViewEventCount events in scope."
                 },
                 style = MaterialTheme.typography.bodySmall,
@@ -614,7 +650,7 @@ internal fun AuditExportMenu(
     }
 }
 
-/** The shared pill-row style for the category chips and the date-range chips. */
+/** The shared pill-row style for the category, date-range and outcome chips. */
 @Composable
 internal fun <T> AuditPillRow(
     options: List<T>,

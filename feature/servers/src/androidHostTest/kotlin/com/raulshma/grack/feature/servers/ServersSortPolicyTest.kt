@@ -169,6 +169,33 @@ class ServersSortPolicyTest {
     }
 
     @Test
+    fun reversedDirectionFlipsTheNaturalOrderButNeverTheCustomSnapshot() {
+        val nodes = listOf(
+            node("srv-1", "alpha", sortOrder = 0, health = ServerHealth.ONLINE),
+            node("srv-2", "beta", sortOrder = 1, health = ServerHealth.OFFLINE),
+            node("srv-3", "charlie", sortOrder = 2, health = ServerHealth.WARNING),
+        )
+        assertEquals(
+            listOf("srv-1", "srv-2", "srv-3"),
+            sortServersForInventory(nodes, ServersSortOption.NAME).map { it.server.id },
+        )
+        assertEquals(
+            listOf("srv-3", "srv-2", "srv-1"),
+            sortServersForInventory(nodes, ServersSortOption.NAME, ServersSortDirection.REVERSED)
+                .map { it.server.id },
+        )
+        assertEquals(
+            listOf("srv-1", "srv-2", "srv-3"),
+            sortServersForInventory(nodes, ServersSortOption.CUSTOM, ServersSortDirection.REVERSED)
+                .map { it.server.id },
+            "CUSTOM is a pass-through in both directions",
+        )
+        assertEquals(ServersSortDirection.NATURAL, serversSortDirectionFromStored(null))
+        assertEquals(ServersSortDirection.REVERSED, serversSortDirectionFromStored("REVERSED"))
+        assertEquals(ServersSortDirection.NATURAL, serversSortDirectionFromStored("REMOVED_DIRECTION"))
+    }
+
+    @Test
     fun storedOptionParsingFallsBackToCustomForUnknownOrLegacyValues() {
         assertEquals(ServersSortOption.NAME, serversSortOptionFromStored("NAME"))
         assertEquals(ServersSortOption.CUSTOM, serversSortOptionFromStored("CUSTOM"))

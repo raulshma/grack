@@ -55,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -112,23 +113,8 @@ fun ProcessesPane(
         }
     }
 
-    val filtered = remember(state.processes, state.query, state.sort) {
-        val q = state.query.trim().lowercase()
-        state.processes
-            .filter {
-                q.isEmpty() ||
-                    it.command.lowercase().contains(q) ||
-                    it.user.lowercase().contains(q) ||
-                    it.pid.toString().contains(q)
-            }
-            .sortedWith(
-                when (state.sort) {
-                    ProcessSort.CPU -> compareByDescending<ProcessInfo> { it.cpuPct }
-                    ProcessSort.MEMORY -> compareByDescending<ProcessInfo> { it.memPct }
-                    ProcessSort.PID -> compareBy<ProcessInfo> { it.pid }
-                    ProcessSort.COMMAND -> compareBy<ProcessInfo> { it.command.lowercase() }
-                },
-            )
+    val filtered = remember(state.processes, state.query, state.sort, state.sortDirection) {
+        filterAndSortProcesses(state.processes, state.query, state.sort, state.sortDirection)
     }
 
     val sortOptions = remember { listOf(ProcessSort.CPU, ProcessSort.MEMORY, ProcessSort.PID) }
@@ -165,6 +151,22 @@ fun ProcessesPane(
                     },
                     modifier = Modifier.weight(1f),
                 )
+                FilledTonalButton(
+                    onClick = {
+                        viewModel.setSortDirection(
+                            if (state.sortDirection == ProcessSortDirection.DESCENDING) {
+                                ProcessSortDirection.ASCENDING
+                            } else {
+                                ProcessSortDirection.DESCENDING
+                            },
+                        )
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.semantics {
+                        contentDescription = "Process sort direction, currently ${state.sortDirection.label}"
+                    },
+                ) { Text(if (state.sortDirection == ProcessSortDirection.DESCENDING) "Desc" else "Asc", maxLines = 1) }
                 FilledTonalButton(
                     onClick = { viewModel.loadProcesses(server) },
                     shape = RoundedCornerShape(999.dp),
@@ -432,7 +434,6 @@ fun ServicesAndCronPane(
     val state by viewModel.uiState.collectAsState()
     val prefs by viewModel.preferences.collectAsState()
     val design = LocalGlassrackDesign.current
-    var searchQuery by remember { mutableStateOf("") }
 
     LaunchedEffect(server.id) { viewModel.loadServicesAndCron(server) }
     DisposableEffect(viewModel) {
@@ -442,30 +443,12 @@ fun ServicesAndCronPane(
         }
     }
 
-    val filteredUnits = remember(state.units, searchQuery) {
-        val q = searchQuery.trim().lowercase()
-        if (q.isEmpty()) {
-            state.units
-        } else {
-            state.units.filter {
-                it.name.lowercase().contains(q) ||
-                    it.description.lowercase().contains(q) ||
-                    it.activeState.name.lowercase().contains(q)
-            }
-        }
+    val filteredUnits = remember(state.units, state.serviceQuery, state.serviceFilter) {
+        filterSystemdUnits(state.units, state.serviceQuery, state.serviceFilter)
     }
 
-    val filteredCrons = remember(state.crons, searchQuery) {
-        val q = searchQuery.trim().lowercase()
-        if (q.isEmpty()) {
-            state.crons
-        } else {
-            state.crons.filter {
-                it.command.lowercase().contains(q) ||
-                    it.schedule.lowercase().contains(q) ||
-                    it.source.lowercase().contains(q)
-            }
-        }
+    val filteredCrons = remember(state.crons, state.serviceQuery) {
+        filterCronEntries(state.crons, state.serviceQuery)
     }
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -477,8 +460,8 @@ fun ServicesAndCronPane(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ExpressiveSearchField(
-                query = searchQuery,
-                onQueryChange = { searchQuery = it },
+                query = state.serviceQuery,
+                onQueryChange = viewModel::setServiceQuery,
                 placeholder = "Search systemd units or cron jobs...",
                 modifier = Modifier.weight(1f),
             )
@@ -497,6 +480,17 @@ fun ServicesAndCronPane(
                 Text("Refresh", maxLines = 1)
             }
         }
+
+        ExpressiveSegmentedPillGroup(
+            options = ServiceStateFilter.entries.toList(),
+            selected = state.serviceFilter,
+            onSelected = viewModel::setServiceFilter,
+            label = { it.label },
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .semantics { contentDescription = "Filter systemd units by state" },
+        )
 
         ProcessFeedbackBanner(
             feedback = state.feedback,
@@ -517,7 +511,7 @@ fun ServicesAndCronPane(
                     .fillMaxSize()
                     .padding(16.dp),
             ) {
-                val hasQuery = searchQuery.isNotBlank()
+                val hasQuery = state.serviceQuery.isNotBlank() || state.serviceFilter != ServiceStateFilter.ALL
                 val unavailable = !hasQuery && state.feedback?.refreshFailed == true
                 ExpressiveEmptyState(
                     icon = Icons.Rounded.SettingsApplications,
@@ -527,13 +521,22 @@ fun ServicesAndCronPane(
                         else -> "No Units or Cron Jobs"
                     },
                     description = when {
-                        hasQuery -> "No systemd units or cron entries match '${searchQuery.trim()}'."
+                        hasQuery -> if (state.serviceQuery.isNotBlank()) {
+                            "No systemd units or cron entries match '${state.serviceQuery.trim()}'."
+                        } else {
+                            "No systemd units match the ${state.serviceFilter.label.lowercase()} state filter."
+                        }
                         unavailable -> "The last refresh did not complete. Retry to load services and cron jobs."
                         else -> "Systemd units and scheduled cron jobs discovered on ${server.name} will appear here."
                     },
                     actionLabel = if (hasQuery) "Clear Search" else "Refresh",
                     onAction = {
-                        if (hasQuery) searchQuery = "" else viewModel.loadServicesAndCron(server)
+                        if (hasQuery) {
+                            viewModel.setServiceQuery("")
+                            viewModel.setServiceFilter(ServiceStateFilter.ALL)
+                        } else {
+                            viewModel.loadServicesAndCron(server)
+                        }
                     },
                 )
             }
@@ -593,7 +596,7 @@ fun ServicesAndCronPane(
                                 text = if (state.crons.isEmpty()) {
                                     "No scheduled cron jobs found on this host."
                                 } else {
-                                    "No cron jobs match '${searchQuery.trim()}'."
+                                    "No cron jobs match '${state.serviceQuery.trim()}'."
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,

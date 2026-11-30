@@ -116,13 +116,16 @@ class BackupValidationException(message: String, cause: Throwable? = null) : Ill
  * title, node name, sanitized command, category and trigger source; a category match; a
  * trigger-source match; and a cutoff ([notBeforeEpochMs], entries at or after it). The audit
  * screen's chip row sets exactly one of category/triggerSource today, but the filter itself
- * is fully compositional — neither criterion is dropped when both are present.
- * [rangeLabel] is purely descriptive for [describe].
+ * is fully compositional — neither criterion is dropped when both are present. An optional
+ * [outcome] narrows to one real result (e.g. only BLOCKED refusals) without altering the
+ * ledger; the audit screen's outcome pills set it. [rangeLabel] is purely descriptive for
+ * [describe].
  */
 data class AuditExportFilter(
     val searchQuery: String = "",
     val category: AuditCategory? = null,
     val triggerSource: TriggerSource? = null,
+    val outcome: AuditOutcome? = null,
     val notBeforeEpochMs: Long? = null,
     val rangeLabel: String? = null,
 ) {
@@ -130,6 +133,7 @@ data class AuditExportFilter(
         val q = searchQuery.trim().lowercase()
         val categoryMatch = category == null || entry.category == category
         val sourceMatch = triggerSource == null || entry.triggerSource == triggerSource
+        val outcomeMatch = outcome == null || entry.outcome == outcome
         val textMatch = q.isEmpty() ||
             entry.actionTitle.lowercase().contains(q) ||
             entry.serverNameSnapshot.lowercase().contains(q) ||
@@ -137,7 +141,7 @@ data class AuditExportFilter(
             entry.category.name.lowercase().contains(q) ||
             entry.triggerSource.name.lowercase().contains(q)
         val timeMatch = notBeforeEpochMs == null || entry.timestampEpochMs >= notBeforeEpochMs
-        return categoryMatch && sourceMatch && textMatch && timeMatch
+        return categoryMatch && sourceMatch && outcomeMatch && textMatch && timeMatch
     }
 
     /** Plain-language scope for export headers; states exactly what was applied. */
@@ -145,6 +149,7 @@ data class AuditExportFilter(
         if (searchQuery.isNotBlank()) add("search \"${searchQuery.trim()}\"")
         if (category != null) add("category ${category.name}")
         if (triggerSource != null) add("source ${triggerSource.name}")
+        if (outcome != null) add("outcome ${outcome.name}")
         if (notBeforeEpochMs != null) {
             val since = Formatters.formatTimestamp(notBeforeEpochMs)
             add(

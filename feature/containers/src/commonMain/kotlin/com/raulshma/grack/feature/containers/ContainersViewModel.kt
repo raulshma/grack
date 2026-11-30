@@ -56,6 +56,7 @@ data class ContainersUiState(
     val images: List<ContainerImageInfo> = emptyList(),
     val searchQuery: String = "",
     val filter: ContainerFilter = ContainerFilter.ALL,
+    val sort: ContainerSortOption = ContainerSortOption.NAME,
     val activeTransitionIds: Set<String> = emptySet(),
     val logsContainer: ContainerInfo? = null,
     val logsText: String = "",
@@ -194,6 +195,10 @@ class ContainersViewModel private constructor(
         _uiState.update { it.copy(filter = filter) }
     }
 
+    fun setSort(sort: ContainerSortOption) {
+        _uiState.update { it.copy(sort = sort) }
+    }
+
     fun requestContainerAction(server: Server, container: ContainerInfo, action: ContainerAction) {
         val resolved = CommandResolver.resolve(server, OperationIntent.Container(container, action))
         gate.submit(
@@ -307,6 +312,14 @@ class ContainersViewModel private constructor(
                             "Blocked: ${effect.request.actionTitle}. ${effect.reason}.",
                         )
                     },
+                )
+            }
+            is GateEffect.BusyRefusal -> _uiState.update {
+                it.copy(
+                    feedback = OperationFeedback(
+                        OperationOutcome.BLOCKED,
+                        "Blocked: ${effect.request.actionTitle}. ${effect.reason}.",
+                    ),
                 )
             }
             is GateEffect.Cancelled -> _uiState.update {

@@ -250,6 +250,7 @@ fun ServersScreen(
                         onSearch = viewModel::setSearch,
                         onTag = viewModel::setSelectedTag,
                         onSort = viewModel::setSortOption,
+                        onSortDirection = viewModel::setSortDirection,
                         onSelect = onSelectServer,
                         onAddClick = ::openNewEditor,
                         onOpenDrawer = onOpenDrawer,
@@ -315,6 +316,7 @@ fun ServersScreen(
                     onSearch = viewModel::setSearch,
                     onTag = viewModel::setSelectedTag,
                     onSort = viewModel::setSortOption,
+                    onSortDirection = viewModel::setSortDirection,
                     onSelect = onSelectServer,
                     onAddClick = ::openNewEditor,
                     onOpenDrawer = onOpenDrawer,
@@ -405,6 +407,7 @@ private fun ServersInventoryPane(
     onSearch: (String) -> Unit,
     onTag: (String) -> Unit,
     onSort: (ServersSortOption) -> Unit,
+    onSortDirection: (ServersSortDirection) -> Unit,
     onSelect: (String) -> Unit,
     onAddClick: () -> Unit,
     onOpenDrawer: () -> Unit,
@@ -514,6 +517,31 @@ private fun ServersInventoryPane(
                 selected = state.sortOption,
                 onSelected = onSort,
             )
+            Surface(
+                onClick = {
+                    onSortDirection(
+                        if (state.sortDirection == ServersSortDirection.NATURAL) {
+                            ServersSortDirection.REVERSED
+                        } else {
+                            ServersSortDirection.NATURAL
+                        },
+                    )
+                },
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.semantics {
+                    contentDescription = "Inventory sort direction, currently ${state.sortDirection.label}"
+                },
+            ) {
+                Text(
+                    text = state.sortDirection.label,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                )
+            }
             allTags.forEach { tag ->
                 val selected = state.selectedTag == tag
                 Surface(

@@ -37,6 +37,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -443,6 +444,29 @@ class ServersViewModelSortAndSparklineTest {
             val lastSeenA = state.runtime("srv-a").lastSeenEpochMs
             val lastSeenB = state.runtime("srv-b").lastSeenEpochMs
             assertTrue(lastSeenA != null && lastSeenB != null && lastSeenB > lastSeenA)
+        }
+    }
+
+    @Test
+    fun inventorySortAndDirectionArePersistedAndReflectedInUiState() = runTest {
+        withHarness(telemetryFor = { _, _ -> null }) { h ->
+            h.repository.upsertServer(node("srv-a", "zeta", sortOrder = 0))
+            h.repository.upsertServer(node("srv-b", "alpha", sortOrder = 1))
+            awaitUntil { h.viewModel.uiState.value.servers.size == 2 }
+
+            h.viewModel.setSortOption(ServersSortOption.NAME)
+            h.viewModel.setSortDirection(ServersSortDirection.REVERSED)
+            awaitUntil {
+                h.viewModel.uiState.value.sortOption == ServersSortOption.NAME &&
+                    h.viewModel.uiState.value.sortDirection == ServersSortDirection.REVERSED
+            }
+            val prefs = h.repository.preferences.first()
+            assertEquals("NAME", prefs.inventorySortOption)
+            assertEquals("REVERSED", prefs.inventorySortDirection)
+            assertEquals(
+                listOf("srv-a", "srv-b"),
+                h.viewModel.uiState.value.servers.map { it.server.id },
+            )
         }
     }
 }

@@ -8,6 +8,7 @@ import com.raulshma.grack.core.database.GlassrackRepository
 import com.raulshma.grack.core.model.AuditCategory
 import com.raulshma.grack.core.model.AuditChainVerification
 import com.raulshma.grack.core.model.AuditEntry
+import com.raulshma.grack.core.model.AuditOutcome
 import com.raulshma.grack.core.model.TriggerSource
 import com.raulshma.grack.core.model.UserPreferences
 import com.raulshma.grack.core.model.currentTimeEpochMs
@@ -59,6 +60,22 @@ enum class AuditExportScope {
 
     /** The currently displayed view: search + category + date range, combined with AND. */
     CURRENT_VIEW,
+}
+
+/** Narrow the timeline to one real outcome. Export scope mirrors this pill exactly. */
+enum class AuditOutcomeFilter(val label: String, val outcome: AuditOutcome?) {
+    ALL("All outcomes", null),
+    SUCCESS("Success", AuditOutcome.SUCCESS),
+    FAILED("Failed", AuditOutcome.FAILED),
+    BLOCKED("Blocked", AuditOutcome.BLOCKED),
+    CANCELLED("Cancelled", AuditOutcome.CANCELLED),
+    TIMEOUT("Timeout", AuditOutcome.TIMEOUT),
+}
+
+/** Presentation-only timeline order; chain verification and exports stay chronological. */
+enum class AuditSortOrder(val label: String) {
+    NEWEST_FIRST("Newest first"),
+    OLDEST_FIRST("Oldest first"),
 }
 
 enum class AuditVerificationStatus {
@@ -128,7 +145,7 @@ internal object AuditExportContract {
     fun filteredSuccessMessage(format: String, eventCount: Int): String {
         val entryLabel = if (eventCount == 1) "event" else "events"
         return "Exported $eventCount filtered audit $entryLabel as ${displayName(format)}. " +
-            "Search, category, and date range were applied."
+            "Search, category, outcome, and date range were applied."
     }
 
     fun emptyViewMessage(): String =
@@ -142,6 +159,8 @@ data class AuditUiState(
     val searchQuery: String = "",
     val selectedFilter: AuditFilterChip = AuditFilterChip.ALL,
     val selectedRange: AuditDateRange = AuditDateRange.ANY,
+    val selectedOutcome: AuditOutcomeFilter = AuditOutcomeFilter.ALL,
+    val sortOrder: AuditSortOrder = AuditSortOrder.NEWEST_FIRST,
     val verification: AuditVerificationState = AuditVerificationState(),
     val isPruning: Boolean = false,
     val inspectedEntry: AuditEntry? = null,
@@ -157,15 +176,30 @@ internal fun filterAuditEntries(
     filter: AuditFilterChip,
     query: String,
     range: AuditDateRange,
+    outcome: AuditOutcomeFilter = AuditOutcomeFilter.ALL,
 ): List<AuditEntry> {
     val scope = AuditExportFilter(
         searchQuery = query,
         category = filter.category,
         triggerSource = filter.triggerSource,
+        outcome = outcome.outcome,
         notBeforeEpochMs = range.durationMs?.let { currentTimeEpochMs() - it },
         rangeLabel = range.label,
     )
     return entries.filter { scope.matches(it) }
+}
+
+/**
+ * Sorts by the real timestamp rather than trusting a flow's arrival order, so the same
+ * order is shown whether the source emits newest-first or oldest-first. Ties keep the
+ * source order; repository state is never mutated.
+ */
+internal fun sortAuditEntries(
+    entries: List<AuditEntry>,
+    order: AuditSortOrder,
+): List<AuditEntry> = when (order) {
+    AuditSortOrder.NEWEST_FIRST -> entries.sortedByDescending { it.timestampEpochMs }
+    AuditSortOrder.OLDEST_FIRST -> entries.sortedBy { it.timestampEpochMs }
 }
 
 private fun AuditVerificationState.pending(): AuditVerificationState = copy(
@@ -181,6 +215,8 @@ class AuditViewModel(
     private val _search = MutableStateFlow("")
     private val _filter = MutableStateFlow(AuditFilterChip.ALL)
     private val _range = MutableStateFlow(AuditDateRange.ANY)
+    private val _outcome = MutableStateFlow(AuditOutcomeFilter.ALL)
+    private val _sortOrder = MutableStateFlow(AuditSortOrder.NEWEST_FIRST)
     private val _verification = MutableStateFlow(AuditVerificationState())
     private val _pruning = MutableStateFlow(false)
     private val _inspected = MutableStateFlow<AuditEntry?>(null)
@@ -192,6 +228,8 @@ class AuditViewModel(
         _search,
         _filter,
         _range,
+        _outcome,
+        _sortOrder,
         _verification,
         _pruning,
         _inspected,
@@ -203,18 +241,22 @@ class AuditViewModel(
         val query = arr[2] as String
         val filter = arr[3] as AuditFilterChip
         val range = arr[4] as AuditDateRange
-        val ver = arr[5] as AuditVerificationState
-        val pruning = arr[6] as Boolean
-        val inspected = arr[7] as AuditEntry?
-        val fb = arr[8] as AuditActionFeedback?
+        val outcome = arr[5] as AuditOutcomeFilter
+        val sortOrder = arr[6] as AuditSortOrder
+        val ver = arr[7] as AuditVerificationState
+        val pruning = arr[8] as Boolean
+        val inspected = arr[9] as AuditEntry?
+        val fb = arr[10] as AuditActionFeedback?
 
         AuditUiState(
-            entries = filterAuditEntries(all, filter, query, range),
+            entries = sortAuditEntries(filterAuditEntries(all, filter, query, range, outcome), sortOrder),
             totalEntryCount = all.size,
             retentionDays = prefs.auditRetentionDays,
             searchQuery = query,
             selectedFilter = filter,
             selectedRange = range,
+            selectedOutcome = outcome,
+            sortOrder = sortOrder,
             verification = ver,
             isPruning = pruning,
             inspectedEntry = inspected,
@@ -229,6 +271,8 @@ class AuditViewModel(
     fun setSearch(q: String) { _search.value = q }
     fun setFilter(f: AuditFilterChip) { _filter.value = f }
     fun setRange(r: AuditDateRange) { _range.value = r }
+    fun setOutcome(f: AuditOutcomeFilter) { _outcome.value = f }
+    fun setSortOrder(order: AuditSortOrder) { _sortOrder.value = order }
     fun inspectEntry(entry: AuditEntry?) { _inspected.value = entry }
     fun clearFeedback() { _feedback.value = null }
 
@@ -390,6 +434,7 @@ class AuditViewModel(
             searchQuery = _search.value,
             category = _filter.value.category,
             triggerSource = _filter.value.triggerSource,
+            outcome = _outcome.value.outcome,
             notBeforeEpochMs = range.durationMs?.let { currentTimeEpochMs() - it },
             rangeLabel = range.label,
         )

@@ -435,6 +435,13 @@ class UpdatesViewModel private constructor(
                     statusKind = OperationFeedbackKind.BLOCKED,
                 )
             }
+            is GateEffect.BusyRefusal -> _ephemeral.update {
+                // The first intent stays staged; this banner only reports the dropped one.
+                it.copy(
+                    statusBanner = "Blocked: ${effect.request.actionTitle}. ${effect.reason}.",
+                    statusKind = OperationFeedbackKind.BLOCKED,
+                )
+            }
             is GateEffect.Cancelled -> _ephemeral.update {
                 it.copy(
                     pendingConfirmation = null,

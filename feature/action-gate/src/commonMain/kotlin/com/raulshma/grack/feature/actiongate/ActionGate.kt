@@ -24,6 +24,11 @@ sealed interface GateEffect {
     data class Stage(val request: PendingActionConfirmation) : GateEffect
     data class Execute(val request: PendingActionConfirmation) : GateEffect
     data class Blocked(val request: PendingActionConfirmation, val reason: String) : GateEffect
+    /**
+     * A second intent arrived while one was staged or authenticating. Unlike [Blocked] this
+     * must not clear the visible confirmation: the first intent is still awaiting approval.
+     */
+    data class BusyRefusal(val request: PendingActionConfirmation, val reason: String) : GateEffect
     data class Cancelled(val request: PendingActionConfirmation, val reason: String) : GateEffect
     data class Authenticating(val active: Boolean) : GateEffect
 }
@@ -36,6 +41,17 @@ fun decideGate(prefs: UserPreferences, destructive: Boolean): GateDecision = whe
     !requiresConfirmation(actionIsDestructive = destructive, prefs = prefs) -> GateDecision.EXECUTE
     prefs.destructiveConfirmation == ConfirmationLevel.BIOMETRIC -> GateDecision.BIOMETRIC
     else -> GateDecision.CONFIRM_DIALOG
+}
+
+/**
+ * Why a newly submitted intent cannot be staged because the gate is still busy. A second
+ * tap is a real refusal, not a no-op: it must reach the UI and the ledger so the operator
+ * can see that the request was dropped rather than quietly queued or executed later.
+ */
+fun busyGateReason(pending: Boolean, authenticating: Boolean): String? = when {
+    pending -> "Another destructive action is already awaiting confirmation"
+    authenticating -> "Biometric confirmation is already in progress"
+    else -> null
 }
 
 class ActionGate(
@@ -59,7 +75,14 @@ class ActionGate(
             block(request, "Safe Read-Only Mode is active")
             return
         }
-        if (pending != null || biometricJob?.isActive == true) return
+        busyGateReason(pending != null, biometricJob?.isActive == true)?.let { reason ->
+            onEffect(GateEffect.BusyRefusal(request, reason))
+            scope.launch {
+                // The refusal is a fact even though the first intent stays staged.
+                withContext(NonCancellable) { recordRefusal(request, reason) }
+            }
+            return
+        }
         when (decideGate(prefs, destructive)) {
             GateDecision.EXECUTE -> executeConfirmed(request)
             GateDecision.BIOMETRIC -> authenticateConfirmation(request)
