@@ -52,6 +52,18 @@ class SettingsPolicyTest {
         assertEquals(false, state.copy(isAuthenticating = true, pendingConfirmation = false).finished)
         assertEquals(true, state.copy(pendingConfirmation = false).finished)
         assertEquals("No nodes available", runbookTargetLabel(emptyList(), emptyList()))
+        assertEquals("No nodes selected", runbookProgressLabel(RunbookExecutionState()))
+        assertEquals(
+            "1/2 finished · 1 in progress",
+            runbookProgressLabel(
+                RunbookExecutionState(
+                    rows = listOf(
+                        RunbookNodeRow("a", "a", RunbookRowStatus.SUCCESS),
+                        RunbookNodeRow("b", "b", RunbookRowStatus.RUNNING),
+                    ),
+                ),
+            ),
+        )
     }
 
     @Test

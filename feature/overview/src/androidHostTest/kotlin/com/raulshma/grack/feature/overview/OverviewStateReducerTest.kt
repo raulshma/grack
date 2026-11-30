@@ -110,6 +110,20 @@ class OverviewStateReducerTest {
     )
 
     @Test
+    fun tilesWithEqualPositionsKeepAStableOrder() {
+        val a = tiles[0].copy(id = "tile-a", positionIndex = 0)
+        val b = tiles[1].copy(id = "tile-b", positionIndex = 0)
+        assertEquals(
+            listOf("tile-a", "tile-b"),
+            resolveDashboardContent(dashboards, listOf(b, a), "dash-main").tiles.map { it.id },
+        )
+        assertEquals(
+            listOf("tile-a", "tile-b"),
+            resolveDashboardContent(dashboards, listOf(a, b), "dash-main").tiles.map { it.id },
+        )
+    }
+
+    @Test
     fun anEmptyRackIsNotReportedAsUnknownTelemetry() {
         assertEquals("No nodes yet", clusterHeroHeadline(0, 0, 0, 0))
         assertEquals("Telemetry Unknown", clusterHeroHeadline(2, 2, 0, 0))

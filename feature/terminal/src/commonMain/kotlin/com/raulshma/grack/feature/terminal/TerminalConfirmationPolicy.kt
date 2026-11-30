@@ -16,6 +16,11 @@ fun connectedBroadcastTargets(tabs: List<ManagedTerminalTab>): List<BroadcastTar
         // One tab is one target; a duplicate snapshot must not inflate the confirmation count.
         .distinctBy { it.tabId }
         .map { BroadcastTarget(it.tabId, it.title.ifBlank { it.tabId }) }
+        // Stable order keeps the confirmation list from reshuffling on unrelated recomposition.
+        .sortedWith(
+            compareBy<BroadcastTarget, String>(String.CASE_INSENSITIVE_ORDER) { it.name }
+                .thenBy { it.id },
+        )
 
 /**
  * A confirmation is captured before the dialog opens. Tabs can disconnect or close while it

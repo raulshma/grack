@@ -34,6 +34,13 @@ class RemoteExplorerPolicyTest {
     }
 
     @Test
+    fun aBlankNameNeverRendersAsAnEmptyRow() {
+        assertEquals("file.txt", remoteEntryDisplayName("file.txt", "/srv/file.txt"))
+        assertEquals("file.txt", remoteEntryDisplayName("  ", "/srv/file.txt"))
+        assertEquals("(unnamed entry)", remoteEntryDisplayName("", "/"))
+    }
+
+    @Test
     fun entryNamesRejectEveryControlCharacter() {
         assertEquals("A name cannot contain control characters", remoteEntryNameError("a\tb"))
         assertEquals("A name cannot contain control characters", remoteEntryNameError("a\u001b[0m"))

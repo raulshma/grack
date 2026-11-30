@@ -202,7 +202,9 @@ fun resolveDashboardContent(
         selectedDashboardId = effectiveDashId,
         tiles = allTiles
             .filter { it.dashboardId == effectiveDashId }
-            .sortedBy { it.positionIndex },
+            // Two tiles sharing a position must not swap when the repository emits a new
+            // list; the immutable tile id is the deterministic tiebreak.
+            .sortedWith(compareBy<DashboardTile> { it.positionIndex }.thenBy { it.id }),
     )
 }
 

@@ -48,6 +48,22 @@ class ServersSortPolicyTest {
     }
 
     @Test
+    fun identicalNamesAreSettledByIdSoSnapshotsNeverThrash() {
+        val a = node("srv-a", "node", cpuPct = 10f)
+        val b = node("srv-b", "node", cpuPct = 10f)
+        assertEquals(
+            listOf("srv-a", "srv-b"),
+            sortServersForInventory(listOf(b, a), ServersSortOption.CPU)
+                .map { it.server.id },
+        )
+        assertEquals(
+            listOf("srv-a", "srv-b"),
+            sortServersForInventory(listOf(a, b), ServersSortOption.STATUS)
+                .map { it.server.id },
+        )
+    }
+
+    @Test
     fun customIsAPassThroughOfTheStoredOrder() {
         val snapshot = listOf(
             node("srv-c", "zeta", sortOrder = 2),

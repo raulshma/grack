@@ -20,6 +20,22 @@ object RunbookInputPolicy {
         missingFor(preview, values).isEmpty() && preview.targetIds.isNotEmpty()
 }
 
+/** Sheet subtitle: terminal nodes over the whole captured target set, plus live work. */
+internal fun runbookProgressLabel(state: RunbookExecutionState): String {
+    val rows = state.rows
+    if (rows.isEmpty()) return "No nodes selected"
+    val terminal = rows.count {
+        it.status == RunbookRowStatus.SUCCESS || it.status == RunbookRowStatus.FAILED ||
+            it.status == RunbookRowStatus.CANCELLED || it.status == RunbookRowStatus.BLOCKED
+    }
+    val running = rows.count { it.status == RunbookRowStatus.RUNNING || it.status == RunbookRowStatus.QUEUED }
+    return buildList {
+        add("$terminal/${rows.size} finished")
+        if (running > 0) add("$running in progress")
+        if (!state.pendingConfirmation && !state.isAuthenticating && terminal == rows.size) add("complete")
+    }.joinToString(" · ")
+}
+
 /** Cancelling a run must settle the whole sheet, not leave it spinning with stale rows. */
 fun RunbookExecutionState.withCancelledNodes(reason: String): RunbookExecutionState = copy(
     isRunning = false,

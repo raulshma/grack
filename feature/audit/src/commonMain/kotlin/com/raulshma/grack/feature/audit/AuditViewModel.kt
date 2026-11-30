@@ -290,8 +290,14 @@ internal fun sortAuditEntries(
     entries: List<AuditEntry>,
     order: AuditSortOrder,
 ): List<AuditEntry> = when (order) {
-    AuditSortOrder.NEWEST_FIRST -> entries.sortedByDescending { it.timestampEpochMs }
-    AuditSortOrder.OLDEST_FIRST -> entries.sortedBy { it.timestampEpochMs }
+    // Two entries in the same millisecond must keep one order regardless of which source
+    // emitted them first; the id is a stable, immutable tiebreak.
+    AuditSortOrder.NEWEST_FIRST -> entries.sortedWith(
+        compareByDescending<AuditEntry> { it.timestampEpochMs }.thenBy { it.id },
+    )
+    AuditSortOrder.OLDEST_FIRST -> entries.sortedWith(
+        compareBy<AuditEntry> { it.timestampEpochMs }.thenBy { it.id },
+    )
 }
 
 private fun AuditVerificationState.pending(): AuditVerificationState = copy(

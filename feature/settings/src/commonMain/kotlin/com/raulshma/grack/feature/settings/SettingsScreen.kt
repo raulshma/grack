@@ -2283,6 +2283,11 @@ private fun RunbookExecutionSheet(
                     text = "Targets: ${preview.targetNames.joinToString(", ").ifBlank { "none" }}",
                     style = MaterialTheme.typography.labelMedium,
                 )
+                Text(
+                    text = runbookProgressLabel(execution),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 val missingNow = RunbookInputPolicy.missingFor(preview, values)
                 if (missingNow.isNotEmpty()) {
                     Text(

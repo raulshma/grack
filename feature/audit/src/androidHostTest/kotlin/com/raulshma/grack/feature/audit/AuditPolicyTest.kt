@@ -29,6 +29,35 @@ class AuditPolicyTest {
     }
 
     @Test
+    fun equalTimestampsKeepOneStableOrder() {
+        fun entry(id: String) = AuditEntry(
+            id = id,
+            timestampEpochMs = 1_000L,
+            serverId = "srv-1",
+            serverNameSnapshot = "node",
+            category = com.raulshma.grack.core.model.AuditCategory.SYSTEM,
+            actionTitle = id,
+            commandSanitized = "true",
+            triggerSource = TriggerSource.UI,
+            outcome = AuditOutcome.SUCCESS,
+        )
+        val forward = listOf(entry("b"), entry("a"))
+        val reverse = listOf(entry("a"), entry("b"))
+        assertEquals(
+            listOf("a", "b"),
+            sortAuditEntries(forward, AuditSortOrder.NEWEST_FIRST).map { it.id },
+        )
+        assertEquals(
+            listOf("a", "b"),
+            sortAuditEntries(reverse, AuditSortOrder.NEWEST_FIRST).map { it.id },
+        )
+        assertEquals(
+            listOf("a", "b"),
+            sortAuditEntries(forward, AuditSortOrder.OLDEST_FIRST).map { it.id },
+        )
+    }
+
+    @Test
     fun filterAndEmptyStateVocabularyHasOneSource() {
         assertTrue(
             hasAuditFilters("x", AuditFilterChip.ALL, AuditDateRange.ANY, AuditOutcomeFilter.ALL),

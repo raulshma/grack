@@ -84,6 +84,11 @@ class TerminalPolicyTest {
     fun duplicateConnectedTabsAreOneBroadcastTarget() {
         val tabs = listOf(tab("a"), tab("a"), tab("b", TerminalConnectionState.DISCONNECTED))
         assertEquals(listOf("a"), connectedBroadcastTargets(tabs).map { it.id })
+        assertEquals(
+            listOf("a", "b"),
+            connectedBroadcastTargets(listOf(tab("b", title = "z"), tab("a", title = "A")))
+                .map { it.id },
+        )
     }
 
     @Test

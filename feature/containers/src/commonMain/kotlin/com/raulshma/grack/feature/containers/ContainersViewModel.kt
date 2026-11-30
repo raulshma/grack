@@ -507,7 +507,11 @@ class ContainersViewModel private constructor(
         _uiState.update { state ->
             state.copy(
                 logsContainer = container,
-                logsText = if (state.logsContainer?.id == container.id && state.logsText.isNotBlank()) {
+                logsText = if (state.logsContainer?.id == container.id &&
+                    state.logsText.isNotBlank() &&
+                    !isContainerLogsPlaceholder(state.logsText) &&
+                    !state.logsText.startsWith("Loading logs for ")
+                ) {
                     state.logsText
                 } else {
                     "Loading logs for ${container.name}..."

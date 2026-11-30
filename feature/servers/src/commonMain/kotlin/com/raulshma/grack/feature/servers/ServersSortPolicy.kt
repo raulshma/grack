@@ -73,6 +73,7 @@ fun sortServersForInventory(
                 { node: ServerRuntimeState -> statusSortRank(node.health) },
                 { node: ServerRuntimeState -> node.server.name.lowercase() },
                 { node: ServerRuntimeState -> node.server.name },
+                { node: ServerRuntimeState -> node.server.id },
             ),
         )
         ServersSortOption.CPU -> nodes.sortedWith(metricDescendingComparator { it.latestMetric?.cpuPct })
@@ -83,6 +84,7 @@ fun sortServersForInventory(
                 { node: ServerRuntimeState -> -(node.lastSeenEpochMs ?: 0L) },
                 { node: ServerRuntimeState -> node.server.name.lowercase() },
                 { node: ServerRuntimeState -> node.server.name },
+                { node: ServerRuntimeState -> node.server.id },
             ),
         )
     }
@@ -97,6 +99,7 @@ fun sortServersForInventory(
 private fun nameTiebreak(): Comparator<ServerRuntimeState> = compareBy(
     { node: ServerRuntimeState -> node.server.name.lowercase() },
     { node: ServerRuntimeState -> node.server.name },
+    { node: ServerRuntimeState -> node.server.id },
 )
 
 /**
@@ -110,4 +113,5 @@ private fun metricDescendingComparator(
     { node: ServerRuntimeState -> -(key(node) ?: 0f) },
     { node: ServerRuntimeState -> node.server.name.lowercase() },
     { node: ServerRuntimeState -> node.server.name },
+    { node: ServerRuntimeState -> node.server.id },
 )

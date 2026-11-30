@@ -836,7 +836,7 @@ fun FilesScreen(
                                             )
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(
-                                                    text = entry.name,
+                                                    text = remoteEntryDisplayName(entry.name, entry.fullPath),
                                                     style = MaterialTheme.typography.bodyMedium,
                                                     fontWeight = FontWeight.Medium,
                                                     maxLines = 1,

@@ -345,7 +345,7 @@ class ProcessesViewModel private constructor(
                 journalLogs = if (shouldReuseJournalLogs(state.journalTarget, target, state.journalLogs)) {
                     state.journalLogs
                 } else {
-                    "${JOURNAL_LOADING_PREFIX}${unit.name}..."
+                    journalLoadingMessage(unit.name)
                 },
                 isJournalLoading = true,
                 journalFeedback = null,

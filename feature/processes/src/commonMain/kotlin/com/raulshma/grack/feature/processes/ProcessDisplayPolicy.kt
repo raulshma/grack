@@ -166,6 +166,9 @@ const val JOURNAL_LOADING_PREFIX = "Loading journalctl for "
 
 fun isJournalLoadingPlaceholder(logs: String): Boolean = logs.startsWith(JOURNAL_LOADING_PREFIX)
 
+/** The one placeholder wording used while a follow starts. */
+fun journalLoadingMessage(unitName: String): String = "$JOURNAL_LOADING_PREFIX$unitName..."
+
 fun shouldReuseJournalLogs(
     cacheKey: JournalTarget?,
     next: JournalTarget,

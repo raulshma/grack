@@ -8,6 +8,12 @@ enum class RemoteFileSort(val label: String) {
     MODIFIED("Modified"),
 }
 
+/** A malformed remote entry with a blank name still gets a usable, honest row label. */
+fun remoteEntryDisplayName(name: String, fullPath: String): String =
+    name.takeIf(String::isNotBlank)
+        ?: fullPath.substringAfterLast('/').takeIf(String::isNotBlank)
+        ?: "(unnamed entry)"
+
 /** Every implemented sort is reachable from the explorer's pill group. */
 fun visibleRemoteFileSortOptions(): List<RemoteFileSort> = RemoteFileSort.entries.toList()
 
