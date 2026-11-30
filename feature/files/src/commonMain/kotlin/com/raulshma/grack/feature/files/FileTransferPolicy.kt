@@ -63,6 +63,22 @@ fun safeTransferFileName(raw: String?, fallback: String = "file"): String =
             it.none { c -> c == '/' || c == '\\' || c.isISOControl() }
     } ?: fallback
 
+/**
+ * Preflight totals for the transfer confirmation. Skipped collisions are always named: a
+ * batch that silently drops files is worse than one that asks for overwrite consent.
+ */
+fun transferBatchSummary(decisions: List<TransferTargetDecision>): String {
+    if (decisions.isEmpty()) return "Nothing to transfer"
+    val new = decisions.count { it.disposition == TransferDisposition.NEW }
+    val collisions = decisions.count { it.disposition == TransferDisposition.COLLISION }
+    val skipped = decisions.count { it.disposition == TransferDisposition.SKIP }
+    return buildList {
+        if (new > 0) add("$new new")
+        if (collisions > 0) add("$collisions overwrite${if (collisions == 1) "" else "s"}")
+        if (skipped > 0) add("$skipped skipped")
+    }.joinToString(" · ")
+}
+
 /** Keep session transfer history and visible transfer rows bounded. */
 const val MAX_RETAINED_TRANSFER_RECEIPTS = 100
 const val MAX_ACTIVE_TRANSFER_ROWS = 50

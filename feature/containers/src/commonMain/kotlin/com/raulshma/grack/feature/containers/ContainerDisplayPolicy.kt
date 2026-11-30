@@ -7,6 +7,24 @@ import com.raulshma.grack.core.model.ContainerState
 /** Every implemented filter must be reachable from the pill group. */
 fun visibleContainerFilters(): List<ContainerFilter> = ContainerFilter.entries.toList()
 
+/**
+ * A one-line state breakdown for the pane header. "Other" keeps transitional, paused and
+ * unknown states visible instead of folding them into a misleading stopped count.
+ */
+fun containerStateSummary(containers: List<ContainerInfo>): String {
+    if (containers.isEmpty()) return "No containers"
+    val running = containers.count { it.state == ContainerState.RUNNING }
+    val stopped = containers.count {
+        it.state == ContainerState.EXITED || it.state == ContainerState.DEAD
+    }
+    val other = containers.size - running - stopped
+    return buildList {
+        if (running > 0) add("$running running")
+        if (stopped > 0) add("$stopped stopped")
+        if (other > 0) add("$other other")
+    }.joinToString(" · ")
+}
+
 /** Images follow the same search field as containers, matched across every identifier. */
 fun filterImages(images: List<ContainerImageInfo>, query: String): List<ContainerImageInfo> {
     val needle = query.trim().lowercase()

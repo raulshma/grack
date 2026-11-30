@@ -33,6 +33,23 @@ sealed interface GateEffect {
     data class Authenticating(val active: Boolean) : GateEffect
 }
 
+/**
+ * Every refusal is visible to the operator, but only a refusal of the *staged* intent may
+ * clear its confirmation. A BusyRefusal belongs to a second intent: clearing the staged
+ * dialog would strand the first request with no way to approve it.
+ */
+val GateEffect.isRefusal: Boolean
+    get() = when (this) {
+        is GateEffect.Blocked, is GateEffect.BusyRefusal, is GateEffect.Cancelled -> true
+        else -> false
+    }
+
+val GateEffect.clearsStagedConfirmation: Boolean
+    get() = when (this) {
+        is GateEffect.Blocked, is GateEffect.Cancelled -> true
+        else -> false
+    }
+
 /** The one decision rule for every destructive intent: safe mode, execute, dialog or biometrics. */
 enum class GateDecision { SAFE_MODE, EXECUTE, CONFIRM_DIALOG, BIOMETRIC }
 

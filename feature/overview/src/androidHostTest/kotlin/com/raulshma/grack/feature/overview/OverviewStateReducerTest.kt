@@ -110,6 +110,23 @@ class OverviewStateReducerTest {
     )
 
     @Test
+    fun activeJobsSummarySeparatesLiveWorkFromOutcomes() {
+        assertEquals("No active jobs", activeJobsSummary(emptyList()))
+        assertEquals("2 in progress", activeJobsSummary(jobs + jobs.map { it.copy(id = "job-2", phase = JobPhase.QUEUED) }))
+        assertEquals(
+            "1 in progress · 1 failed · 1 cancelled · 1 succeeded",
+            activeJobsSummary(
+                listOf(
+                    jobs.first(),
+                    jobs.first().copy(id = "job-2", phase = JobPhase.FAILED),
+                    jobs.first().copy(id = "job-3", phase = JobPhase.CANCELLED),
+                    jobs.first().copy(id = "job-4", phase = JobPhase.SUCCEEDED),
+                ),
+            ),
+        )
+    }
+
+    @Test
     fun stageOneResolvesTheRequestedDashboardAndItsSortedTiles() {
         val content = resolveDashboardContent(dashboards, tiles, "dash-second")
 

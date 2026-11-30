@@ -62,6 +62,21 @@ fun filterInventory(
     }
 }
 
+/**
+ * Inventory header count. A filtered view reports both the visible slice and the rack total,
+ * and says when triage dimensions are narrowing it — a bare count invites the wrong conclusion.
+ */
+fun inventoryResultSummary(visible: Int, total: Int, filters: InventoryFilters): String {
+    val base = if (visible == total) {
+        "$total ${if (total == 1) "node" else "nodes"}"
+    } else {
+        "$visible of $total nodes"
+    }
+    val active = filters.text.isNotBlank() || filters.tag != "All" ||
+        filters.health != "ALL" || filters.freshness != "ALL" || filters.updateState != "ALL"
+    return if (active) "$base · filtered" else base
+}
+
 /** Pinned nodes float to the top; ordering inside each group is left to the sort policy. */
 fun pinInventory(entries: List<ServerRuntimeState>, pinnedIds: Set<String>): List<ServerRuntimeState> {
     if (pinnedIds.isEmpty()) return entries

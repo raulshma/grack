@@ -196,9 +196,30 @@ internal fun mergeActionFeedback(
     return if (keepPrune) incoming.copy(retryAction = AuditRetryAction.PRUNE) else incoming
 }
 
+/**
+ * The header count is a slice of the ledger whenever any filter is active. Saying so in the
+ * pill stops a filtered view from being read as the whole ledger ("3 entries" vs "3 of 40").
+ */
+internal fun auditResultSummary(visible: Int, total: Int, filtersActive: Boolean): String {
+    val base = if (visible == total) {
+        "$total ${if (total == 1) "entry" else "entries"}"
+    } else {
+        "$visible of $total entries"
+    }
+    return if (filtersActive) "$base · filtered" else base
+}
+
+internal fun AuditUiState.hasActiveFilters(): Boolean =
+    searchQuery.isNotBlank() ||
+        selectedFilter != AuditFilterChip.ALL ||
+        selectedRange != AuditDateRange.ANY ||
+        selectedOutcome != AuditOutcomeFilter.ALL
+
 data class AuditUiState(
     val entries: List<AuditEntry> = emptyList(),
     val totalEntryCount: Int = 0,
+    /** Honest, filter-aware count for the persistent header pill. */
+    val resultSummary: String = "0 entries",
     val retentionDays: Int = 90,
     val searchQuery: String = "",
     val selectedFilter: AuditFilterChip = AuditFilterChip.ALL,
@@ -292,9 +313,13 @@ class AuditViewModel(
         val inspected = arr[9] as AuditEntry?
         val fb = arr[10] as AuditActionFeedback?
 
+        val visible = sortAuditEntries(filterAuditEntries(all, filter, query, range, outcome), sortOrder)
+        val filtersActive = query.isNotBlank() || filter != AuditFilterChip.ALL ||
+            range != AuditDateRange.ANY || outcome != AuditOutcomeFilter.ALL
         AuditUiState(
-            entries = sortAuditEntries(filterAuditEntries(all, filter, query, range, outcome), sortOrder),
+            entries = visible,
             totalEntryCount = all.size,
+            resultSummary = auditResultSummary(visible.size, all.size, filtersActive),
             retentionDays = prefs.auditRetentionDays,
             searchQuery = query,
             selectedFilter = filter,

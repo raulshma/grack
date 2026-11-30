@@ -275,6 +275,31 @@ class ActionGateTest {
     }
 
     @Test
+    fun onlyRefusalsOfTheStagedIntentClearItsConfirmation() {
+        val staged = GateEffect.Stage(request())
+        val executing = GateEffect.Execute(request())
+        val blocked = GateEffect.Blocked(request(), "safe mode")
+        val cancelled = GateEffect.Cancelled(request(), "dismissed")
+        val busy = GateEffect.BusyRefusal(request(), "another action is pending")
+        val authenticating = GateEffect.Authenticating(true)
+
+        assertEquals(false, staged.isRefusal)
+        assertEquals(false, executing.isRefusal)
+        assertEquals(false, authenticating.isRefusal)
+        assertEquals(true, blocked.isRefusal)
+        assertEquals(true, cancelled.isRefusal)
+        assertEquals(true, busy.isRefusal)
+
+        assertEquals(true, blocked.clearsStagedConfirmation)
+        assertEquals(true, cancelled.clearsStagedConfirmation)
+        // The staged dialog belongs to the first intent, not the one that arrived too late.
+        assertEquals(false, busy.clearsStagedConfirmation)
+        assertEquals(false, staged.clearsStagedConfirmation)
+        assertEquals(false, executing.clearsStagedConfirmation)
+        assertEquals(false, authenticating.clearsStagedConfirmation)
+    }
+
+    @Test
     fun busyGateReasonNamesTheBlockingState() {
         assertEquals(null, busyGateReason(pending = false, authenticating = false))
         assertEquals(

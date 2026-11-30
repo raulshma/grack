@@ -26,6 +26,24 @@ class AuditPolicyTest {
     }
 
     @Test
+    fun theHeaderCountAlwaysStatesWhetherItIsAFilteredSlice() {
+        assertEquals("0 entries", auditResultSummary(0, 0, filtersActive = false))
+        assertEquals("1 entry", auditResultSummary(1, 1, filtersActive = false))
+        assertEquals("3 of 40 entries", auditResultSummary(3, 40, filtersActive = false))
+        assertEquals("3 of 40 entries · filtered", auditResultSummary(3, 40, filtersActive = true))
+        // A filter that happens to match everything is still a filter: say so rather than
+        // implying the whole ledger is shown.
+        assertEquals("40 entries · filtered", auditResultSummary(40, 40, filtersActive = true))
+
+        assertEquals(false, AuditUiState().hasActiveFilters())
+        assertEquals(true, AuditUiState(searchQuery = "nginx").hasActiveFilters())
+        assertEquals(true, AuditUiState(selectedFilter = AuditFilterChip.SSH).hasActiveFilters())
+        assertEquals(true, AuditUiState(selectedRange = AuditDateRange.LAST_HOUR).hasActiveFilters())
+        assertEquals(true, AuditUiState(selectedOutcome = AuditOutcomeFilter.FAILED).hasActiveFilters())
+        assertEquals(false, AuditUiState(searchQuery = " ").hasActiveFilters())
+    }
+
+    @Test
     fun anInspectedEntryPrunedFromTheLedgerIsNotRetained() {
         val entry = AuditEntry(
             id = "old",

@@ -386,6 +386,26 @@ internal fun pollResultSummary(progress: ClusterPollProgress): String = when {
     else -> "All ${progress.total} nodes refreshed"
 }
 
+/**
+ * The active-jobs sheet header reports live work separately from finished outcomes; a
+ * cancelled job is an outcome, not work still in progress.
+ */
+internal fun activeJobsSummary(jobs: List<ActiveJob>): String {
+    if (jobs.isEmpty()) return "No active jobs"
+    val inProgress = jobs.count {
+        it.phase == JobPhase.QUEUED || it.phase == JobPhase.CONNECTING || it.phase == JobPhase.RUNNING
+    }
+    val failed = jobs.count { it.phase == JobPhase.FAILED }
+    val cancelled = jobs.count { it.phase == JobPhase.CANCELLED }
+    val succeeded = jobs.count { it.phase == JobPhase.SUCCEEDED }
+    return buildList {
+        if (inProgress > 0) add("$inProgress in progress")
+        if (failed > 0) add("$failed failed")
+        if (cancelled > 0) add("$cancelled cancelled")
+        if (succeeded > 0) add("$succeeded succeeded")
+    }.joinToString(" · ")
+}
+
 /** Existing audit rows already contain everything needed to link a finished job to its ledger entry. */
 internal fun findAuditEntryForJob(
     job: ActiveJob,

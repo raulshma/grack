@@ -15,6 +15,14 @@ class TerminalHistoryPolicyTest {
     }
 
     @Test
+    fun historyFooterCountsTheVisibleMatchesAndTheFullHistory() {
+        assertEquals("0 commands", historyResultSummary(0, 0))
+        assertEquals("1 command", historyResultSummary(1, 1))
+        assertEquals("4 commands", historyResultSummary(4, 4))
+        assertEquals("3 of 4 commands", historyResultSummary(filterCommandHistory(history, "docker").size, history.size))
+    }
+
+    @Test
     fun searchIsCaseInsensitiveRecentFirstAndLeavesHistoryUntouched() {
         assertEquals(
             listOf("docker ps", "docker logs web", "docker ps"),

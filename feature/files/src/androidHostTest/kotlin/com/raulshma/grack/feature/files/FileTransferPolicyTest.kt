@@ -204,6 +204,30 @@ class FileTransferPolicyTest {
     }
 
     @Test
+    fun preflightSummaryNamesSkipsAndOverwrites() {
+        assertEquals("Nothing to transfer", transferBatchSummary(emptyList()))
+        val decisions = planTransferTargets(
+            listOf(
+                TransferTarget("/backup/existing.bin"),
+                TransferTarget("/backup/new.bin"),
+                TransferTarget("/backup/second.bin"),
+            ),
+            existingTargetPaths = setOf("/backup/existing.bin"),
+            consentedCollisionPaths = setOf("/backup/existing.bin"),
+        )
+        assertEquals("2 new · 1 overwrite", transferBatchSummary(decisions))
+
+        val declined = planTransferTargets(
+            listOf(
+                TransferTarget("/backup/existing.bin"),
+                TransferTarget("/backup/new.bin"),
+            ),
+            existingTargetPaths = setOf("/backup/existing.bin"),
+        )
+        assertEquals("1 new · 1 skipped", transferBatchSummary(declined))
+    }
+
+    @Test
     fun duplicateDestinationNamesWithinOneBatchAreCollisionsToo() {
         val targets = listOf(
             TransferTarget("/backup/same.bin", sourcePath = "/a/same.bin"),

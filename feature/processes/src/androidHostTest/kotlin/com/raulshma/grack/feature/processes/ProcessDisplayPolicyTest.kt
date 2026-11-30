@@ -44,6 +44,14 @@ class ProcessDisplayPolicyTest {
     }
 
     @Test
+    fun resultFooterNamesTheVisibleSliceAndTheWholeSnapshot() {
+        assertEquals("0 processes", processResultSummary(0, 0))
+        assertEquals("1 process", processResultSummary(1, 1))
+        assertEquals("4 processes", processResultSummary(4, 4))
+        assertEquals("2 of 20 processes", processResultSummary(2, 20))
+    }
+
+    @Test
     fun searchAndSortCombineWithAndSemantics() {
         assertEquals(
             listOf(30),

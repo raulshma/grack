@@ -31,6 +31,16 @@ fun resolvedSelectedProcess(selected: ProcessInfo?, current: List<ProcessInfo>):
     return current.firstOrNull { it.pid == selected.pid }
 }
 
+/**
+ * Table footer for a filtered process view: shows the visible slice and the full snapshot so
+ * an operator never mistakes a search result for the whole process table.
+ */
+fun processResultSummary(visible: Int, total: Int): String = if (visible == total) {
+    "$total ${if (total == 1) "process" else "processes"}"
+} else {
+    "$visible of $total processes"
+}
+
 /** Pure display rule shared by the ViewModel and the composable list. */
 fun filterAndSortProcesses(
     processes: List<ProcessInfo>,

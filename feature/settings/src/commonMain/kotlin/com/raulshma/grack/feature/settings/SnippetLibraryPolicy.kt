@@ -2,6 +2,13 @@ package com.raulshma.grack.feature.settings
 
 import com.raulshma.grack.core.model.Snippet
 
+/** Library header count: a search result is never presented as the whole saved library. */
+fun snippetResultSummary(visible: Int, total: Int): String = if (visible == total) {
+    "$total ${if (total == 1) "runbook" else "runbooks"}"
+} else {
+    "$visible of $total runbooks"
+}
+
 /**
  * Searches the runbook library by name, description, command template and target tags. The
  * stored sort order is preserved; filtering never reorders or mutates saved snippets.

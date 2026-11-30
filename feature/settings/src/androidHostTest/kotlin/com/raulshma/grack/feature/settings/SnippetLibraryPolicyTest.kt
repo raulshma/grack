@@ -28,6 +28,15 @@ class SnippetLibraryPolicyTest {
     }
 
     @Test
+    fun libraryHeaderCountsTheVisibleSliceAndTheTotal() {
+        assertEquals("0 runbooks", snippetResultSummary(0, 0))
+        assertEquals("1 runbook", snippetResultSummary(1, 1))
+        assertEquals("3 runbooks", snippetResultSummary(3, 3))
+        assertEquals("1 of 3 runbooks", snippetResultSummary(1, 3))
+        assertEquals("2 of 3 runbooks", snippetResultSummary(filterSnippets(library, "nginx").size, library.size))
+    }
+
+    @Test
     fun searchMatchesNameDescriptionCommandAndTags() {
         assertEquals(listOf("a"), filterSnippets(library, "RESTART").map { it.id })
         assertEquals(listOf("b"), filterSnippets(library, "reverse proxy").map { it.id })

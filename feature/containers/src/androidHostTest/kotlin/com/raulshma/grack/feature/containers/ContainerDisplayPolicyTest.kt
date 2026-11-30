@@ -73,6 +73,23 @@ class ContainerDisplayPolicyTest {
     }
 
     @Test
+    fun stateSummaryDoesNotHideTransitionalOrUnknownStates() {
+        assertEquals("No containers", containerStateSummary(emptyList()))
+        assertEquals("1 running", containerStateSummary(listOf(container("a"))))
+        assertEquals(
+            "1 running · 1 stopped · 2 other",
+            containerStateSummary(
+                listOf(
+                    container("a", state = ContainerState.RUNNING),
+                    container("b", state = ContainerState.EXITED),
+                    container("c", state = ContainerState.RESTARTING),
+                    container("d", state = ContainerState.UNKNOWN),
+                ),
+            ),
+        )
+    }
+
+    @Test
     fun searchAndStateFilterCombineWithAndAndKeepTheChosenOrder() {
         val withProject = sample + container("c5", name = "api", state = ContainerState.RUNNING, project = "stack-prod")
         val ids = filterAndSortContainers(

@@ -166,7 +166,7 @@ fun AuditScreen(
                     contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                 ) {
                     Text(
-                        text = "${state.entries.size} entries",
+                        text = state.resultSummary,
                         style = MaterialTheme.typography.labelMedium.merge(design.monoNumericStyle),
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
