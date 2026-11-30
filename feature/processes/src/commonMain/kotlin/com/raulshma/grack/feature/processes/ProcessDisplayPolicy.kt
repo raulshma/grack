@@ -64,16 +64,19 @@ fun filterAndSortProcesses(
     val needle = query.trim().lowercase()
     // Only the primary key follows the direction; the PID tiebreak stays ascending so equal
     // rows never swap when telemetry refreshes.
+    // Non-finite readings are hidden as "—" in the table; they must not float to the top of
+    // a descending sort as if they were the busiest processes.
+    fun finite(value: Float): Float = if (value.isFinite()) value else 0f
     val primary = when (sort) {
         ProcessSort.CPU -> if (direction == ProcessSortDirection.DESCENDING) {
-            compareByDescending<ProcessInfo> { it.cpuPct }
+            compareByDescending<ProcessInfo> { finite(it.cpuPct) }
         } else {
             compareBy<ProcessInfo> { it.cpuPct }
         }
         ProcessSort.MEMORY -> if (direction == ProcessSortDirection.DESCENDING) {
-            compareByDescending<ProcessInfo> { it.memPct }
+            compareByDescending<ProcessInfo> { finite(it.memPct) }
         } else {
-            compareBy<ProcessInfo> { it.memPct }
+            compareBy<ProcessInfo> { finite(it.memPct) }
         }
         ProcessSort.PID -> if (direction == ProcessSortDirection.DESCENDING) {
             compareByDescending<ProcessInfo> { it.pid }
@@ -130,8 +133,11 @@ fun matchesServiceStateFilter(state: SystemdActiveState, filter: ServiceStateFil
     ServiceStateFilter.ACTIVE -> state == SystemdActiveState.ACTIVE ||
         state == SystemdActiveState.RELOADING ||
         state == SystemdActiveState.ACTIVATING
+    // UNKNOWN belongs with the not-active states so those units stay reachable; putting it
+    // only in ALL would make them disappear as soon as any state pill is selected.
     ServiceStateFilter.INACTIVE -> state == SystemdActiveState.INACTIVE ||
-        state == SystemdActiveState.DEACTIVATING
+        state == SystemdActiveState.DEACTIVATING ||
+        state == SystemdActiveState.UNKNOWN
     ServiceStateFilter.FAILED -> state == SystemdActiveState.FAILED
 }
 

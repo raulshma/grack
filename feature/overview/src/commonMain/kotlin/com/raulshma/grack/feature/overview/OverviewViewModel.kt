@@ -332,9 +332,24 @@ internal fun formatMetricValue(
     }
 }
 
+/** An empty rack is not "telemetry unknown": there is nothing to report on yet. */
+internal fun clusterHeroHeadline(
+    serverCount: Int,
+    unknownCount: Int,
+    attentionCount: Int,
+    alertCount: Int,
+): String = when {
+    serverCount == 0 -> "No nodes yet"
+    unknownCount == serverCount -> "Telemetry Unknown"
+    unknownCount > 0 -> "$unknownCount ${if (unknownCount == 1) "Node" else "Nodes"} Reporting Unknown"
+    attentionCount == 0 && alertCount == 0 -> "Cluster Healthy"
+    attentionCount > 0 -> "$attentionCount ${if (attentionCount == 1) "Node Needs" else "Nodes Need"} Attention"
+    else -> "$alertCount Active ${if (alertCount == 1) "Alert" else "Alerts"}"
+}
+
 internal fun pinnedContainerStatus(snapshot: PinnedContainerSnapshot?, nowEpochMs: Long): String = when {
     snapshot == null -> "Unknown"
-    snapshot.container == null -> snapshot.error ?: "Unknown"
+    snapshot.container == null -> snapshot.error?.takeIf(String::isNotBlank) ?: "Unknown"
     snapshot.isStale -> "Stale · ${Formatters.formatWidgetAge(snapshot.refreshedAtEpochMs, nowEpochMs)}"
     else -> snapshot.container.statusText.ifBlank { snapshot.container.state.name.lowercase().replace('_', ' ') }
 }
@@ -445,8 +460,9 @@ internal fun findAuditEntryForJob(
             it.serverId == job.serverId &&
                 it.actionTitle == job.title &&
                 it.commandSanitized == job.commandPreview &&
-                // A refusal is not this job's execution outcome, however close in time it is.
-                it.outcome != AuditOutcome.BLOCKED &&
+                // Neither a refusal nor a cancellation is this job's execution outcome,
+                // however close in time either is.
+                it.outcome != AuditOutcome.BLOCKED && it.outcome != AuditOutcome.CANCELLED &&
                 kotlin.math.abs((it.timestampEpochMs + it.durationMs) - finishedAt) <= maxSkewMs
         }
         .minByOrNull { kotlin.math.abs((it.timestampEpochMs + it.durationMs) - finishedAt) }

@@ -24,6 +24,37 @@ class SettingsPolicyTest {
     }
 
     @Test
+    fun createdEntitiesGetStableUniqueIds() {
+        val existing = setOf("snip-10000", "rule-10000")
+        assertEquals("snip-10001", nextEntityId("snip", existing))
+        assertEquals("rule-10001", nextEntityId("rule", existing))
+        assertEquals("snip-10002", nextEntityId("snip", existing + "snip-10001"))
+    }
+
+    @Test
+    fun aConfirmationStillPendingIsNotAFinishedRun() {
+        val preview = RunbookExecutionPreview(
+            runbookId = "r",
+            runbookName = "r",
+            resolvedCommand = "true",
+            variables = emptyList(),
+            missingVariables = emptyList(),
+            targetIds = listOf("srv-1"),
+            targetNames = listOf("node"),
+            createdAtEpochMs = 0L,
+        )
+        val state = RunbookExecutionState(
+            preview = preview,
+            rows = listOf(RunbookNodeRow("srv-1", "node", RunbookRowStatus.SUCCESS)),
+            pendingConfirmation = true,
+        )
+        assertEquals(false, state.finished)
+        assertEquals(false, state.copy(isAuthenticating = true, pendingConfirmation = false).finished)
+        assertEquals(true, state.copy(pendingConfirmation = false).finished)
+        assertEquals("No nodes available", runbookTargetLabel(emptyList(), emptyList()))
+    }
+
+    @Test
     fun anOfflineThresholdMustBeAWholePollCount() {
         assertNull(alertThresholdError(AlertMetric.SERVER_OFFLINE, "3"))
         assertNotNull(alertThresholdError(AlertMetric.SERVER_OFFLINE, "3.5"))

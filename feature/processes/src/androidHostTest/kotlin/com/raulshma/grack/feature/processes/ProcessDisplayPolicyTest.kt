@@ -143,6 +143,18 @@ class ProcessDisplayPolicyTest {
     }
 
     @Test
+    fun unknownSystemdStateIsReachableUnderInactive() {
+        assertTrue(matchesServiceStateFilter(SystemdActiveState.UNKNOWN, ServiceStateFilter.INACTIVE))
+        assertFalse(matchesServiceStateFilter(SystemdActiveState.UNKNOWN, ServiceStateFilter.ACTIVE))
+        val nan = proc(101, Float.NaN, 1f, "nan-cpu")
+        val real = proc(102, 20f, 1f, "real-cpu")
+        assertEquals(
+            listOf(102, 101),
+            filterAndSortProcesses(listOf(nan, real), "", ProcessSort.CPU).map { it.pid },
+        )
+    }
+
+    @Test
     fun journalPlaceholderHasOneSharedSpelling() {
         assertTrue(isJournalLoadingPlaceholder("${JOURNAL_LOADING_PREFIX}web.service..."))
         assertFalse(isJournalLoadingPlaceholder("real journal line"))

@@ -52,7 +52,7 @@ fun SshExecResult.toOperationFeedback(
 
     val output = operationDetail(stderr.ifBlank { stdout })
     val timedOut = exitCode == 124 ||
-        (exitCode < 0 && output.contains("timed out", ignoreCase = true))
+        (exitCode < 0 && listOf("timed out", "timeout", "time out").any { it in output.lowercase() })
     return when {
         timedOut -> OperationFeedback(
             OperationOutcome.TIMED_OUT,
@@ -110,6 +110,12 @@ fun Throwable.toOperationFeedback(
         "Unavailable: $actionDescription is not supported on this device. ${operationDetail(message.orEmpty())}",
         null,
     )
+    // Programming/input errors will not be fixed by a retry; transport failures will.
+    is IllegalArgumentException, is IllegalStateException, is IndexOutOfBoundsException -> OperationFeedback(
+        OperationOutcome.TERMINAL_FAILURE,
+        "Could not complete $actionDescription: ${operationDetail(message.orEmpty())}" +
+            ". Fix the reported problem and try again.",
+    )
     else -> OperationFeedback(
         OperationOutcome.RETRYABLE_FAILURE,
         "Connection failure: $actionDescription could not be completed because SSH transport failed. " +
@@ -136,7 +142,10 @@ fun OperationFeedback.withRefreshFailure(
 ): OperationFeedback = copy(
     message = buildString {
         append(message)
-        append("\nRefresh failed: ")
+        append(
+            if (failure.outcome == OperationOutcome.CANCELLED) "\nRefresh cancelled: "
+            else "\nRefresh failed: ",
+        )
         append(failure.message)
         if (hasLastGoodData) append("\nShowing last-known data until a refresh succeeds.")
     },

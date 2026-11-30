@@ -299,11 +299,7 @@ fun AuditScreen(
                     ExpressiveEmptyState(
                         icon = Icons.Rounded.History,
                         title = if (hasEntries) "No Matching Audit Events" else "No Audit Events Yet",
-                        description = if (hasEntries) {
-                            "No logged events match your current search, category, or date-range filter."
-                        } else {
-                            "Executed commands, container actions, and host key verifications are cryptographically logged here."
-                        },
+                        description = auditEmptyStateDescription(hasEntries),
                         actionLabel = if (hasEntries) "Clear Filters" else null,
                         onAction = if (hasEntries) {
                             { viewModel.applyFilterPreset(clearedAuditFilters()) }

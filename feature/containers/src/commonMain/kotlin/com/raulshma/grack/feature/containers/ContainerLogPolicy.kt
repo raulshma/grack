@@ -29,6 +29,21 @@ fun filterLogLinesDetailed(
     return LogLineFilterResult.Filtered(lines, lines.joinToString("\n"))
 }
 
+/** Sentinels used while a fresh log load is pending; none of them are real container output. */
+internal val CONTAINER_LOG_PLACEHOLDERS = setOf("(no log output)", "(logs unavailable)")
+
+fun isContainerLogsPlaceholder(text: String): Boolean = text.trim() in CONTAINER_LOG_PLACEHOLDERS
+
+/**
+ * A blank *filtered* result is not proof that the container produced no logs; it means no
+ * line matched the current query. Keep those two states distinguishable.
+ */
+fun logDisplayText(shownLines: String, hasQuery: Boolean): String = when {
+    shownLines.isNotBlank() -> shownLines
+    hasQuery -> "No lines match the current filter"
+    else -> "(no log output)"
+}
+
 /**
  * Appends a follow-log chunk without cutting a line in half or copying an ever-growing string
  * more often than needed. Oversized single lines keep only their tail, never more than

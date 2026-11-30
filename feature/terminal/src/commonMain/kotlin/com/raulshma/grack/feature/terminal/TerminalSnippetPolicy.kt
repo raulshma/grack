@@ -16,7 +16,9 @@ data class SnippetInputStatus(
  */
 fun evaluateSnippetInputs(commandTemplate: String, values: Map<String, String>): SnippetInputStatus {
     val filled = values.mapValues { it.value.trim() }.filterValues { it.isNotEmpty() }
-    val missing = extractRunbookVariables(commandTemplate).filter { filled[it].isNullOrBlank() }
+    val missing = extractRunbookVariables(commandTemplate)
+        .distinct()
+        .filter { filled[it].isNullOrBlank() }
     return SnippetInputStatus(
         missing = missing,
         resolvedCommand = substituteRunbookVariables(commandTemplate, filled),

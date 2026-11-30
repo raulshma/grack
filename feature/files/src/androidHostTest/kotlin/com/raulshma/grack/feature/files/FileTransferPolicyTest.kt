@@ -90,7 +90,8 @@ class FileTransferPolicyTest {
 
         assertTrue(!requiresCopyConfirmation(files, setOf(small.fullPath)))
         assertTrue(requiresCopyConfirmation(files, setOf(small.fullPath, large.fullPath)))
-        assertTrue(!requiresCopyConfirmation(files, setOf("/srv/missing.bin")))
+        // A stale/unknown entry cannot be proven small, so it still needs confirmation.
+        assertTrue(requiresCopyConfirmation(files, setOf("/srv/missing.bin")))
     }
 
     @Test

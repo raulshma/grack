@@ -596,7 +596,7 @@ fun ServicesAndCronPane(
                 item(key = "cron-header") {
                     ExpressiveSectionHeader(
                         title = "Scheduled Cron Jobs",
-                        count = state.crons.size,
+                        count = filteredCrons.size,
                         modifier = Modifier.padding(top = 12.dp, bottom = 6.dp),
                     )
                 }

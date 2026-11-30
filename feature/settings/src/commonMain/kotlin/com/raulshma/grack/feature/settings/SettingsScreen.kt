@@ -158,7 +158,8 @@ private enum class ThemeModeOption {
 }
 
 /** "N matching nodes" for a runbook row; untagged runbooks target the whole cluster. */
-private fun runbookTargetLabel(targetTags: List<String>, servers: List<Server>): String {
+internal fun runbookTargetLabel(targetTags: List<String>, servers: List<Server>): String {
+    if (servers.isEmpty()) return "No nodes available"
     val count = snippetTargetServers(servers, targetTags).size
     return if (targetTags.isEmpty()) {
         "Broadcasts to all $count node(s)"
@@ -1349,6 +1350,11 @@ fun SettingsScreen(
                     count = if (state.snippetQuery.isBlank()) state.snippets.size else shownSnippets.size,
                     actionLabel = "Add",
                     onAction = { showNewSnippetDialog = true },
+                )
+                Text(
+                    text = snippetResultSummary(shownSnippets.size, state.snippets.size),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 if (state.snippets.isNotEmpty()) {
                     ExpressiveSearchField(

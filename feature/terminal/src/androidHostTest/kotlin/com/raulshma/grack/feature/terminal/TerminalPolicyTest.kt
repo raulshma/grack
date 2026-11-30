@@ -44,10 +44,11 @@ class TerminalPolicyTest {
     private fun tab(
         id: String,
         state: TerminalConnectionState = TerminalConnectionState.CONNECTED,
+        title: String = "title-$id",
     ) = ManagedTerminalTab(
         tabId = id,
         server = Server(id = "srv-$id", name = "srv-$id", primaryHost = "10.0.0.1"),
-        title = "title-$id",
+        title = title,
         handle = NoopHandle,
         state = state,
     )
@@ -61,6 +62,22 @@ class TerminalPolicyTest {
         )
         assertEquals(listOf(BroadcastTarget("a", "title-a")), connectedBroadcastTargets(tabs))
         assertTrue(connectedBroadcastTargets(emptyList()).isEmpty())
+    }
+
+    @Test
+    fun modifierKeysStayLocalAndNamesNeverGoBlank() {
+        assertTrue(isLocalModifierKey(ExtraKeyCode.CTRL))
+        assertTrue(isLocalModifierKey(ExtraKeyCode.ALT))
+        assertFalse(isLocalModifierKey(ExtraKeyCode.TAB))
+        assertEquals(
+            listOf("a"),
+            connectedBroadcastTargets(listOf(tab("a", TerminalConnectionState.CONNECTED, title = "  "))).map { it.name },
+        )
+        assertEquals(12f, TerminalFontSizePolicy.fontSizeFromScale(12f, Float.NaN))
+        assertEquals(
+            listOf("token"),
+            evaluateSnippetInputs("echo {{token}} and {{token}}", emptyMap()).missing,
+        )
     }
 
     @Test

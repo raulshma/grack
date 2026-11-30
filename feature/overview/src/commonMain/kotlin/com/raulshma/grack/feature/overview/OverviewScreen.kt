@@ -879,13 +879,7 @@ private fun ClusterHeroCard(
         )
     }
 
-    val headline = when {
-        unknownCount == servers.size -> "Telemetry Unknown"
-        unknownCount > 0 -> "$unknownCount ${if (unknownCount == 1) "Node" else "Nodes"} Reporting Unknown"
-        attentionCount == 0 && alertCount == 0 -> "Cluster Healthy"
-        attentionCount > 0 -> "$attentionCount ${if (attentionCount == 1) "Node Needs" else "Nodes Need"} Attention"
-        else -> "$alertCount Active ${if (alertCount == 1) "Alert" else "Alerts"}"
-    }
+    val headline = clusterHeroHeadline(servers.size, unknownCount, attentionCount, alertCount)
     val reportingCount = servers.values.count { it.latestMetric != null }
     val summary = "$onlineCount/${servers.size} online · $reportingCount/${servers.size} reporting · $alertCount ${if (alertCount == 1) "alert" else "alerts"}"
 
@@ -1708,6 +1702,11 @@ private fun ActiveJobsModalSheet(
                 count = jobs.size,
                 actionLabel = if (jobs.isNotEmpty()) "Clear Finished" else null,
                 onAction = onClearFinished,
+            )
+            Text(
+                text = activeJobsSummary(jobs),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (jobs.isEmpty()) {
                 ExpressiveCard(

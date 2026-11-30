@@ -48,7 +48,7 @@ fun parentRemotePath(path: String): String {
 fun remoteEntryNameError(name: String): String? = when {
     name.isBlank() -> "Enter a name"
     name == "." || name == ".." -> "\"$name\" is not a usable name"
-    name.contains('/') -> "A name cannot contain \"/\""
+    name.contains('/') || name.contains('\\') -> "A name cannot contain \"/\" or \"\\\""
     name.any { it.isISOControl() } -> "A name cannot contain control characters"
     else -> null
 }

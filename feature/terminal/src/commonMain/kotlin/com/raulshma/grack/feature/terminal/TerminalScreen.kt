@@ -867,6 +867,11 @@ fun TerminalScreen(
                     title = "Command History",
                     count = if (state.historyQuery.isBlank()) state.commandHistory.size else shownHistory.size,
                 )
+                Text(
+                    text = historyResultSummary(shownHistory.size, state.commandHistory.size),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 if (state.commandHistory.isNotEmpty()) {
                     ExpressiveSearchField(
                         query = state.historyQuery,

@@ -77,6 +77,32 @@ fun inventoryResultSummary(visible: Int, total: Int, filters: InventoryFilters):
     return if (active) "$base · filtered" else base
 }
 
+/** All five triage dimensions are named in the empty state so none is a hidden cause. */
+fun inventoryRecoveryMessage(filters: InventoryFilters): String {
+    val active = buildList {
+        if (filters.text.isNotBlank()) add("search")
+        if (filters.tag != "All") add("tag")
+        if (filters.health != "ALL") add("health")
+        if (filters.freshness != "ALL") add("freshness")
+        if (filters.updateState != "ALL") add("update state")
+    }
+    return if (active.isEmpty()) {
+        "No nodes match the current view."
+    } else {
+        "No nodes match the current ${active.joinToString(", ")} filters."
+    }
+}
+
+/** A saved view id must never collide with one already stored, even across rapid saves. */
+internal fun nextSavedViewId(existing: List<SavedInventoryView>, attempt: Int = 0): String {
+    val ids = existing.mapTo(mutableSetOf()) { it.id }
+    var candidate = "view-${100_000 + (kotlin.math.abs(attempt) % 900_000)}"
+    while (candidate in ids) {
+        candidate = "view-${candidate.removePrefix("view-").toInt() + 1}"
+    }
+    return candidate
+}
+
 /** Pinned nodes float to the top; ordering inside each group is left to the sort policy. */
 fun pinInventory(entries: List<ServerRuntimeState>, pinnedIds: Set<String>): List<ServerRuntimeState> {
     if (pinnedIds.isEmpty()) return entries

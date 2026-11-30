@@ -194,7 +194,10 @@ fun requiresCopyConfirmation(
     files: List<RemoteFileEntry>,
     selectedPaths: Set<String>,
 ): Boolean = selectedPaths.any { path ->
-    (files.firstOrNull { it.fullPath == path }?.sizeBytes ?: 0L) > LARGE_TRANSFER_CONFIRM_BYTES
+    val size = files.firstOrNull { it.fullPath == path }?.sizeBytes
+    // A path missing from the current listing has an unknown size, not a zero-byte file;
+    // it must not slip through the large-copy confirmation gate.
+    size == null || size > LARGE_TRANSFER_CONFIRM_BYTES
 }
 
 /** Uploads land in the directory currently browsed in the Remote File Explorer. */

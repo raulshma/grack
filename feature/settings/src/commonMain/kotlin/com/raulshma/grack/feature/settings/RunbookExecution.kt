@@ -71,6 +71,9 @@ data class RunbookExecutionState(
     val pendingConfirmation: Boolean = false,
     val isAuthenticating: Boolean = false,
 ) {
-    val finished: Boolean get() = preview != null && !isRunning && rows.isNotEmpty() &&
+    // A sheet waiting on a confirmation is not finished even if all captured rows are
+    // already terminal: it still needs an operator decision to settle.
+    val finished: Boolean get() = preview != null && !isRunning && !pendingConfirmation &&
+        !isAuthenticating && rows.isNotEmpty() &&
         rows.all { it.status != RunbookRowStatus.QUEUED && it.status != RunbookRowStatus.RUNNING }
 }

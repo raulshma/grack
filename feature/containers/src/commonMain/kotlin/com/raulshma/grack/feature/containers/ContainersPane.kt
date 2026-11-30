@@ -638,7 +638,7 @@ fun ContainersPane(
                         Modifier.horizontalScroll(horizontalScrollState)
                     }
                     Text(
-                        text = shownLines.ifBlank { "(no log output)" },
+                        text = logDisplayText(shownLines, logSearch.isNotBlank()),
                         style = MaterialTheme.typography.bodySmall.merge(design.monoNumericStyle),
                         softWrap = state.logsWrapLines,
                         modifier = textModifier

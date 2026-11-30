@@ -221,6 +221,9 @@ class TerminalViewModel(
             ExtraKeyCode.ALT -> _modifiers.update { (ctrl, alt) -> ctrl to !alt }
             else -> Unit
         }
+        // Modifier latches are purely local UI state; staging them for broadcast would send
+        // a stray CTRL/ALT to every tab as well as latching it here.
+        if (isLocalModifierKey(code)) return
         if (_broadcast.value) {
             requestBroadcastConfirmation(key = code)
         } else {

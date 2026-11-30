@@ -50,6 +50,9 @@ enum class ServerEditorField {
     MAC_ADDRESS,
 }
 
+/** A Wake action with no stored MAC would audit a command with an empty target. */
+internal fun canWakeOnLan(server: Server): Boolean = normalizeWolMac(server.macAddress) != null
+
 /** Six colon- or hyphen-separated hex octets, or a plain 12-hex form (Wake-on-LAN). */
 internal fun isValidWolMac(raw: String): Boolean = normalizeWolMac(raw) != null
 

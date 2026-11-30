@@ -1,6 +1,7 @@
 package com.raulshma.grack.feature.containers
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -20,6 +21,16 @@ class ContainerLogPolicyTest {
     fun plainSearchIsCaseInsensitive() {
         val result = filterLogLinesDetailed(logs, "warn", regexEnabled = false) as LogLineFilterResult.Filtered
         assertEquals(listOf("WARN disk 91%"), result.lines)
+    }
+
+    @Test
+    fun aFilteredEmptyLogIsNotReportedAsNoOutput() {
+        assertEquals("real output", logDisplayText("real output", hasQuery = false))
+        assertEquals("(no log output)", logDisplayText("", hasQuery = false))
+        assertEquals("No lines match the current filter", logDisplayText("", hasQuery = true))
+        assertTrue(isContainerLogsPlaceholder("(logs unavailable)"))
+        assertTrue(isContainerLogsPlaceholder(" (no log output) "))
+        assertFalse(isContainerLogsPlaceholder("INFO started"))
     }
 
     @Test

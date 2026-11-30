@@ -62,6 +62,30 @@ class OperationFeedbackTest {
     }
 
     @Test
+    fun aCancelledRefreshSaysCancelledAndProgrammingErrorsAreTerminal() {
+        val merged = primary.withRefreshFailure(
+            OperationFeedback(OperationOutcome.CANCELLED, "Stopped refreshing"),
+            hasLastGoodData = true,
+        )
+        assertTrue(merged.message.contains("Refresh cancelled: Stopped refreshing"))
+        assertFalse(merged.message.contains("Refresh failed"))
+
+        assertEquals(
+            OperationOutcome.TERMINAL_FAILURE,
+            IllegalArgumentException("bad node id").toOperationFeedback("restart web").outcome,
+        )
+        assertEquals(
+            OperationOutcome.RETRYABLE_FAILURE,
+            java.io.IOException("connection reset").toOperationFeedback("restart web").outcome,
+        )
+        assertEquals(
+            OperationOutcome.TIMED_OUT,
+            com.raulshma.grack.core.ssh.SshExecResult(-1, "", "Timeout after 15s", 15L)
+                .toOperationFeedback("Completed", "restart web").outcome,
+        )
+    }
+
+    @Test
     fun longOutputKeepsTheFinalErrorInsteadOfOnlyItsHead() {
         val head = "starting update".repeat(40)
         val tail = "E: unable to lock apt database"

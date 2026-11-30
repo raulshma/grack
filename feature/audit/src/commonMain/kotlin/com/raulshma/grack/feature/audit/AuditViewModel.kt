@@ -94,10 +94,14 @@ data class AuditVerificationState(
     val completionAnnouncement: String?
         get() = when (status) {
             AuditVerificationStatus.PENDING -> null
-            AuditVerificationStatus.VERIFIED -> result?.takeIf { it.isValid }?.let {
-                val entryLabel = if (it.totalEntries == 1) "event" else "events"
-                val verb = if (it.totalEntries == 1) "is" else "are"
-                "Audit chain verified. ${it.totalEntries} SHA-256 chained $entryLabel $verb intact."
+            AuditVerificationStatus.VERIFIED -> if (result?.isValid == true) {
+                val count = result.totalEntries
+                val entryLabel = if (count == 1) "event" else "events"
+                val verb = if (count == 1) "is" else "are"
+                "Audit chain verified. $count SHA-256 chained $entryLabel $verb intact."
+            } else {
+                // A restored/preview state must never leave the live region silent.
+                "Audit chain integrity has not been verified yet. Check the ledger before relying on it."
             }
             AuditVerificationStatus.FAILED -> buildString {
                 append("Audit chain verification failed. ")
@@ -209,11 +213,33 @@ internal fun auditResultSummary(visible: Int, total: Int, filtersActive: Boolean
     return if (filtersActive) "$base · filtered" else base
 }
 
+/** One definition of "filtered" for the header pill, the empty state and export scope. */
+internal fun hasAuditFilters(
+    query: String,
+    filter: AuditFilterChip,
+    range: AuditDateRange,
+    outcome: AuditOutcomeFilter,
+): Boolean = query.isNotBlank() || filter != AuditFilterChip.ALL ||
+    range != AuditDateRange.ANY || outcome != AuditOutcomeFilter.ALL
+
 internal fun AuditUiState.hasActiveFilters(): Boolean =
-    searchQuery.isNotBlank() ||
-        selectedFilter != AuditFilterChip.ALL ||
-        selectedRange != AuditDateRange.ANY ||
-        selectedOutcome != AuditOutcomeFilter.ALL
+    hasAuditFilters(searchQuery, selectedFilter, selectedRange, selectedOutcome)
+
+/** The empty state names every dimension that could be hiding real entries. */
+internal fun auditEmptyStateDescription(hasEntries: Boolean): String = if (hasEntries) {
+    "No logged events match your current search, category, outcome, or date-range filter."
+} else {
+    "Executed commands, container actions, and host key verifications are cryptographically logged here."
+}
+
+/** Rows and filter pills use the same outcome words, so a filter never renames a result. */
+internal fun auditOutcomeLabel(outcome: AuditOutcome): String = when (outcome) {
+    AuditOutcome.SUCCESS -> "Success"
+    AuditOutcome.FAILED -> "Failed"
+    AuditOutcome.BLOCKED -> "Blocked"
+    AuditOutcome.CANCELLED -> "Cancelled"
+    AuditOutcome.TIMEOUT -> "Timeout"
+}
 
 data class AuditUiState(
     val entries: List<AuditEntry> = emptyList(),
@@ -326,8 +352,7 @@ class AuditViewModel(
             filterAuditEntries(all, filter, query, range, outcome, nowEpochMs),
             sortOrder,
         )
-        val filtersActive = query.isNotBlank() || filter != AuditFilterChip.ALL ||
-            range != AuditDateRange.ANY || outcome != AuditOutcomeFilter.ALL
+        val filtersActive = hasAuditFilters(query, filter, range, outcome)
         AuditUiState(
             entries = visible,
             totalEntryCount = all.size,

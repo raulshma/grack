@@ -4,7 +4,10 @@ import com.raulshma.grack.core.model.AuditEntry
 import com.raulshma.grack.core.model.AuditOutcome
 import com.raulshma.grack.core.model.TriggerSource
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Filter recovery, stale-detail pruning and honest feedback/format contracts. */
@@ -23,6 +26,27 @@ class AuditPolicyTest {
         assertEquals(AuditFilterChip.ALL, linked.filter)
         assertEquals(AuditDateRange.ANY, linked.range)
         assertEquals(AuditOutcomeFilter.ALL, linked.outcome)
+    }
+
+    @Test
+    fun filterAndEmptyStateVocabularyHasOneSource() {
+        assertTrue(
+            hasAuditFilters("x", AuditFilterChip.ALL, AuditDateRange.ANY, AuditOutcomeFilter.ALL),
+        )
+        assertTrue(
+            hasAuditFilters("", AuditFilterChip.ALL, AuditDateRange.ANY, AuditOutcomeFilter.FAILED),
+        )
+        assertFalse(
+            hasAuditFilters("", AuditFilterChip.ALL, AuditDateRange.ANY, AuditOutcomeFilter.ALL),
+        )
+        assertTrue(auditEmptyStateDescription(true).contains("outcome"))
+        assertFalse(auditEmptyStateDescription(false).contains("filter"))
+        assertEquals("Success", auditOutcomeLabel(AuditOutcome.SUCCESS))
+        assertEquals("Timeout", auditOutcomeLabel(AuditOutcome.TIMEOUT))
+
+        val unverified = AuditVerificationState(status = AuditVerificationStatus.VERIFIED)
+        assertNotNull(unverified.completionAnnouncement)
+        assertTrue(unverified.completionAnnouncement!!.contains("not been verified"))
     }
 
     @Test

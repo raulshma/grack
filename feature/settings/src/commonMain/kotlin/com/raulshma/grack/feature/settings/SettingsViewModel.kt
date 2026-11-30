@@ -48,12 +48,12 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import kotlin.random.Random
 
 /** Bounded fan-out: a large cluster never opens one concurrent shell per node at once. */
 const val RUNBOOK_MAX_CONCURRENCY: Int = 3
@@ -73,6 +73,15 @@ data class SettingsUiState(
     val backupBusy: Boolean = false,
     val runbookExecution: RunbookExecutionState = RunbookExecutionState(),
 )
+
+/** Deterministic, collision-free id for a newly created local entity. */
+internal fun nextEntityId(prefix: String, existing: Set<String>, attempt: Int = 0): String {
+    var candidate = "$prefix-${10000 + (kotlin.math.abs(attempt) % 90000)}"
+    while (candidate in existing) {
+        candidate = "$prefix-${candidate.substringAfterLast('-').toInt() + 1}"
+    }
+    return candidate
+}
 
 /** Display/persist clamp for the scrollback preference; termlib caps at 1000 lines. */
 internal fun clampedScrollback(lines: Int): Int =
@@ -134,6 +143,10 @@ class SettingsViewModel private constructor(
     })
 
     private val _message = MutableStateFlow<String?>(null)
+    // Synchronous counters: two rapid saves must get different ids even before the
+    // repository's observable flow catches up with the first write.
+    private var snippetIdAttempt = 0
+    private var ruleIdAttempt = 0
     private val _snippetQuery = MutableStateFlow("")
     private val _notificationsEnabled = MutableStateFlow(notificationGate.areNotificationsEnabled())
     private val _pendingBroadcastSnippet = MutableStateFlow<Snippet?>(null)
@@ -319,6 +332,7 @@ class SettingsViewModel private constructor(
             _message.value = "Remove this runbook's schedule before enabling confirmation. Scheduled runs cannot be gated."
             return
         }
+        val idAttempt = snippetIdAttempt++
         viewModelScope.launch {
             try {
                 val tags = tagsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
@@ -328,7 +342,11 @@ class SettingsViewModel private constructor(
                     targetTags = tags,
                     requiresConfirmation = requiresConfirm,
                 ) ?: Snippet(
-                    id = "snip-${Random.nextInt(10000, 99999)}",
+                    id = nextEntityId(
+                        "snip",
+                        repository.snippets.first().mapTo(mutableSetOf()) { it.id },
+                        idAttempt,
+                    ),
                     name = name.trim(),
                     commandTemplate = template.trim(),
                     targetTags = tags,
@@ -658,11 +676,16 @@ class SettingsViewModel private constructor(
             return
         }
         val threshold = thresholdRaw.trim().toFloat() // validated above; never a fallback value
+        val idAttempt = ruleIdAttempt++
         viewModelScope.launch {
             try {
                 repository.upsertAlertRule(
                     AlertRule(
-                        id = "rule-${Random.nextInt(10000, 99999)}",
+                        id = nextEntityId(
+                            "rule",
+                            repository.alertRules.first().mapTo(mutableSetOf()) { it.id },
+                            idAttempt,
+                        ),
                         name = name.ifBlank { "${metric.name.replace('_', ' ')} ≥ $threshold" },
                         metric = metric,
                         threshold = threshold,

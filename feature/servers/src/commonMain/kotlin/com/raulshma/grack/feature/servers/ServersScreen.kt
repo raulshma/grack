@@ -474,7 +474,11 @@ private fun ServersInventoryPane(
                     contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                 ) {
                     Text(
-                        text = "${state.servers.size} nodes",
+                        text = inventoryResultSummary(
+                            filtered.size,
+                            state.servers.size,
+                            state.inventoryFilters,
+                        ),
                         style = MaterialTheme.typography.labelMedium.merge(design.monoNumericStyle),
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -668,7 +672,7 @@ private fun ServersInventoryPane(
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "No configured nodes match your current search or tag filter.",
+                            text = inventoryRecoveryMessage(state.inventoryFilters),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

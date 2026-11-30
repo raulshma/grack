@@ -1,7 +1,12 @@
 package com.raulshma.grack.feature.terminal
 
+import com.raulshma.grack.core.terminal.ExtraKeyCode
 import com.raulshma.grack.core.terminal.ManagedTerminalTab
 import com.raulshma.grack.core.terminal.TerminalConnectionState
+
+/** CTRL/ALT are latched locally around the next keystroke, never broadcast as input. */
+fun isLocalModifierKey(code: ExtraKeyCode): Boolean =
+    code == ExtraKeyCode.CTRL || code == ExtraKeyCode.ALT
 
 /** A captured tab that is still connected and so can receive the confirmed input. */
 data class BroadcastTarget(val id: String, val name: String)
@@ -10,7 +15,7 @@ fun connectedBroadcastTargets(tabs: List<ManagedTerminalTab>): List<BroadcastTar
     tabs.filter { it.state == TerminalConnectionState.CONNECTED }
         // One tab is one target; a duplicate snapshot must not inflate the confirmation count.
         .distinctBy { it.tabId }
-        .map { BroadcastTarget(it.tabId, it.title) }
+        .map { BroadcastTarget(it.tabId, it.title.ifBlank { it.tabId }) }
 
 /**
  * A confirmation is captured before the dialog opens. Tabs can disconnect or close while it

@@ -8,6 +8,23 @@ import kotlin.test.assertEquals
 class InventoryFilterRecoveryTest {
 
     @Test
+    fun emptyStateNamesAllActiveTriageDimensionsAndSavedViewIdsNeverCollide() {
+        assertEquals("No nodes match the current view.", inventoryRecoveryMessage(InventoryFilters()))
+        assertEquals(
+            "No nodes match the current search, health, update state filters.",
+            inventoryRecoveryMessage(
+                InventoryFilters(text = "web", health = "ONLINE", updateState = "PENDING"),
+            ),
+        )
+        val saved = listOf(
+            SavedInventoryView(id = "view-100000", name = "one"),
+            SavedInventoryView(id = "view-100001", name = "two"),
+        )
+        assertEquals("view-100002", nextSavedViewId(saved, 0))
+        assertEquals("view-100002", nextSavedViewId(saved, 2))
+    }
+
+    @Test
     fun resultSummaryNamesTheSliceAndEveryActiveDimension() {
         assertEquals("0 nodes", inventoryResultSummary(0, 0, InventoryFilters()))
         assertEquals("1 node", inventoryResultSummary(1, 1, InventoryFilters()))

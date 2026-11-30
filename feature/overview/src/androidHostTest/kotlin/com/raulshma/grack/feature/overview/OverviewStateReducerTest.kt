@@ -110,6 +110,17 @@ class OverviewStateReducerTest {
     )
 
     @Test
+    fun anEmptyRackIsNotReportedAsUnknownTelemetry() {
+        assertEquals("No nodes yet", clusterHeroHeadline(0, 0, 0, 0))
+        assertEquals("Telemetry Unknown", clusterHeroHeadline(2, 2, 0, 0))
+        assertEquals("2 Nodes Reporting Unknown", clusterHeroHeadline(3, 2, 0, 0))
+        assertEquals("Cluster Healthy", clusterHeroHeadline(3, 0, 0, 0))
+        assertEquals("1 Node Needs Attention", clusterHeroHeadline(3, 0, 1, 0))
+        assertEquals("2 Active Alerts", clusterHeroHeadline(3, 0, 0, 2))
+        assertEquals("Unknown", pinnedContainerStatus(PinnedContainerSnapshot(error = "  "), 1_000L))
+    }
+
+    @Test
     fun pinnedKeysBelongToExactlyOneServer() {
         assertEquals("srv-1:web", pinnedContainerKey("srv-1", "web"))
         assertTrue(isPinnedKeyForServer(pinnedContainerKey("srv-1", "web"), "srv-1"))

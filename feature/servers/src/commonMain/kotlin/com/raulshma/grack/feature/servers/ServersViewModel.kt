@@ -515,6 +515,10 @@ class ServersViewModel(
     }
 
     fun wakeServer(server: Server) {
+        if (!canWakeOnLan(server)) {
+            setServerMessage(server.id, "WoL unavailable: no valid MAC address is configured for this node")
+            return
+        }
         viewModelScope.launch {
             val res = controller.sendWakeOnLan(server)
             setServerMessage(
@@ -554,7 +558,7 @@ class ServersViewModel(
         viewModelScope.launch {
             repository.updatePreferences { prefs ->
                 val view = SavedInventoryView(
-                    id = "view-${Random.nextInt(100_000, 999_999)}",
+                    id = nextSavedViewId(prefs.savedInventoryViews, prefs.savedInventoryViews.size),
                     name = label,
                     searchQuery = _inventoryFilters.value.text,
                     selectedTag = _inventoryFilters.value.tag,

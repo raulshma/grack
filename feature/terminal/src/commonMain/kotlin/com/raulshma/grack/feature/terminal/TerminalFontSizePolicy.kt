@@ -20,7 +20,8 @@ object TerminalFontSizePolicy {
      * [PINCH_EPSILON] is ignored.
      */
     fun fontSizeFromScale(currentSp: Float, scale: Float): Float =
-        (currentSp * scale).coerceIn(TERMINAL_FONT_MIN_SP, TERMINAL_FONT_MAX_SP)
+        if (!scale.isFinite()) currentSp
+        else (currentSp * scale).coerceIn(TERMINAL_FONT_MIN_SP, TERMINAL_FONT_MAX_SP)
 
     /** Below this much scale change a gesture is jitter, not an intentional zoom. */
     const val PINCH_EPSILON: Float = 0.001f

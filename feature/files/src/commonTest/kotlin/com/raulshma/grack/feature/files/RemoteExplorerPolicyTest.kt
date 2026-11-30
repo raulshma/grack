@@ -39,6 +39,10 @@ class RemoteExplorerPolicyTest {
         assertEquals("A name cannot contain control characters", remoteEntryNameError("a\u001b[0m"))
         assertEquals("A name cannot contain control characters", remoteEntryNameError("a\u007f"))
         assertEquals(null, remoteEntryNameError("a normal name.txt"))
+        assertEquals(
+            "A name cannot contain \"/\" or \"\\\"",
+            remoteEntryNameError("a\\b"),
+        )
     }
 
     @Test
