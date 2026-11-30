@@ -33,6 +33,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -329,6 +330,44 @@ class ServersViewModelPollAllTest {
                 h.viewModel.uiState.value.serverStatusMessages.getValue(nodeA.id)
                     .startsWith("Poll finished — node-a"),
             )
+        }
+    }
+
+    @Test
+    fun bulkWakeUnderSafeModeRecordsBlockedPerNodeWithoutDispatching() = runTest {
+        withHarness { h ->
+            h.repository.upsertServer(nodeA)
+            h.repository.upsertServer(nodeB)
+            awaitUntil { h.viewModel.uiState.value.servers.size == 2 }
+            h.repository.updatePreferences { it.copy(safeReadOnlyMode = true) }
+            awaitUntil { h.viewModel.uiState.value.preferences.safeReadOnlyMode }
+
+            h.viewModel.toggleNodeSelection(nodeA.id)
+            h.viewModel.toggleNodeSelection(nodeB.id)
+            h.viewModel.runBulkAction(BulkNodeAction.WAKE)
+            testScheduler.runCurrent()
+
+            val receipts = h.viewModel.uiState.value.bulkReceipts
+            assertTrue(receipts.getValue(nodeA.id).startsWith("Blocked"))
+            assertTrue(receipts.getValue(nodeB.id).startsWith("Blocked"))
+            val blocked = h.repository.auditEntries.first { it.any { e -> e.outcome == com.raulshma.grack.core.model.AuditOutcome.BLOCKED } }
+                .filter { it.outcome == com.raulshma.grack.core.model.AuditOutcome.BLOCKED }
+            assertEquals(2, blocked.size)
+        }
+    }
+
+    @Test
+    fun savedViewsAndPinsArePersistedAndBounded() = runTest {
+        withHarness { h ->
+            repeat(15) { index -> h.viewModel.saveCurrentView("view-$index") }
+            testScheduler.runCurrent()
+            repeat(3) { h.viewModel.togglePinnedNode("srv-$it") }
+            testScheduler.runCurrent()
+
+            val prefs = h.repository.preferences.first()
+            assertEquals(12, prefs.savedInventoryViews.size)
+            assertEquals(3, prefs.pinnedServerIds.size)
+            assertTrue(prefs.savedInventoryViews.all { it.name.isNotBlank() })
         }
     }
 }

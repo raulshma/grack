@@ -8,6 +8,11 @@ import com.raulshma.grack.core.model.AuditChainVerification
 import com.raulshma.grack.core.model.AuditEntry
 import com.raulshma.grack.core.model.AuditOutcome
 import com.raulshma.grack.core.model.AuthType
+import com.raulshma.grack.core.model.CredentialReadinessInput
+import com.raulshma.grack.core.model.deriveCredentialReadiness
+import com.raulshma.grack.core.model.requiresRepair
+import com.raulshma.grack.core.model.MAX_PINNED_NODES
+import com.raulshma.grack.core.model.MAX_SAVED_INVENTORY_VIEWS
 import com.raulshma.grack.core.model.TERMINAL_FONT_MAX_SP
 import com.raulshma.grack.core.model.TERMINAL_FONT_MIN_SP
 import com.raulshma.grack.core.model.CustomProbeDefinition
@@ -95,6 +100,10 @@ data class BackupRestorePreview(
     val excludedMetricSamples: Boolean = true,
     val excludedAuditHistory: Boolean = true,
     val omittedPrivateKeys: Int,
+    /** Nodes that need a credential repair after the merge; ids only, never secrets. */
+    val repairRequiredServerIds: List<String> = emptyList(),
+    /** Nodes whose login password was omitted from the backup by design. */
+    val omittedPasswordServerCount: Int = 0,
 )
 
 /** A package was readable but unsafe to apply. No database or preference writes have occurred. */
@@ -726,6 +735,28 @@ class GlassrackRepository(
             keyIds = currentKeys.mapTo(mutableSetOf()) { it.id },
         )
         val currentPreferences = preferencesStore.current()
+        // Merge restore metadata with credentials already on this device. Only presence is
+        // queried; no secret value is read, decoded or exposed in the preview.
+        val repairedIds = mutableListOf<String>()
+        payload.servers.forEach { server ->
+            val key = payload.sshKeyMetadata.firstOrNull { it.id == server.sshKeyId }
+            val keyRef = key?.privateKeyVaultRef
+            val readiness = deriveCredentialReadiness(
+                CredentialReadinessInput(
+                    authType = server.authType,
+                    sshKeyId = server.sshKeyId,
+                    keyRecordPresent = server.sshKeyId == null || key != null,
+                    privateKeyPresent = keyRef?.let { vault.containsSecret(it) } ?: true,
+                    keyHasPassphrase = key?.hasPassphrase ?: false,
+                    passphrasePresent = keyRef?.let { vault.containsSecret("${it}_pass") } ?: false,
+                    loginPasswordPresent = server.credentialVaultId?.let { vault.containsSecret(it) } ?: false,
+                    sudoAuth = server.sudoAuth,
+                    sudoPasswordPresent = vault.containsSecret(sudoSecretVaultId(server.id)),
+                ),
+            )
+            if (readiness.requiresRepair()) repairedIds += server.id
+        }
+        val omittedPasswords = payload.servers.count { it.authType == AuthType.PASSWORD }
         val conflicts = BackupRestoreConflictCounts(
             servers = payload.servers.count { item -> currentServers.any { it.id == item.id } },
             dashboards = payload.dashboards.count { item -> currentDashboards.any { it.id == item.id } },
@@ -752,6 +783,8 @@ class GlassrackRepository(
             excludedMetricSamples = true,
             excludedAuditHistory = true,
             omittedPrivateKeys = payload.sshKeyMetadata.size,
+            repairRequiredServerIds = repairedIds,
+            omittedPasswordServerCount = omittedPasswords,
         )
         return BackupRestorePlan(preview, payload, currentPreferences)
     }
@@ -907,7 +940,12 @@ class GlassrackRepository(
         if (prefs.globalPollIntervalSec !in 1..86_400 || prefs.auditRetentionDays < 1 ||
             !prefs.terminalAppearance.fontSizeSp.isFinite() ||
             prefs.terminalAppearance.fontSizeSp !in TERMINAL_FONT_MIN_SP..TERMINAL_FONT_MAX_SP ||
-            prefs.terminalAppearance.scrollbackLines !in 200..1000
+            prefs.terminalAppearance.scrollbackLines !in 200..1000 ||
+            prefs.savedInventoryViews.size > MAX_SAVED_INVENTORY_VIEWS ||
+            prefs.savedInventoryViews.any { it.id.isBlank() || it.name.isBlank() || it.name.length > 80 } ||
+            prefs.savedInventoryViews.distinctBy { it.id }.size != prefs.savedInventoryViews.size ||
+            prefs.pinnedServerIds.size > MAX_PINNED_NODES ||
+            prefs.pinnedServerIds.any { it.isBlank() }
         ) {
             throw BackupValidationException("Backup preferences contain out-of-range values.")
         }

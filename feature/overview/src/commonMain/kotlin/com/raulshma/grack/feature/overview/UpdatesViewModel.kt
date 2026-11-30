@@ -36,6 +36,8 @@ import kotlinx.coroutines.launch
 /** Ephemeral, session-local state of the Updates card (persisted reports live on the server rows). */
 private data class UpdatesEphemeral(
     val showSheet: Boolean = false,
+    /** Node-scoped launch from the inventory; the sheet focuses this node until cleared. */
+    val focusedServerId: String? = null,
     val statusBanner: String? = null,
     val statusKind: OperationFeedbackKind = OperationFeedbackKind.INFO,
     /** A failed apply has no safe automatic retry here; scanning again would misrepresent it. */
@@ -118,6 +120,7 @@ data class UpdatesUiState(
     val busyServerIds: Set<String> = emptySet(),
     val rebootRecommended: Map<String, Boolean> = emptyMap(),
     val showSheet: Boolean = false,
+    val focusedServerId: String? = null,
     val statusBanner: String? = null,
     val statusKind: OperationFeedbackKind = OperationFeedbackKind.INFO,
     val statusRetryLabel: String? = "Retry scan",
@@ -224,6 +227,7 @@ class UpdatesViewModel private constructor(
             busyServerIds = eph.busyServerIds,
             rebootRecommended = eph.rebootRecommended,
             showSheet = eph.showSheet,
+            focusedServerId = eph.focusedServerId,
             statusBanner = eph.statusBanner,
             statusKind = eph.statusKind,
             statusRetryLabel = eph.statusRetryLabel,
@@ -322,8 +326,17 @@ class UpdatesViewModel private constructor(
     private fun withScanWarning(headline: String, note: ScanNote): String =
         if (note.isProblem) "$headline\n${note.text}" else headline
 
-    fun setShowSheet(show: Boolean) {
-        _ephemeral.update { it.copy(showSheet = show) }
+    fun setShowSheet(show: Boolean, focusServerId: String? = null) {
+        _ephemeral.update {
+            it.copy(
+                showSheet = show,
+                focusedServerId = if (show) focusServerId else null,
+            )
+        }
+    }
+
+    fun clearUpdatesFocus() {
+        _ephemeral.update { it.copy(focusedServerId = null) }
     }
 
     fun clearStatusBanner() {

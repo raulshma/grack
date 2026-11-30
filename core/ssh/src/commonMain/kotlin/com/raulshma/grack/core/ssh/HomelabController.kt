@@ -17,6 +17,7 @@ import com.raulshma.grack.core.model.CronEntry
 import com.raulshma.grack.core.model.DistroFamily
 import com.raulshma.grack.core.model.HostKeyChallenge
 import com.raulshma.grack.core.model.JobPhase
+import com.raulshma.grack.core.model.MaintenanceReceipt
 import com.raulshma.grack.core.model.MetricSnapshot
 import com.raulshma.grack.core.model.NetworkInterfaceInfo
 import com.raulshma.grack.core.model.NetworkPortInfo
@@ -48,9 +49,12 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -81,6 +85,8 @@ class HomelabController(
     val pollingGate: PollingGate = PollingGate(),
     /** Records successful container fetches so widgets never need SSH to render. */
     private val containerStateCache: ContainerStateCache? = null,
+    /** Injectable clock for deterministic freshness tests; production uses the real clock. */
+    private val clock: () -> Long = { currentTimeEpochMs() },
 ) {
     val platformCapabilities get() = sshClient.capabilities
 
@@ -91,6 +97,33 @@ class HomelabController(
 
     private val _runtimeStates = MutableStateFlow<Map<String, ServerRuntimeState>>(emptyMap())
     val runtimeStates: StateFlow<Map<String, ServerRuntimeState>> = _runtimeStates.asStateFlow()
+
+    /**
+     * Controller-owned clock. Freshness is derived from this ticking value so age labels move
+     * without navigation or a manual refresh; tests advance it through virtual time.
+     */
+    private val _nowEpochMs = MutableStateFlow(clock())
+    val nowEpochMs: StateFlow<Long> = _nowEpochMs.asStateFlow()
+
+    /** The single freshness truth for Overview, inventory and node details. */
+    val nodeFreshness: StateFlow<Map<String, NodeFreshnessState>> = combine(
+        runtimeStates,
+        pollingGate.pausedReasons,
+        nowEpochMs,
+    ) { states, paused, now ->
+        states.mapValues { (id, state) ->
+            resolveNodeFreshness(
+                FreshnessInput(
+                    lastSampleEpochMs = state.lastSeenEpochMs ?: state.latestMetric?.timestampEpochMs,
+                    health = state.health,
+                    lastError = state.lastError,
+                    pausedReasons = paused,
+                    pollIntervalSec = state.server.pollIntervalSec,
+                ),
+                now,
+            )
+        }
+    }.stateIn(scope, SharingStarted.Eagerly, emptyMap())
 
     private val _activeAlerts = MutableStateFlow<List<AppAlert>>(emptyList())
     val activeAlerts: StateFlow<List<AppAlert>> = _activeAlerts.asStateFlow()
@@ -135,9 +168,13 @@ class HomelabController(
                 _runtimeStates.update { current ->
                     current.mapValues { (id, state) ->
                         val history = historyMap[id].orEmpty()
+                        val cachedSample = state.latestMetric ?: history.lastOrNull()
                         state.copy(
-                            latestMetric = state.latestMetric ?: history.lastOrNull(),
+                            latestMetric = cachedSample,
                             history = history.toImmutableList(),
+                            // A cold start with a persisted sample is CACHED, never OFFLINE:
+                            // health stays UNKNOWN until a real poll attempt fails.
+                            lastSeenEpochMs = state.lastSeenEpochMs ?: cachedSample?.timestampEpochMs,
                         )
                     }
                 }
@@ -155,6 +192,29 @@ class HomelabController(
                     .onFailure { Logger.w(it) { "Idle session prune failed" } }
             }
         }
+        scope.launch {
+            while (isActive) {
+                _nowEpochMs.value = clock()
+                delay(FRESHNESS_TICK_MS)
+            }
+        }
+    }
+
+    /**
+     * Targeted reconnect: clear the stale failure state, then make one real attempt. A pending
+     * host-key challenge is deliberately left intact — it needs an explicit trust decision,
+     * not a silent reconnect.
+     */
+    suspend fun reconnectServer(server: Server) {
+        _runtimeStates.update { map ->
+            val cur = map[server.id] ?: ServerRuntimeState(server)
+            map + (server.id to cur.copy(
+                server = server,
+                health = ServerHealth.CONNECTING,
+                lastError = null,
+            ))
+        }
+        pollServerOnce(server)
     }
 
     private fun syncRuntimeMap(servers: List<Server>) {
@@ -293,6 +353,68 @@ class HomelabController(
                 pendingHostKeyChallenge = null,
             ))
         }
+        // A fresh sample may close the health half of a pending maintenance window. Never
+        // infer it from a cleared reboot flag alone.
+        scope.launch {
+            runCatching {
+                repository.getServerById(server.id)?.let { observeMaintenanceAfterSample(it) }
+            }
+        }
+    }
+
+    /** Persistence failures are surfaced, never hidden behind a claimed verification. */
+    private val _maintenanceErrors = MutableStateFlow<Map<String, String>>(emptyMap())
+    val maintenanceErrors: StateFlow<Map<String, String>> = _maintenanceErrors.asStateFlow()
+
+    private suspend fun persistMaintenance(server: Server, receipt: MaintenanceReceipt?) {
+        val report = NodeUpdateReport.fromJson(server.updateReportJson)
+            ?.copy(maintenance = receipt)
+            ?: NodeUpdateReport(scannedAtEpochMs = currentTimeEpochMs(), maintenance = receipt)
+        try {
+            repository.updateUpdateReport(server.id, reportJson.encodeToString(report))
+            _maintenanceErrors.update { it - server.id }
+        } catch (err: Exception) {
+            _maintenanceErrors.update { it + (server.id to "Could not persist maintenance: ${err.message}") }
+        }
+    }
+
+    suspend fun startPostUpdateMaintenance(server: Server, auditId: String? = null) {
+        persistMaintenance(server, beginMaintenance(currentTimeEpochMs(), auditId))
+    }
+
+    /** Advance maintenance from a *fresh successful* sample; partial scans never erase it. */
+    suspend fun observeMaintenanceAfterSample(server: Server) {
+        val current = repository.getServerById(server.id) ?: server
+        val report = NodeUpdateReport.fromJson(current.updateReportJson) ?: return
+        val receipt = report.maintenance ?: return
+        val state = _runtimeStates.value[server.id]
+        val advanced = advanceMaintenanceAfterSample(
+            receipt = receipt,
+            freshSampleEpochMs = state?.lastSeenEpochMs,
+            health = state?.health ?: ServerHealth.UNKNOWN,
+            nowEpochMs = currentTimeEpochMs(),
+        )
+        if (advanced != receipt) persistMaintenance(server, advanced)
+    }
+
+    suspend fun completeMaintenanceRescan(server: Server) {
+        val current = repository.getServerById(server.id) ?: server
+        val report = NodeUpdateReport.fromJson(current.updateReportJson) ?: return
+        val receipt = report.maintenance ?: return
+        val completed = completeMaintenanceRescan(receipt, report, currentTimeEpochMs())
+        if (completed != receipt) persistMaintenance(server, completed)
+    }
+
+    suspend fun failMaintenance(server: Server, reason: String) {
+        val current = repository.getServerById(server.id) ?: server
+        val receipt = NodeUpdateReport.fromJson(current.updateReportJson)?.maintenance ?: return
+        persistMaintenance(current, failMaintenance(receipt, reason))
+    }
+
+    suspend fun dismissMaintenance(server: Server) {
+        val current = repository.getServerById(server.id) ?: server
+        val receipt = NodeUpdateReport.fromJson(current.updateReportJson)?.maintenance ?: return
+        persistMaintenance(current, dismissMaintenance(receipt))
     }
 
     private fun evaluateAlerts(server: Server, snapshot: MetricSnapshot) {
@@ -1545,6 +1667,9 @@ class HomelabController(
                 streaming = true,
             )
             val rebootRecommended = if (receipt.exitCode == 0) probeRebootRecommended(server) else false
+            if (rebootRecommended) {
+                runCatching { persistMaintenance(server, beginMaintenance(currentTimeEpochMs(), receipt.auditId)) }
+            }
             OsApplyOperationResult(receipt, rebootRecommended, family)
         }
     }
@@ -1938,6 +2063,7 @@ class HomelabController(
         remotePath: String,
         destination: TransferSink,
         timeoutMs: Long? = DEFAULT_TRANSFER_TIMEOUT_MS,
+        onAudit: (suspend (FileTransferAuditReceipt) -> Unit)? = null,
         onProgress: (suspend (FileTransferProgress) -> Unit)? = null,
     ): Long {
         val started = currentTimeEpochMs()
@@ -1945,7 +2071,7 @@ class HomelabController(
             val bytes = sshClient.downloadFile(server, latestServers, remotePath, destination, timeoutMs) { progress ->
                 onProgress?.invoke(progress)
             }
-            repository.recordAudit(
+            val audit = repository.recordAudit(
                 timestampEpochMs = currentTimeEpochMs(),
                 serverId = server.id,
                 serverNameSnapshot = server.name,
@@ -1958,15 +2084,25 @@ class HomelabController(
                 durationMs = currentTimeEpochMs() - started,
                 outputSnippet = "Transferred $bytes bytes to the local device.",
             )
+            publishFileTransferAudit(FileTransferAuditReceipt(bytes, AuditOutcome.SUCCESS, audit.durationMs, audit.id), onAudit)
             return bytes
         } catch (timeoutEx: TimeoutCancellationException) {
-            recordFileTransferFailure(server, remotePath, "sftp get $remotePath", started, AuditOutcome.TIMEOUT, timeoutEx.message)
+            publishFileTransferAudit(
+                recordFileTransferFailure(server, remotePath, "sftp get $remotePath", started, AuditOutcome.TIMEOUT, timeoutEx.message),
+                onAudit,
+            )
             throw timeoutEx
         } catch (cancelled: CancellationException) {
-            recordFileTransferFailure(server, remotePath, "sftp get $remotePath", started, AuditOutcome.CANCELLED, cancelled.message)
+            publishFileTransferAudit(
+                recordFileTransferFailure(server, remotePath, "sftp get $remotePath", started, AuditOutcome.CANCELLED, cancelled.message),
+                onAudit,
+            )
             throw cancelled
         } catch (t: Throwable) {
-            recordFileTransferFailure(server, remotePath, "sftp get $remotePath", started, AuditOutcome.FAILED, t.message)
+            publishFileTransferAudit(
+                recordFileTransferFailure(server, remotePath, "sftp get $remotePath", started, AuditOutcome.FAILED, t.message),
+                onAudit,
+            )
             throw t
         }
     }
@@ -1984,11 +2120,12 @@ class HomelabController(
         remotePath: String,
         totalBytes: Long = -1L,
         timeoutMs: Long? = DEFAULT_TRANSFER_TIMEOUT_MS,
+        onAudit: (suspend (FileTransferAuditReceipt) -> Unit)? = null,
         onProgress: (suspend (FileTransferProgress) -> Unit)? = null,
     ): Long {
         if (repository.preferences.first().safeReadOnlyMode) {
             val reason = "Blocked: Safe Read-Only Mode is active"
-            repository.recordAudit(
+            val audit = repository.recordAudit(
                 timestampEpochMs = currentTimeEpochMs(),
                 serverId = server.id,
                 serverNameSnapshot = server.name,
@@ -2001,6 +2138,7 @@ class HomelabController(
                 durationMs = 0L,
                 outputSnippet = reason,
             )
+            publishFileTransferAudit(FileTransferAuditReceipt(0L, AuditOutcome.BLOCKED, audit.durationMs, audit.id, reason), onAudit)
             throw IllegalStateException(reason)
         }
         val started = currentTimeEpochMs()
@@ -2008,7 +2146,7 @@ class HomelabController(
             val bytes = sshClient.uploadFile(server, latestServers, localSource, remotePath, totalBytes, timeoutMs) { progress ->
                 onProgress?.invoke(progress)
             }
-            repository.recordAudit(
+            val audit = repository.recordAudit(
                 timestampEpochMs = currentTimeEpochMs(),
                 serverId = server.id,
                 serverNameSnapshot = server.name,
@@ -2021,15 +2159,25 @@ class HomelabController(
                 durationMs = currentTimeEpochMs() - started,
                 outputSnippet = "Uploaded $bytes bytes from the local device.",
             )
+            publishFileTransferAudit(FileTransferAuditReceipt(bytes, AuditOutcome.SUCCESS, audit.durationMs, audit.id), onAudit)
             return bytes
         } catch (timeoutEx: TimeoutCancellationException) {
-            recordFileTransferFailure(server, remotePath, "sftp put $remotePath", started, AuditOutcome.TIMEOUT, timeoutEx.message)
+            publishFileTransferAudit(
+                recordFileTransferFailure(server, remotePath, "sftp put $remotePath", started, AuditOutcome.TIMEOUT, timeoutEx.message),
+                onAudit,
+            )
             throw timeoutEx
         } catch (cancelled: CancellationException) {
-            recordFileTransferFailure(server, remotePath, "sftp put $remotePath", started, AuditOutcome.CANCELLED, cancelled.message)
+            publishFileTransferAudit(
+                recordFileTransferFailure(server, remotePath, "sftp put $remotePath", started, AuditOutcome.CANCELLED, cancelled.message),
+                onAudit,
+            )
             throw cancelled
         } catch (t: Throwable) {
-            recordFileTransferFailure(server, remotePath, "sftp put $remotePath", started, AuditOutcome.FAILED, t.message)
+            publishFileTransferAudit(
+                recordFileTransferFailure(server, remotePath, "sftp put $remotePath", started, AuditOutcome.FAILED, t.message),
+                onAudit,
+            )
             throw t
         }
     }
@@ -2046,6 +2194,7 @@ class HomelabController(
         sourcePath: String,
         targetPath: String,
         timeoutMs: Long? = DEFAULT_TRANSFER_TIMEOUT_MS,
+        onAudit: (suspend (FileTransferAuditReceipt) -> Unit)? = null,
         onProgress: (suspend (FileTransferProgress) -> Unit)? = null,
     ): Long {
         val actionTitle = "Copied File: $sourcePath -> ${target.name}:$targetPath"
@@ -2053,7 +2202,7 @@ class HomelabController(
         val started = currentTimeEpochMs()
         if (repository.preferences.first().safeReadOnlyMode) {
             val reason = "Blocked: Safe Read-Only Mode is active"
-            repository.recordAudit(
+            val audit = repository.recordAudit(
                 timestampEpochMs = currentTimeEpochMs(),
                 serverId = source.id,
                 serverNameSnapshot = source.name,
@@ -2066,6 +2215,7 @@ class HomelabController(
                 durationMs = 0L,
                 outputSnippet = reason,
             )
+            publishFileTransferAudit(FileTransferAuditReceipt(0L, AuditOutcome.BLOCKED, audit.durationMs, audit.id, reason), onAudit)
             throw IllegalStateException(reason)
         }
 
@@ -2073,10 +2223,10 @@ class HomelabController(
         val allServers = (latestServers + listOf(source, target)).distinctBy { it.id }
         val tempPath = "$targetPath.glassrack-part-${currentTimeEpochMs()}-${kotlin.random.Random.nextInt(10000, 99999)}"
 
-        suspend fun fail(outcome: AuditOutcome, reason: String?) {
-            withContext(NonCancellable) {
+        suspend fun fail(outcome: AuditOutcome, reason: String?): FileTransferAuditReceipt {
+            return withContext(NonCancellable) {
                 runCatching { sshClient.deleteRemoteFile(target, allServers, tempPath) }
-                repository.recordAudit(
+                val audit = repository.recordAudit(
                     timestampEpochMs = currentTimeEpochMs(),
                     serverId = source.id,
                     serverNameSnapshot = source.name,
@@ -2089,6 +2239,7 @@ class HomelabController(
                     durationMs = currentTimeEpochMs() - started,
                     outputSnippet = reason.orEmpty(),
                 )
+                FileTransferAuditReceipt(0L, outcome, audit.durationMs, audit.id, reason)
             }
         }
 
@@ -2102,7 +2253,7 @@ class HomelabController(
                 timeoutMs,
             ) { progress -> onProgress?.invoke(progress) }
             val backupCreated = sshClient.moveRemoteFileWithBackup(target, allServers, tempPath, targetPath)
-            repository.recordAudit(
+            val audit = repository.recordAudit(
                 timestampEpochMs = currentTimeEpochMs(),
                 serverId = source.id,
                 serverNameSnapshot = source.name,
@@ -2119,15 +2270,16 @@ class HomelabController(
                     "Copied $bytes bytes to ${target.name}:$targetPath."
                 },
             )
+            publishFileTransferAudit(FileTransferAuditReceipt(bytes, AuditOutcome.SUCCESS, audit.durationMs, audit.id), onAudit)
             return bytes
         } catch (timeoutEx: TimeoutCancellationException) {
-            fail(AuditOutcome.TIMEOUT, timeoutEx.message)
+            publishFileTransferAudit(fail(AuditOutcome.TIMEOUT, timeoutEx.message), onAudit)
             throw timeoutEx
         } catch (cancelled: CancellationException) {
-            fail(AuditOutcome.CANCELLED, cancelled.message)
+            publishFileTransferAudit(fail(AuditOutcome.CANCELLED, cancelled.message), onAudit)
             throw cancelled
         } catch (t: Throwable) {
-            fail(AuditOutcome.FAILED, t.message)
+            publishFileTransferAudit(fail(AuditOutcome.FAILED, t.message), onAudit)
             throw t
         }
     }
@@ -2139,11 +2291,11 @@ class HomelabController(
         startedEpochMs: Long,
         outcome: AuditOutcome,
         reason: String?,
-    ) {
+    ): FileTransferAuditReceipt {
         // NonCancellable: the calling scope may already be cancelled; the audit entry must
         // still be written (same reasoning as recordFileSaveFailure).
-        withContext(NonCancellable) {
-            repository.recordAudit(
+        return withContext(NonCancellable) {
+            val audit = repository.recordAudit(
                 timestampEpochMs = currentTimeEpochMs(),
                 serverId = server.id,
                 serverNameSnapshot = server.name,
@@ -2160,6 +2312,18 @@ class HomelabController(
                 durationMs = currentTimeEpochMs() - startedEpochMs,
                 outputSnippet = reason.orEmpty(),
             )
+            FileTransferAuditReceipt(0L, outcome, audit.durationMs, audit.id, reason)
+        }
+    }
+
+    private suspend fun publishFileTransferAudit(
+        receipt: FileTransferAuditReceipt,
+        onAudit: (suspend (FileTransferAuditReceipt) -> Unit)?,
+    ) {
+        if (onAudit == null) return
+        // A UI observer must never turn a completed operation into a second failed audit.
+        withContext(NonCancellable) {
+            runCatching { onAudit(receipt) }
         }
     }
 
@@ -2675,6 +2839,9 @@ class HomelabController(
 
         /** How often idle pooled sessions are pruned. */
         const val IDLE_PRUNE_INTERVAL_MS: Long = 15 * 60_000L
+
+        /** Freshness re-evaluated once a second so age labels advance without navigation. */
+        const val FRESHNESS_TICK_MS: Long = 1_000L
 
         /** A pooled session idle longer than this is disconnected (unless a tunnel or shell keeps it alive). */
         const val IDLE_PRUNE_MAX_IDLE_MS: Long = 15 * 60_000L

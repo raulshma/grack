@@ -31,7 +31,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
@@ -43,15 +45,18 @@ import java.io.File
 import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
  * Phase 6 file transfers in [FilesViewModel]: progress rows in
  * [FilesState.activeTransfers], the 100 MB confirmation gate, and cancel-mid-
  * transfer leaving a CANCELLED audit entry with no RUNNING job left in the state.
- * Hermetic: a scriptable [SshSessionClient] fake and in-memory Room under Robolectric;
- * everything runs on the test scheduler (Main and the injected IO dispatcher included).
+ * Hermetic: a SYNTHETIC scriptable [SshSessionClient] fake (not real-node evidence) and
+ * in-memory Room under Robolectric; everything runs on the test scheduler (Main and the
+ * injected IO dispatcher included).
  * Every test stops the controller and clears the ViewModel in `finally`.
  */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -61,7 +66,7 @@ class FilesViewModelTransferTest {
 
     private val server = Server(id = "srv-1", name = "node-a", primaryHost = "10.0.0.5")
 
-    /** Minimal scriptable transport: only the binary transfers are ever exercised here. */
+    /** SYNTHETIC scriptable transport: no assertion here represents real hardware behavior. */
     private class TransferTestSshClient : SshSessionClient {
         override val capabilities = SshPlatformCapabilities(
             liveSsh = true,
@@ -97,7 +102,10 @@ class FilesViewModelTransferTest {
         val nodeCopyRequests = mutableListOf<NodeCopyRequest>()
         var nodeCopyHandler: suspend (NodeCopyRequest) -> Long = { 0L }
         var moveInvoked = false
+        var moveHandler: (String, String) -> Boolean = { _, _ -> false }
         val deletedPaths = mutableListOf<String>()
+        val listRequests = mutableListOf<Pair<String, String>>()
+        var listHandler: (remotePath: String) -> List<RemoteFileEntry> = { emptyList() }
 
         override suspend fun copyBetweenServers(
             source: Server,
@@ -121,7 +129,7 @@ class FilesViewModelTransferTest {
             timeoutMs: Long,
         ): Boolean {
             moveInvoked = true
-            return false
+            return moveHandler(fromPath, toPath)
         }
 
         override suspend fun deleteRemoteFile(
@@ -190,8 +198,15 @@ class FilesViewModelTransferTest {
         override suspend fun openShell(server: Server, allServers: List<Server>, cols: Int, rows: Int): SshShellSession =
             throw UnsupportedOperationException("not used in tests")
 
-        override suspend fun listFiles(server: Server, allServers: List<Server>, remotePath: String, timeoutMs: Long): List<RemoteFileEntry> =
-            emptyList()
+        override suspend fun listFiles(
+            server: Server,
+            allServers: List<Server>,
+            remotePath: String,
+            timeoutMs: Long,
+        ): List<RemoteFileEntry> {
+            listRequests += server.id to remotePath
+            return listHandler(remotePath)
+        }
 
         override suspend fun readFileText(server: Server, allServers: List<Server>, remotePath: String, timeoutMs: Long): String = ""
 
@@ -267,7 +282,7 @@ class FilesViewModelTransferTest {
         Dispatchers.setMain(mainDispatcher)
         val context = ApplicationProvider.getApplicationContext<Context>()
         val queryContext = scope.coroutineContext.minusKey(Job)
-        val prefsPath = File(System.getProperty("java.io.tmpdir"))
+        val prefsPath = File(System.getProperty("java.io.tmpdir") ?: "/tmp")
             .resolve("grack-transfer-test-${UUID.randomUUID()}.preferences_pb")
             .absolutePath
             .toPath()
@@ -597,6 +612,132 @@ class FilesViewModelTransferTest {
             val audit = h.copyAudits().single()
             assertEquals(AuditOutcome.BLOCKED, audit.outcome)
             assertTrue(audit.outputSnippet.contains("Safe Read-Only"), audit.outputSnippet)
+        }
+    }
+
+    // --- Preflight receipts, partial failure, and retry ----------------------------------------
+
+    private suspend fun Harness.transferReceipts() = viewModel.transferReceipts.first()
+
+    @Test
+    fun collisionIsSkippedWithoutAuditWhileNewFileStillCopies() = runTest {
+        withHarness(this) { h ->
+            h.fake.listHandler = { path ->
+                if (path == "/backup") listOf(entry("/backup/existing.bin", 10L)) else emptyList()
+            }
+
+            h.viewModel.copyFilesToNode(
+                server, listOf("/srv/existing.bin", "/srv/new.bin"), target, "/backup",
+            )
+            testScheduler.runCurrent()
+            // A collision names an explicit consent dialog; its default is Skip (no consent).
+            assertNotNull(h.viewModel.filesState(server.id).pendingTransferConfirmation)
+            h.viewModel.confirmPendingTransfer(server.id)
+            testScheduler.runCurrent()
+
+            assertEquals(1, h.fake.nodeCopyRequests.size)
+            assertEquals("/srv/new.bin", h.fake.nodeCopyRequests.single().sourcePath)
+            val receipts = h.transferReceipts()
+            assertEquals(2, receipts.size)
+            assertEquals(
+                FileTransferOutcome.SKIPPED,
+                receipts.first { it.localFileName == "existing.bin" }.outcome,
+            )
+            assertEquals(
+                FileTransferOutcome.SUCCESS,
+                receipts.first { it.localFileName == "new.bin" }.outcome,
+            )
+            // A skipped, never-dispatched item writes no operation audit.
+            assertEquals(1, h.copyAudits().size)
+            assertTrue(receipts.first { it.localFileName == "existing.bin" }.retryable)
+        }
+    }
+
+    @Test
+    fun oneFailedCopyDoesNotStopTheBatchAndEveryDispatchHasATerminalReceipt() = runTest {
+        withHarness(this) { h ->
+            h.fake.nodeCopyHandler = { request ->
+                if (request.sourcePath == "/srv/first.bin") error("synthetic copy failure") else 64L
+            }
+
+            h.viewModel.copyFilesToNode(
+                server, listOf("/srv/first.bin", "/srv/second.bin"), target, "/backup",
+            )
+            testScheduler.runCurrent()
+
+            assertEquals(2, h.fake.nodeCopyRequests.size)
+            val receipts = h.transferReceipts()
+            assertEquals(2, receipts.size)
+            assertEquals(FileTransferOutcome.FAILED, receipts.first { it.localFileName == "first.bin" }.outcome)
+            assertEquals(FileTransferOutcome.SUCCESS, receipts.first { it.localFileName == "second.bin" }.outcome)
+            assertTrue(receipts.all { it.auditId != null }, receipts.toString())
+            assertEquals(2, h.copyAudits().size)
+        }
+    }
+
+    @Test
+    fun retryRechecksDestinationBeforeOverwriting() = runTest {
+        withHarness(this) { h ->
+            // Retry resolves nodes through the repository; the direct-copy tests pass Server
+            // objects, so this test must persist both endpoints first.
+            h.repository.upsertServer(server)
+            h.repository.upsertServer(target)
+            h.fake.listHandler = { listOf(entry("/backup/data.bin", 10L)) }
+            h.viewModel.copyFilesToNode(server, listOf("/srv/data.bin"), target, "/backup")
+            testScheduler.runCurrent()
+            h.viewModel.confirmPendingTransfer(server.id)
+            testScheduler.runCurrent()
+            val skipped = h.transferReceipts().single()
+            assertEquals(FileTransferOutcome.SKIPPED, skipped.outcome)
+            assertTrue(skipped.retryable)
+            assertTrue(h.fake.nodeCopyRequests.isEmpty())
+
+            // Still occupied: retry must skip again, not dispatch a blind overwrite.
+            h.viewModel.retryTransfer(skipped.id)
+            testScheduler.runCurrent()
+            assertTrue(h.fake.nodeCopyRequests.isEmpty(), h.fake.nodeCopyRequests.toString())
+
+            // Destination cleared: the same retry now dispatches with a fresh audit.
+            h.fake.listHandler = { emptyList() }
+            h.viewModel.retryTransfer(skipped.id)
+            testScheduler.runCurrent()
+            assertEquals(1, h.fake.nodeCopyRequests.size)
+            assertEquals(1, h.copyAudits().size)
+            assertEquals(FileTransferOutcome.SUCCESS, h.transferReceipts().last().outcome)
+        }
+    }
+
+    @Test
+    fun retryFailedLeavesDownloadsForTheSystemSaver() = runTest {
+        withHarness(this) { h ->
+            h.fake.downloadHandler = { error("synthetic download failure") }
+            h.viewModel.prepareFileDownload(server, entry("/srv/data.bin", 8L), PlatformFile(File("/tmp/data.bin")))
+            testScheduler.runCurrent()
+            val failed = h.transferReceipts().single()
+            assertEquals(FileTransferOutcome.FAILED, failed.outcome)
+
+            h.viewModel.retryFailedTransfers()
+            testScheduler.runCurrent()
+
+            // One original attempt only: downloads are never silently re-dispatched.
+            assertEquals(1, h.fake.downloadRequests.size)
+            assertTrue(h.status().contains("need the system saver"), h.status())
+        }
+    }
+
+    @Test
+    fun retainedReceiptsAreBoundedAcrossManyTransfers() = runTest {
+        withHarness(this) { h ->
+            h.fake.uploadHandler = { 1L }
+            val count = MAX_RETAINED_TRANSFER_RECEIPTS + 12
+            repeat(count) { index ->
+                h.streams.pickedName = "file-$index.bin"
+                h.viewModel.prepareFileUpload(server, PlatformFile(File("/tmp/file-$index.bin")))
+            }
+            testScheduler.runCurrent()
+
+            assertEquals(count, h.fake.uploadRequests.size)
+            assertEquals(MAX_RETAINED_TRANSFER_RECEIPTS, h.transferReceipts().size)
         }
     }
 }

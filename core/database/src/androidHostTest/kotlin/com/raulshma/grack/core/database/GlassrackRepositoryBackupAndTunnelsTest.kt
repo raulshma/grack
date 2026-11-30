@@ -249,6 +249,10 @@ class GlassrackRepositoryBackupAndTunnelsTest {
             assertEquals(1, plan.preview.conflicts.servers)
             assertEquals(0, plan.preview.conflicts.snippets)
             assertTrue(plan.preview.preferencesChanged)
+            // A restored key-auth node with no key metadata needs repair, but the preview
+            // still applies; secrets are never exposed here.
+            assertEquals(listOf(server.id), plan.preview.repairRequiredServerIds)
+            assertEquals(0, plan.preview.omittedPasswordServerCount)
             assertEquals("old-name", target.getServerById(server.id)?.name)
             assertTrue(target.preferences.first().recordTerminalCommands)
 

@@ -58,11 +58,14 @@ import androidx.compose.material.icons.rounded.Thermostat
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -72,6 +75,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -188,6 +192,8 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
 
     var showGenerateKeyDialog by remember { mutableStateOf(false) }
+    var showRunbookExecution by remember { mutableStateOf(false) }
+    var executionSnippetId by remember { mutableStateOf<String?>(null) }
     var showNewSnippetDialog by remember { mutableStateOf(false) }
     var editTargetSnippet by remember { mutableStateOf<Snippet?>(null) }
     var showNewAlertDialog by remember { mutableStateOf(false) }
@@ -1305,7 +1311,7 @@ fun SettingsScreen(
                                                 clipboard.setText(AnnotatedString(key.publicKeyOpenSsh))
                                                 viewModel.setMessage("Copied public key to clipboard")
                                             },
-                                            modifier = Modifier.size(34.dp),
+                                            modifier = Modifier.size(48.dp),
                                         ) {
                                             Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy", modifier = Modifier.size(17.dp))
                                         }
@@ -1318,7 +1324,7 @@ fun SettingsScreen(
                                         }
                                         IconButton(
                                             onClick = { pendingDeleteKey = key },
-                                            modifier = Modifier.size(34.dp),
+                                            modifier = Modifier.size(48.dp),
                                         ) {
                                             Icon(
                                                 Icons.Rounded.Delete,
@@ -1465,16 +1471,26 @@ fun SettingsScreen(
                                         }
                                     }
                                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        FilledTonalButton(
+                                            onClick = {
+                                                executionSnippetId = snip.id
+                                                viewModel.prepareRunbookExecution(snip)
+                                                showRunbookExecution = true
+                                            },
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                        ) {
+                                            Text("Run")
+                                        }
                                         FilledTonalIconButton(
                                             enabled = !prefs.safeReadOnlyMode,
                                             onClick = { viewModel.broadcastSnippet(snip) },
-                                            modifier = Modifier.size(36.dp),
+                                            modifier = Modifier.size(48.dp),
                                         ) {
                                             Icon(Icons.Rounded.PlayArrow, contentDescription = "Broadcast", modifier = Modifier.size(18.dp))
                                         }
                                         FilledTonalIconButton(
                                             onClick = { editTargetSnippet = snip },
-                                            modifier = Modifier.size(36.dp),
+                                            modifier = Modifier.size(48.dp),
                                         ) {
                                             Icon(
                                                 Icons.Rounded.Edit,
@@ -1484,7 +1500,7 @@ fun SettingsScreen(
                                         }
                                         FilledTonalIconButton(
                                             onClick = { scheduleTargetSnippet = snip },
-                                            modifier = Modifier.size(36.dp),
+                                            modifier = Modifier.size(48.dp),
                                         ) {
                                             Icon(
                                                 Icons.Rounded.Schedule,
@@ -1494,7 +1510,7 @@ fun SettingsScreen(
                                         }
                                         IconButton(
                                             onClick = { pendingDeleteSnippet = snip },
-                                            modifier = Modifier.size(36.dp),
+                                            modifier = Modifier.size(48.dp),
                                         ) {
                                             Icon(
                                                 Icons.Rounded.Delete,
@@ -1590,7 +1606,7 @@ fun SettingsScreen(
                                         )
                                         IconButton(
                                             onClick = { pendingDeleteRule = rule },
-                                            modifier = Modifier.size(34.dp),
+                                            modifier = Modifier.size(48.dp),
                                         ) {
                                             Icon(
                                                 Icons.Rounded.Delete,
@@ -2184,6 +2200,147 @@ fun SettingsScreen(
             },
         )
     }
+
+    if (showRunbookExecution) {
+        RunbookExecutionSheet(
+            execution = state.runbookExecution,
+            confirmationLevel = prefs.destructiveConfirmation,
+            onDismiss = {
+                showRunbookExecution = false
+                viewModel.dismissRunbookExecution()
+            },
+            onPreview = { values ->
+                val id = executionSnippetId
+                if (id != null) {
+                    state.snippets.firstOrNull { it.id == id }?.let { viewModel.prepareRunbookExecution(it, values) }
+                }
+            },
+            onExecute = viewModel::requestRunbookExecution,
+            onConfirm = viewModel::confirmRunbookExecution,
+            onDismissGate = viewModel::dismissRunbookExecution,
+            onCancelRemaining = viewModel::cancelRemainingRunbookNodes,
+            onRetryFailures = viewModel::retryFailedRunbookNodes,
+            onOpenAudit = onOpenAudit,
+        )
+    }
+}
+
+/** The preview is immutable once execution starts; edits while running never change a target. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RunbookExecutionSheet(
+    execution: RunbookExecutionState,
+    confirmationLevel: ConfirmationLevel,
+    onDismiss: () -> Unit,
+    onPreview: (Map<String, String>) -> Unit,
+    onExecute: () -> Unit,
+    onConfirm: () -> Unit,
+    onDismissGate: () -> Unit,
+    onCancelRemaining: () -> Unit,
+    onRetryFailures: () -> Unit,
+    onOpenAudit: (String) -> Unit,
+) {
+    val preview = execution.preview ?: return
+    val values = remember(preview.runbookId) { mutableStateMapOf<String, String>() }
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().heightIn(max = 520.dp),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item {
+                Text("Runbook · ${preview.runbookName}", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "Preview (fixed at preparation): ${preview.resolvedCommand}",
+                    style = MaterialTheme.typography.bodySmall.merge(LocalGlassrackDesign.current.monoNumericStyle),
+                )
+                Text(
+                    text = "Targets: ${preview.targetNames.joinToString(", ").ifBlank { "none" }}",
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                if (preview.missingVariables.isNotEmpty()) {
+                    Text(
+                        "Missing variables: ${preview.missingVariables.joinToString(", ")}",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+            preview.variables.forEach { key ->
+                item {
+                    OutlinedTextField(
+                        value = values[key].orEmpty(),
+                        onValueChange = { values[key] = it },
+                        label = { Text(key) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { onPreview(values.toMap()) },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) { Text("Refresh preview") }
+                    Button(
+                        onClick = onExecute,
+                        enabled = preview.canExecute && !execution.isRunning,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) { Text("Execute") }
+                }
+                if (execution.isRunning) {
+                    TextButton(onClick = onCancelRemaining, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Cancel remaining")
+                    }
+                }
+                if (!execution.isRunning && execution.rows.any {
+                        it.status == RunbookRowStatus.FAILED ||
+                            it.status == RunbookRowStatus.CANCELLED ||
+                            it.status == RunbookRowStatus.BLOCKED
+                    }
+                ) {
+                    TextButton(onClick = onRetryFailures, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Retry failures only")
+                    }
+                }
+            }
+            execution.rows.forEach { row ->
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth().semantics {
+                            stateDescription = "Runbook node ${row.serverName}: ${row.status.name}"
+                        },
+                    ) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("${row.serverName} · ${row.status.name}")
+                            row.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                            if (row.output.isNotBlank()) {
+                                Text(row.output.takeLast(400), style = MaterialTheme.typography.bodySmall)
+                            }
+                            row.auditId?.let { id ->
+                                TextButton(onClick = { onOpenAudit(id) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                                    Text("View audit $id")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (execution.pendingConfirmation) {
+        val previewForGate = preview
+        ActionSafetyDialog(
+            title = "Run '${previewForGate.runbookName}' on ${previewForGate.targetNames.size} node(s)?",
+            description = "Command: ${previewForGate.resolvedCommand}\nTargets: ${previewForGate.targetNames.joinToString(", ")}",
+            confirmationLevel = confirmationLevel,
+            onConfirm = onConfirm,
+            onDismiss = onDismissGate,
+        )
+    }
 }
 
 @Composable
@@ -2359,6 +2516,20 @@ internal fun BackupRestorePreviewDialog(
                 Text(
                     text = "Private keys omitted: ${preview.omittedPrivateKeys}. Only metadata/references are restored; " +
                         "import private keys again on this device before using affected nodes.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    text = "Repair required for node ids: ${preview.repairRequiredServerIds.joinToString(", ").ifBlank { "none detected" }}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (preview.repairRequiredServerIds.isEmpty()) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.error
+                    },
+                )
+                Text(
+                    text = "Login passwords omitted by design: ${preview.omittedPasswordServerCount} node(s). " +
+                        "Restore stays available; import/relink a private key, edit credentials, then Test transiently.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Text(

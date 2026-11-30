@@ -68,7 +68,7 @@ val glassrackCommonModule = module {
     viewModel { ProcessesViewModel(get(), get(), get(), get()) }
     viewModel { TerminalViewModel(get(), get(), get()) }
     viewModel { AuditViewModel(get()) }
-    viewModel { SettingsViewModel(get(), get(), get()) }
+    viewModel { SettingsViewModel(get(), get(), get(), get()) }
 }
 
 private var koinStarted = false

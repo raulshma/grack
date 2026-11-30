@@ -149,6 +149,8 @@ class SettingsPreferencesRecoveryTest {
                             repository = repository,
                             controller = activeController,
                             notificationGate = NotificationGate(context),
+                            canAuthenticate = { false },
+                            authenticate = { _, _ -> false },
                         ) as T
                 },
             )[SettingsViewModel::class.java]

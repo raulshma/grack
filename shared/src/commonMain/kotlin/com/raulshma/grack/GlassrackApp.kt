@@ -363,6 +363,8 @@ fun GlassrackApp(
     var pendingAddNode by remember { mutableStateOf(false) }
     var pendingTermServerId by remember { mutableStateOf<String?>(null) }
     var pendingTermCmd by remember { mutableStateOf<String?>(null) }
+    // Node action launcher -> Updates sheet focus. Memory-only: no execution intent is saved.
+    var pendingUpdatesFocusServerId by remember { mutableStateOf<String?>(null) }
     // Destructive widget tap (Phase 8): one typed staged intent, resolved by the node-detail dialog.
     var stagedWidgetAction by remember { mutableStateOf<WidgetPendingContainerAction?>(null) }
 
@@ -665,6 +667,16 @@ fun GlassrackApp(
                                         onConsumePendingWidgetAction = {
                                             stagedWidgetAction = null
                                         },
+                                        pendingUpdatesFocusServerId = pendingUpdatesFocusServerId,
+                                        onConsumeUpdatesFocus = { pendingUpdatesFocusServerId = null },
+                                        onOpenNodeFiles = { id -> backStack.navigateTo(GlassrackRoute.Files(selectedServerId = id)) },
+                                        onOpenNodeUpdates = { id ->
+                                            pendingUpdatesFocusServerId = id
+                                            backStack.navigateTo(GlassrackRoute.Overview)
+                                        },
+                                        onOpenNodeAudit = { name ->
+                                            backStack.navigateTo(GlassrackRoute.Audit(searchQuery = name))
+                                        },
                                         scheduleHealth = scheduleHealth,
                                         onResumeSchedule = onResumeSchedule,
                                         onClearTerminalHistory = onClearTerminalHistory,
@@ -755,6 +767,16 @@ fun GlassrackApp(
                                     pendingWidgetAction = stagedWidgetAction,
                                     onConsumePendingWidgetAction = {
                                         stagedWidgetAction = null
+                                    },
+                                    pendingUpdatesFocusServerId = pendingUpdatesFocusServerId,
+                                    onConsumeUpdatesFocus = { pendingUpdatesFocusServerId = null },
+                                    onOpenNodeFiles = { id -> backStack.navigateTo(GlassrackRoute.Files(selectedServerId = id)) },
+                                    onOpenNodeUpdates = { id ->
+                                        pendingUpdatesFocusServerId = id
+                                        backStack.navigateTo(GlassrackRoute.Overview)
+                                    },
+                                    onOpenNodeAudit = { name ->
+                                        backStack.navigateTo(GlassrackRoute.Audit(searchQuery = name))
                                     },
                                     scheduleHealth = scheduleHealth,
                                     onResumeSchedule = onResumeSchedule,
@@ -878,6 +900,9 @@ private fun RestorableServersScreen(
     selectedServerId: String?,
     onSelectServer: (String?) -> Unit,
     onOpenTerminal: (String, String?) -> Unit,
+    onOpenFiles: (String) -> Unit,
+    onOpenUpdates: (String) -> Unit,
+    onOpenAudit: (String) -> Unit,
     initialOpenAddSheet: Boolean,
     onConsumedOpenAddSheet: () -> Unit,
     pendingWidgetContainerAction: WidgetPendingContainerAction?,
@@ -918,6 +943,9 @@ private fun RestorableServersScreen(
         selectedServerId = selectedServerId,
         onSelectServer = onSelectServer,
         onOpenTerminal = onOpenTerminal,
+        onOpenFiles = onOpenFiles,
+        onOpenUpdates = onOpenUpdates,
+        onOpenAudit = onOpenAudit,
         initialOpenAddSheet = initialOpenAddSheet,
         onConsumedOpenAddSheet = onConsumedOpenAddSheet,
         pendingWidgetContainerAction = pendingWidgetContainerAction,
@@ -939,6 +967,8 @@ private fun RestorableOverviewScreen(
     onAddNode: () -> Unit,
     onOpenAudit: (String) -> Unit,
     onOpenDrawer: () -> Unit,
+    focusUpdatesServerId: String? = null,
+    onConsumeUpdatesFocus: () -> Unit = {},
 ) {
     val viewModel: OverviewViewModel = koinViewModel()
     val state by viewModel.uiState.collectAsState()
@@ -968,6 +998,8 @@ private fun RestorableOverviewScreen(
         onAddNode = onAddNode,
         onOpenAudit = onOpenAudit,
         onOpenDrawer = onOpenDrawer,
+        focusUpdatesServerId = focusUpdatesServerId,
+        onConsumeUpdatesFocus = onConsumeUpdatesFocus,
         viewModel = viewModel,
     )
 }
@@ -1209,6 +1241,11 @@ private fun GlassrackNavDisplay(
     onConsumedOpenAddSheet: () -> Unit,
     pendingWidgetAction: WidgetPendingContainerAction?,
     onConsumePendingWidgetAction: () -> Unit,
+    pendingUpdatesFocusServerId: String?,
+    onConsumeUpdatesFocus: () -> Unit,
+    onOpenNodeFiles: (String) -> Unit,
+    onOpenNodeUpdates: (String) -> Unit,
+    onOpenNodeAudit: (String) -> Unit,
     scheduleHealth: Map<String, SnippetScheduleHealth>,
     onResumeSchedule: (String) -> Unit,
     onClearTerminalHistory: (() -> Unit)?,
@@ -1252,6 +1289,8 @@ private fun GlassrackNavDisplay(
                     onAddNode = onAddNode,
                     onOpenAudit = { query -> backStack.navigateTo(GlassrackRoute.Audit(searchQuery = query)) },
                     onOpenDrawer = onOpenDrawer,
+                    focusUpdatesServerId = pendingUpdatesFocusServerId,
+                    onConsumeUpdatesFocus = onConsumeUpdatesFocus,
                 )
             }
             entry<GlassrackRoute.Servers> { route ->
@@ -1265,6 +1304,9 @@ private fun GlassrackNavDisplay(
                         selectedServerId = route.selectedServerId,
                         onSelectServer = backStack::selectServer,
                         onOpenTerminal = onOpenTerminal,
+                        onOpenFiles = onOpenNodeFiles,
+                        onOpenUpdates = onOpenNodeUpdates,
+                        onOpenAudit = onOpenNodeAudit,
                         initialOpenAddSheet = pendingAddNode,
                         onConsumedOpenAddSheet = onConsumedOpenAddSheet,
                         pendingWidgetContainerAction = pendingWidgetAction,

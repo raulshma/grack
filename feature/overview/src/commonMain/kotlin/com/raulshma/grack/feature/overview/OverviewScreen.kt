@@ -79,6 +79,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -155,6 +156,9 @@ fun OverviewScreen(
     onAddNode: () -> Unit = {},
     onOpenAudit: (String) -> Unit = {},
     onOpenDrawer: () -> Unit = {},
+    /** Memory-only intent from a node's action launcher; never saved into navigation state. */
+    focusUpdatesServerId: String? = null,
+    onConsumeUpdatesFocus: () -> Unit = {},
     modifier: Modifier = Modifier,
     viewModel: OverviewViewModel = koinViewModel(),
 ) {
@@ -164,6 +168,12 @@ fun OverviewScreen(
     val updatesState by updatesViewModel.uiState.collectAsState()
     DisposableEffect(updatesViewModel) {
         onDispose { updatesViewModel.cancelPendingActions() }
+    }
+    LaunchedEffect(focusUpdatesServerId) {
+        if (!focusUpdatesServerId.isNullOrBlank()) {
+            updatesViewModel.setShowSheet(true, focusUpdatesServerId)
+            onConsumeUpdatesFocus()
+        }
     }
     val gridState = rememberLazyGridState()
     val hasHeroCard by rememberUpdatedState(state.servers.isNotEmpty())
@@ -354,7 +364,7 @@ fun OverviewScreen(
                 FilledTonalIconButton(
                     onClick = { viewModel.deleteDashboard(state.selectedDashboardId) },
                     enabled = state.dashboards.size > 1,
-                    modifier = Modifier.size(36.dp),
+                    modifier = Modifier.size(48.dp),
                     colors = IconButtonDefaults.filledTonalIconButtonColors(
                         containerColor = MaterialTheme.colorScheme.errorContainer,
                         contentColor = MaterialTheme.colorScheme.onErrorContainer,
@@ -496,6 +506,7 @@ fun OverviewScreen(
                                         DashboardTileCard(
                                             tile = tile,
                                             servers = state.servers,
+                                            nodeFreshness = state.nodeFreshness,
                                             pinnedContainers = state.pinnedContainerStates,
                                             refreshingPinnedServerIds = state.refreshingPinnedServerIds,
                                             alerts = state.alerts,
@@ -630,6 +641,7 @@ fun OverviewScreen(
         UpdatesSheet(
             state = updatesState,
             onDismiss = { updatesViewModel.setShowSheet(false) },
+            onShowAllNodes = updatesViewModel::clearUpdatesFocus,
             onScanNow = updatesViewModel::scanNow,
             onRetryScan = updatesViewModel::retryScan,
             onViewAudit = { server ->
@@ -924,6 +936,7 @@ private fun ClusterHeroCard(
 private fun DashboardTileCard(
     tile: DashboardTile,
     servers: Map<String, ServerRuntimeState>,
+    nodeFreshness: Map<String, com.raulshma.grack.core.ssh.NodeFreshnessState>,
     pinnedContainers: Map<String, PinnedContainerSnapshot>,
     refreshingPinnedServerIds: Set<String>,
     alerts: List<AppAlert>,
@@ -941,7 +954,14 @@ private fun DashboardTileCard(
     val runtime = tile.serverId?.let { servers[it] }
     val metric = runtime?.latestMetric
     val nowEpochMs = currentTimeEpochMs()
-    val freshnessLabel = telemetryStatusLabel(runtime, nowEpochMs)
+    val sharedFreshness = tile.serverId?.let { nodeFreshness[it] }
+    val freshnessLabel = if (sharedFreshness != null) {
+        val base = sharedFreshness.label(nowEpochMs)
+        val sample = sharedFreshness.lastSampleEpochMs?.let { Formatters.formatTimestamp(it) }
+        if (sample != null) "$base · Last sample: $sample" else base
+    } else {
+        telemetryStatusLabel(runtime, nowEpochMs)
+    }
 
     val isRpiFault = tile.tileType == TileType.RPI_HEALTH &&
         (metric?.rpiStats?.underVoltageDetected == true || metric?.rpiStats?.currentlyThrottled == true)
@@ -1162,7 +1182,7 @@ private fun DashboardTileCard(
                             }
                             FilledTonalIconButton(
                                 onClick = { onOpenTerminal(runtime.server.id) },
-                                modifier = Modifier.size(34.dp),
+                                modifier = Modifier.size(48.dp),
                             ) {
                                 Icon(Icons.Rounded.Terminal, contentDescription = "SSH", modifier = Modifier.size(17.dp))
                             }
@@ -1366,7 +1386,7 @@ private fun DashboardTileCard(
                                     FilledTonalIconButton(
                                         enabled = !refreshing && runtime != null,
                                         onClick = { runtime?.let { onRetryPinned(it.server.id) } },
-                                        modifier = Modifier.size(36.dp),
+                                        modifier = Modifier.size(48.dp),
                                     ) {
                                         if (refreshing) {
                                             LoadingIndicator(modifier = Modifier.size(18.dp))
@@ -1387,7 +1407,7 @@ private fun DashboardTileCard(
                                             if (running) ContainerAction.STOP else ContainerAction.START,
                                         )
                                     },
-                                    modifier = Modifier.size(36.dp),
+                                    modifier = Modifier.size(48.dp),
                                 ) {
                                     Icon(
                                         imageVector = if (running) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
@@ -1397,7 +1417,7 @@ private fun DashboardTileCard(
                                 }
                                 FilledTonalIconButton(
                                     onClick = { onContainerAction(runtime.server, ctrName, ContainerAction.RESTART) },
-                                    modifier = Modifier.size(36.dp),
+                                    modifier = Modifier.size(48.dp),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Refresh,

@@ -3,6 +3,7 @@ package com.raulshma.grack.feature.files
 import com.raulshma.grack.core.model.RemoteFileEntry
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -96,5 +97,77 @@ class FileTransferPolicyTest {
         assertEquals("/srv/app.iso", remotePathForUpload("/srv", "app.iso"))
         assertEquals("/srv/app.iso", remotePathForUpload("/srv/", "app.iso"))
         assertEquals("/srv/nested/app.iso", remotePathForUpload("/srv/nested", "app.iso"))
+    }
+
+    // --- Destination conflict preflight ---------------------------------------------------------
+
+    @Test
+    fun noCollisionsNeedNoOverwriteConsent() {
+        val targets = listOf(TransferTarget("/backup/new.bin"), TransferTarget("/backup/other.bin"))
+
+        val decisions = planTransferTargets(targets, existingTargetPaths = emptySet())
+
+        assertEquals(listOf(TransferDisposition.NEW, TransferDisposition.NEW), decisions.map { it.disposition })
+        assertTrue(decisions.all { it.willTransfer })
+        assertTrue(collisionConsentIsValid(targets, emptySet(), emptySet()))
+    }
+
+    @Test
+    fun mixedBatchSkipsExistingTargetsAndStillProcessesNewFilesByDefault() {
+        val targets = listOf(
+            TransferTarget("/backup/existing.bin"),
+            TransferTarget("/backup/new.bin"),
+        )
+
+        val decisions = planTransferTargets(targets, setOf("/backup/existing.bin"))
+
+        assertEquals(TransferDisposition.SKIP, decisions[0].disposition)
+        assertEquals(TransferDisposition.NEW, decisions[1].disposition)
+        assertFalse(decisions[0].willTransfer)
+        assertTrue(decisions[1].willTransfer)
+    }
+
+    @Test
+    fun explicitConsentNamesOnlyAffectedCollisionTargets() {
+        val targets = listOf(
+            TransferTarget("/backup/existing.bin"),
+            TransferTarget("/backup/new.bin"),
+        )
+        val existing = setOf("/backup/existing.bin")
+        val consent = setOf("/backup/existing.bin")
+
+        val decisions = planTransferTargets(targets, existing, consent)
+
+        assertEquals(TransferDisposition.COLLISION, decisions[0].disposition)
+        assertEquals(TransferDisposition.NEW, decisions[1].disposition)
+        assertTrue(decisions.all { it.willTransfer })
+        assertTrue(collisionConsentIsValid(targets, existing, consent))
+        assertFalse(collisionConsentIsValid(targets, existing, emptySet()))
+        assertFalse(collisionConsentIsValid(targets, existing, consent + "/backup/new.bin"))
+    }
+
+    @Test
+    fun partialConsentCannotOverwriteAnUnnamedCollision() {
+        val targets = listOf(TransferTarget("/backup/one.bin"), TransferTarget("/backup/two.bin"))
+        val existing = setOf("/backup/one.bin", "/backup/two.bin")
+
+        val decisions = planTransferTargets(targets, existing, setOf("/backup/one.bin"))
+
+        assertEquals(TransferDisposition.COLLISION, decisions[0].disposition)
+        assertEquals(TransferDisposition.SKIP, decisions[1].disposition)
+        assertFalse(collisionConsentIsValid(targets, existing, setOf("/backup/one.bin")))
+    }
+
+    @Test
+    fun duplicateDestinationNamesWithinOneBatchAreCollisionsToo() {
+        val targets = listOf(
+            TransferTarget("/backup/same.bin", sourcePath = "/a/same.bin"),
+            TransferTarget("/backup/same.bin", sourcePath = "/b/same.bin"),
+        )
+
+        val decisions = planTransferTargets(targets, emptySet())
+
+        assertEquals(TransferDisposition.NEW, decisions[0].disposition)
+        assertEquals(TransferDisposition.SKIP, decisions[1].disposition)
     }
 }

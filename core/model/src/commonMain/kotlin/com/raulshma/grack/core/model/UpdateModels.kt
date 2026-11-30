@@ -128,6 +128,27 @@ data class ContainerUpdateEntry(
  * `servers.updateReportJson` (schema v2 column) so the Overview card renders counts without
  * scanning again.
  */
+/** Lifecycle of one post-apply maintenance window; persisted inside the update report. */
+@Serializable
+enum class MaintenanceState {
+    AWAITING_REBOOT,
+    NODE_RETURNED,
+    HEALTH_VERIFIED,
+    RESCAN_COMPLETE,
+    MANUAL_RECOVERY,
+    DISMISSED,
+}
+
+@Serializable
+data class MaintenanceReceipt(
+    val requestedAtEpochMs: Long,
+    val state: MaintenanceState,
+    val rebootEvidenceAtEpochMs: Long? = null,
+    val rescanAtEpochMs: Long? = null,
+    val auditId: String? = null,
+    val failure: String? = null,
+)
+
 @Serializable
 data class NodeUpdateReport(
     val scannedAtEpochMs: Long,
@@ -142,6 +163,8 @@ data class NodeUpdateReport(
      * the previous scan's verdicts.
      */
     val containerScanDetail: String = "",
+    /** Durable post-update recovery state; absent for nodes without a pending maintenance. */
+    val maintenance: MaintenanceReceipt? = null,
 ) {
     val osUpdateCount: Int get() = os?.packages?.size ?: 0
     val containerUpdateCount: Int get() = containers.count { it.status == ContainerUpdateStatus.UPDATE_AVAILABLE }

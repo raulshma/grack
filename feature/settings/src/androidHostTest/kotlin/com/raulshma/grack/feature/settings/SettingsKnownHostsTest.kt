@@ -177,6 +177,8 @@ class SettingsKnownHostsTest {
                         repository = repository,
                         controller = controller,
                         notificationGate = NotificationGate(context),
+                        canAuthenticate = { false },
+                        authenticate = { _, _ -> false },
                     ) as T
             },
         )[SettingsViewModel::class.java]

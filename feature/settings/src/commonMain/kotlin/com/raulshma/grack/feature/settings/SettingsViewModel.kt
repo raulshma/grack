@@ -27,9 +27,17 @@ import com.raulshma.grack.core.model.selectingThemeVariant
 import com.raulshma.grack.core.model.parseScheduleSpec
 import com.raulshma.grack.core.model.snippetTargetServers
 import com.raulshma.grack.core.model.validateSnippetSchedule
+import com.raulshma.grack.core.security.BiometricGate
 import com.raulshma.grack.core.security.NotificationGate
 import com.raulshma.grack.core.security.SshKeyGenerator
 import com.raulshma.grack.core.ssh.HomelabController
+import com.raulshma.grack.core.ssh.OperationReceipt
+import com.raulshma.grack.core.ssh.extractRunbookVariables
+import com.raulshma.grack.core.ssh.missingRunbookVariables
+import com.raulshma.grack.core.ssh.substituteRunbookVariables
+import com.raulshma.grack.feature.actiongate.ActionGate
+import com.raulshma.grack.feature.actiongate.GateEffect
+import com.raulshma.grack.feature.actiongate.PendingActionConfirmation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -38,10 +46,17 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlin.random.Random
+
+/** Bounded fan-out: a large cluster never opens one concurrent shell per node at once. */
+const val RUNBOOK_MAX_CONCURRENCY: Int = 3
 
 data class SettingsUiState(
     val preferences: UserPreferences = UserPreferences(),
@@ -55,6 +70,7 @@ data class SettingsUiState(
     val pendingBroadcastSnippet: Snippet? = null,
     val backupPreview: BackupRestorePreview? = null,
     val backupBusy: Boolean = false,
+    val runbookExecution: RunbookExecutionState = RunbookExecutionState(),
 )
 
 /** Shared by the editor and ViewModel; invalid text never falls back to a default threshold. */
@@ -79,15 +95,69 @@ internal fun alertThresholdHint(metric: AlertMetric): String = when (metric) {
     AlertMetric.SERVER_OFFLINE -> "1–100; the current engine alerts after 3 failed polls"
 }
 
-class SettingsViewModel(
+class SettingsViewModel private constructor(
     private val repository: GlassrackRepository,
     private val controller: HomelabController,
     private val notificationGate: NotificationGate,
+    private val biometrics: ActionGate.BiometricAdapter,
 ) : ViewModel() {
+
+    constructor(
+        repository: GlassrackRepository,
+        controller: HomelabController,
+        notificationGate: NotificationGate,
+        biometricGate: BiometricGate,
+    ) : this(repository, controller, notificationGate, object : ActionGate.BiometricAdapter {
+        override fun canAuthenticate(): Boolean = biometricGate.canAuthenticate()
+        override suspend fun authenticate(title: String, subtitle: String): Boolean =
+            biometricGate.authenticate(title, subtitle)
+    })
+
+    internal constructor(
+        repository: GlassrackRepository,
+        controller: HomelabController,
+        notificationGate: NotificationGate,
+        canAuthenticate: () -> Boolean,
+        authenticate: suspend (String, String) -> Boolean,
+    ) : this(repository, controller, notificationGate, object : ActionGate.BiometricAdapter {
+        override fun canAuthenticate(): Boolean = canAuthenticate()
+        override suspend fun authenticate(title: String, subtitle: String): Boolean = authenticate(title, subtitle)
+    })
 
     private val _message = MutableStateFlow<String?>(null)
     private val _notificationsEnabled = MutableStateFlow(notificationGate.areNotificationsEnabled())
     private val _pendingBroadcastSnippet = MutableStateFlow<Snippet?>(null)
+    private val _runbookExecution = MutableStateFlow(RunbookExecutionState())
+    val runbookExecution: StateFlow<RunbookExecutionState> = _runbookExecution.asStateFlow()
+
+    /**
+     * The canonical gate: Safe Read-Only, biometric and hold-to-confirm decisions all come
+     * from one place; a refusal writes exactly one honest BLOCKED audit per target.
+     */
+    private val runbookGate = ActionGate(
+        scope = viewModelScope,
+        preferences = { uiState.value.preferences },
+        biometrics = biometrics,
+        onEffect = { effect -> applyRunbookGateEffect(effect) },
+        recordRefusal = { request, reason ->
+            controller.recordBlockedAction(
+                server = request.server,
+                category = request.category,
+                actionTitle = request.actionTitle,
+                command = request.command,
+                reason = reason,
+                triggerSource = com.raulshma.grack.core.model.TriggerSource.UI,
+            )
+            _runbookExecution.update { state ->
+                state.copy(rows = state.rows.map {
+                    if (it.status == RunbookRowStatus.QUEUED) it.copy(
+                        status = RunbookRowStatus.BLOCKED,
+                        error = reason,
+                    ) else it
+                })
+            }
+        },
+    )
     private var restorePlan: BackupRestorePlan? = null
     private val _backupPreview = MutableStateFlow<BackupRestorePreview?>(null)
     private val _backupBusy = MutableStateFlow(false)
@@ -105,6 +175,7 @@ class SettingsViewModel(
         _pendingBroadcastSnippet,
         _backupPreview,
         _backupBusy,
+        _runbookExecution,
     ) { arr ->
         @Suppress("UNCHECKED_CAST")
         SettingsUiState(
@@ -119,6 +190,7 @@ class SettingsViewModel(
             pendingBroadcastSnippet = arr[8] as Snippet?,
             backupPreview = arr[9] as BackupRestorePreview?,
             backupBusy = arr[10] as Boolean,
+            runbookExecution = arr[11] as RunbookExecutionState,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SettingsUiState())
 
@@ -327,6 +399,192 @@ class SettingsViewModel(
                 _message.value = "Broadcast '${snippet.name}' failed: ${err.message ?: "unknown error"}"
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Runbook execution center: immutable preview, audited fan-out, honest receipts.
+    // ------------------------------------------------------------------
+
+    /** Snapshot the fully resolved command and target list before any node is dispatched. */
+    fun prepareRunbookExecution(snippet: Snippet, values: Map<String, String> = emptyMap()) {
+        if (_runbookExecution.value.isRunning) return
+        val resolved = substituteRunbookVariables(snippet.commandTemplate, values)
+        val targets = snippetTargetServers(uiState.value.servers, snippet.targetTags)
+        val preview = RunbookExecutionPreview(
+            runbookId = snippet.id,
+            runbookName = snippet.name,
+            resolvedCommand = resolved,
+            variables = extractRunbookVariables(snippet.commandTemplate),
+            missingVariables = missingRunbookVariables(snippet.commandTemplate, values),
+            targetIds = targets.map { it.id },
+            targetNames = targets.map { it.name },
+            createdAtEpochMs = currentTimeEpochMs(),
+        )
+        _runbookExecution.value = RunbookExecutionState(
+            preview = preview,
+            rows = targets.map {
+                RunbookNodeRow(serverId = it.id, serverName = it.name, status = RunbookRowStatus.QUEUED)
+            },
+        )
+    }
+
+    /** Request execution through the one gate; Safe Mode, biometrics and dialogs are honoured. */
+    fun requestRunbookExecution() {
+        val state = _runbookExecution.value
+        val preview = state.preview ?: return
+        if (!preview.canExecute || state.isRunning) return
+        val anchor = uiState.value.servers.firstOrNull { it.id == preview.targetIds.first() } ?: return
+        runbookGate.submit(
+            PendingActionConfirmation(
+                server = anchor,
+                category = AuditCategory.SSH,
+                actionTitle = "Runbook: ${preview.runbookName}",
+                command = preview.resolvedCommand,
+                dialogTitle = "Run ${preview.runbookName}?",
+                dialogDescription = "Targets: ${preview.targetNames.joinToString(", ")}\n" +
+                    "Command: ${preview.resolvedCommand}",
+                execute = { executeRunbook() },
+            ),
+            destructive = false,
+        )
+    }
+
+    private fun applyRunbookGateEffect(effect: GateEffect) {
+        when (effect) {
+            is GateEffect.Stage -> _runbookExecution.update { it.copy(pendingConfirmation = true) }
+            is GateEffect.Execute -> {
+                _runbookExecution.update { it.copy(pendingConfirmation = false, isAuthenticating = false) }
+                runbookJob = viewModelScope.launch { effect.request.execute() }
+            }
+            is GateEffect.Blocked -> _runbookExecution.update {
+                it.copy(pendingConfirmation = false, isAuthenticating = false)
+            }
+            is GateEffect.Cancelled -> _runbookExecution.update {
+                it.copy(pendingConfirmation = false, isAuthenticating = false)
+            }
+            is GateEffect.Authenticating -> _runbookExecution.update {
+                it.copy(isAuthenticating = effect.active)
+            }
+        }
+    }
+
+    fun confirmRunbookExecution() = runbookGate.confirm()
+    fun cancelRunbookGate() = runbookGate.cancel()
+
+    private var runbookJob: Job? = null
+
+    private suspend fun executeRunbook(retryFailuresOnly: Boolean = false) {
+        val snapshot = _runbookExecution.value.preview ?: return
+        val allTargets = uiState.value.servers.filter { it.id in snapshot.targetIds }
+        val targets = if (retryFailuresOnly) {
+            val retryIds = _runbookExecution.value.rows
+                .filter { it.status in setOf(RunbookRowStatus.FAILED, RunbookRowStatus.CANCELLED, RunbookRowStatus.BLOCKED) }
+                .map { it.serverId }.toSet()
+            allTargets.filter { it.id in retryIds }
+        } else allTargets
+        if (targets.isEmpty()) return
+
+        _runbookExecution.update { state ->
+            state.copy(
+                isRunning = true,
+                rows = state.rows.map { row ->
+                    if (row.status == RunbookRowStatus.SUCCESS || !retryFailuresOnly) {
+                        if (row.serverId in targets.map { it.id }) {
+                            row.copy(status = RunbookRowStatus.QUEUED, error = null, output = "", auditId = null)
+                        } else row
+                    } else row
+                },
+            )
+        }
+        val permits = Semaphore(RUNBOOK_MAX_CONCURRENCY)
+        val job = coroutineScope {
+            targets.map { server ->
+                async {
+                    permits.withPermit {
+                        val started = currentTimeEpochMs()
+                        _runbookExecution.update { state ->
+                            state.copy(rows = state.rows.map {
+                                if (it.serverId == server.id) it.copy(
+                                    status = RunbookRowStatus.RUNNING,
+                                    error = null,
+                                    durationMs = 0L,
+                                ) else it
+                            })
+                        }
+                        val outcome: RunbookNodeRow = try {
+                            val receipt: OperationReceipt = controller.executeAuditedOperation(
+                                server = server,
+                                category = AuditCategory.SSH,
+                                actionTitle = "Runbook: ${snapshot.runbookName}",
+                                command = snapshot.resolvedCommand,
+                                streaming = true,
+                                onStreamChunk = { chunk ->
+                                    _runbookExecution.update { state ->
+                                        state.copy(rows = state.rows.map {
+                                            if (it.serverId == server.id) it.copy(output = (it.output + chunk).takeLast(4000)) else it
+                                        })
+                                    }
+                                },
+                            )
+                            val ok = receipt.outcome == com.raulshma.grack.core.model.AuditOutcome.SUCCESS
+                            RunbookNodeRow(
+                                serverId = server.id,
+                                serverName = server.name,
+                                status = if (ok) RunbookRowStatus.SUCCESS else RunbookRowStatus.FAILED,
+                                output = receipt.exec.stdout.takeLast(4000),
+                                error = receipt.exec.stderr.takeIf { it.isNotBlank() },
+                                auditId = receipt.auditId,
+                                durationMs = currentTimeEpochMs() - started,
+                            )
+                        } catch (cancelled: CancellationException) {
+                            RunbookNodeRow(
+                                serverId = server.id,
+                                serverName = server.name,
+                                status = RunbookRowStatus.CANCELLED,
+                                error = "Cancelled before completion",
+                                durationMs = currentTimeEpochMs() - started,
+                            )
+                        } catch (err: Exception) {
+                            RunbookNodeRow(
+                                serverId = server.id,
+                                serverName = server.name,
+                                status = RunbookRowStatus.FAILED,
+                                error = err.message ?: "Execution failed",
+                                durationMs = currentTimeEpochMs() - started,
+                            )
+                        }
+                        _runbookExecution.update { state ->
+                            state.copy(rows = state.rows.map { if (it.serverId == server.id) outcome else it })
+                        }
+                    }
+                }
+            }
+        }
+        _runbookExecution.update { it.copy(isRunning = false) }
+    }
+
+    fun cancelRemainingRunbookNodes() {
+        runbookJob?.cancel()
+        _runbookExecution.update { state ->
+            state.copy(
+                rows = state.rows.map { row ->
+                    when (row.status) {
+                        RunbookRowStatus.QUEUED -> row.copy(status = RunbookRowStatus.CANCELLED, error = "Cancelled before dispatch")
+                        else -> row
+                    }
+                },
+            )
+        }
+    }
+
+    fun retryFailedRunbookNodes() {
+        if (_runbookExecution.value.isRunning) return
+        runbookJob = viewModelScope.launch { executeRunbook(retryFailuresOnly = true) }
+    }
+
+    fun dismissRunbookExecution() {
+        runbookJob?.cancel()
+        _runbookExecution.value = RunbookExecutionState()
     }
 
     fun deleteSnippet(id: String) {

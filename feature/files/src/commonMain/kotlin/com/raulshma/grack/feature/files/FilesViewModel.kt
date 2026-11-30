@@ -4,11 +4,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.raulshma.grack.core.database.GlassrackRepository
 import com.raulshma.grack.core.model.AuditCategory
+import com.raulshma.grack.core.model.AuditOutcome
 import com.raulshma.grack.core.model.RemoteFileEntry
 import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.model.UserPreferences
+import com.raulshma.grack.core.model.currentTimeEpochMs
 import com.raulshma.grack.core.security.BiometricGate
 import com.raulshma.grack.core.security.SecureVault
+import com.raulshma.grack.core.ssh.FileTransferAuditReceipt
 import com.raulshma.grack.core.ssh.FileTransferProgress
 import com.raulshma.grack.core.ssh.HomelabController
 import com.raulshma.grack.core.ssh.TextFileGuard
@@ -99,7 +102,59 @@ data class PendingTransferConfirmation(
     val remotePath: String,
     val localName: String,
     val totalBytes: Long,
-)
+    val targets: List<TransferTargetDecision> = emptyList(),
+    val targetServerId: String? = null,
+    val requiresSizeConfirmation: Boolean = requiresTransferConfirmation(totalBytes),
+) {
+    /** Initial preflight has no consent yet, so occupied destinations are still SKIP. */
+    val collisionTargetPaths: Set<String>
+        get() = targets.filter { it.disposition != TransferDisposition.NEW }
+            .map { it.target.targetPath }.toSet()
+}
+
+enum class FileTransferOutcome { SUCCESS, FAILED, CANCELLED, TIMEOUT, BLOCKED, SKIPPED }
+
+/** Session-local retry data. Downloads deliberately omit a destination: retry reopens SAF. */
+sealed interface FileTransferRetryPayload {
+    data class Download(val serverId: String, val entry: RemoteFileEntry) : FileTransferRetryPayload
+    data class Upload(
+        val serverId: String,
+        val source: PlatformFile,
+        val destinationDirectory: String,
+        val localName: String?,
+        val totalBytes: Long?,
+    ) : FileTransferRetryPayload
+    data class NodeCopy(
+        val sourceServerId: String,
+        val targetServerId: String,
+        val sourcePath: String,
+        val targetDirectory: String,
+        val targetPath: String,
+        val localName: String,
+        val sizeBytes: Long,
+    ) : FileTransferRetryPayload
+}
+
+/** One terminal per-file attempt, retained independently of the selected node. */
+data class FileTransferReceipt(
+    val id: String,
+    val direction: FileTransferDirection,
+    val serverId: String,
+    val serverName: String,
+    val remotePath: String,
+    val localFileName: String,
+    val outcome: FileTransferOutcome,
+    val error: String?,
+    val durationMs: Long,
+    val completedAtEpochMs: Long,
+    val auditId: String? = null,
+    val targetServerId: String? = null,
+    val targetServerName: String? = null,
+    val targetPath: String? = null,
+    val retry: FileTransferRetryPayload? = null,
+) {
+    val retryable: Boolean get() = outcome != FileTransferOutcome.SUCCESS && retry != null
+}
 
 /** Files above 100 MB need an explicit confirmation dialog before a transfer starts. */
 const val LARGE_TRANSFER_CONFIRM_BYTES: Long = 100L * 1024 * 1024
@@ -174,6 +229,9 @@ class FilesViewModel(
     private val _fileStates = MutableStateFlow<Map<String, FilesState>>(emptyMap())
     val fileStates: StateFlow<Map<String, FilesState>> = _fileStates.asStateFlow()
 
+    private val _transferReceipts = MutableStateFlow<List<FileTransferReceipt>>(emptyList())
+    val transferReceipts: StateFlow<List<FileTransferReceipt>> = _transferReceipts.asStateFlow()
+
     fun filesState(serverId: String): FilesState =
         _fileStates.value[serverId] ?: FilesState(serverId = serverId)
 
@@ -207,12 +265,27 @@ class FilesViewModel(
     /** Live transfer jobs by transfer id; the server id prevents cross-node cancellation. */
     private val transferJobs = mutableMapOf<String, Pair<String, Job>>()
 
-    private data class PendingDownloadPick(val server: Server, val destination: PlatformFile)
-    private data class PendingUploadPick(val server: Server, val source: PlatformFile)
+    private data class PendingDownloadPick(
+        val server: Server,
+        val entry: RemoteFileEntry,
+        val destination: PlatformFile,
+    )
+    private data class PendingUploadPick(
+        val server: Server,
+        val source: PlatformFile,
+        val destinationDirectory: String,
+    )
+    private data class PendingNodeCopyPick(
+        val source: Server,
+        val target: Server,
+        val targetDirectory: String,
+        val targets: List<TransferTarget>,
+    )
 
-    /** Stashed picks waiting on the large-transfer confirmation dialog, keyed by server. */
+    /** Stashed picks waiting on the size/collision confirmation dialog, keyed by server. */
     private val pendingDownloads = mutableMapOf<String, PendingDownloadPick>()
     private val pendingUploads = mutableMapOf<String, PendingUploadPick>()
+    private val pendingNodeCopies = mutableMapOf<String, PendingNodeCopyPick>()
     private var nextTransferSeq = 0
 
     init {
@@ -422,7 +495,7 @@ class FilesViewModel(
     /** Streams [entry] into the FileKit-saver destination [destination]. */
     fun prepareFileDownload(server: Server, entry: RemoteFileEntry, destination: PlatformFile) {
         if (requiresTransferConfirmation(entry.sizeBytes)) {
-            pendingDownloads[server.id] = PendingDownloadPick(server, destination)
+            pendingDownloads[server.id] = PendingDownloadPick(server, entry, destination)
             updateFiles(server.id) {
                 it.copy(
                     pendingTransferConfirmation = PendingTransferConfirmation(
@@ -435,51 +508,146 @@ class FilesViewModel(
                 )
             }
         } else {
-            startFileDownload(server, entry.fullPath, destination, entry.name, entry.sizeBytes)
+            startFileDownload(server, entry, destination)
         }
     }
 
-    /** Streams the FileKit-picker file [source] into the currently browsed remote directory. */
-    fun prepareFileUpload(server: Server, source: PlatformFile) {
+    /** Streams the FileKit-picker file [source] into the captured remote directory. */
+    fun prepareFileUpload(
+        server: Server,
+        source: PlatformFile,
+        destinationDirectory: String = filesState(server.id).currentPath,
+    ) {
         val streams = transferStreams
         if (streams == null) {
             setFilesMessage(server.id, "File transfers are not supported on this platform")
             return
         }
         // Capture the directory before asynchronous FileKit metadata lookup. A later node or
-        // directory selection must not redirect this upload.
-        val remotePath = remotePathForUpload(filesState(server.id).currentPath, "")
+        // directory selection must not redirect this upload or its retry.
+        val directory = normalizeRemotePath(destinationDirectory) ?: filesState(server.id).currentPath
+        val started = currentTimeEpochMs()
         viewModelScope.launch {
+            var localName: String? = null
+            var size: Long? = null
             try {
-                val name = withContext(ioDispatcher) { streams.displayName(source) }
-                val size = withContext(ioDispatcher) { streams.sizeOf(source) }
-                val destinationPath = remotePathForUpload(remotePath, name)
-                if (requiresTransferConfirmation(size)) {
-                    pendingUploads[server.id] = PendingUploadPick(server, source)
-                    updateFiles(server.id) {
-                        it.copy(
-                            pendingTransferConfirmation = PendingTransferConfirmation(
-                                serverId = server.id,
-                                direction = FileTransferDirection.UPLOAD,
-                                remotePath = destinationPath,
-                                localName = name,
-                                totalBytes = size,
-                            ),
-                        )
-                    }
-                } else {
-                    startFileUpload(server, source, name, destinationPath, size)
-                }
+                localName = withContext(ioDispatcher) { streams.displayName(source) }
+                size = withContext(ioDispatcher) { streams.sizeOf(source) }
+                preflightFileUpload(server, source, directory, localName, size)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failed: Throwable) {
+                val name = localName ?: "Selected file"
+                val path = remotePathForUpload(directory, name)
+                retainTransferReceipt(
+                    FileTransferReceipt(
+                        id = newTransferId(),
+                        direction = FileTransferDirection.UPLOAD,
+                        serverId = server.id,
+                        serverName = server.name,
+                        remotePath = path,
+                        localFileName = name,
+                        outcome = FileTransferOutcome.FAILED,
+                        error = "Upload metadata/preflight failed: ${failed.message}",
+                        durationMs = (currentTimeEpochMs() - started).coerceAtLeast(0L),
+                        completedAtEpochMs = currentTimeEpochMs(),
+                        retry = FileTransferRetryPayload.Upload(server.id, source, directory, localName, size),
+                    ),
+                )
                 setFilesMessage(server.id, "Upload failed: ${failed.message}")
             }
         }
     }
 
-    /** "Confirm" on this node's large-transfer dialog: starts its stashed transfer. */
-    fun confirmPendingTransfer(serverId: String) {
+    private suspend fun preflightFileUpload(
+        server: Server,
+        source: PlatformFile,
+        destinationDirectory: String,
+        localName: String,
+        totalBytes: Long,
+        sizeConfirmed: Boolean = false,
+        consentedCollisionPaths: Set<String> = emptySet(),
+    ) {
+        val destinationPath = remotePathForUpload(destinationDirectory, localName)
+        val started = currentTimeEpochMs()
+        try {
+            val existing = controller.listFiles(server, parentRemotePath(destinationPath))
+                .mapTo(mutableSetOf()) { it.fullPath }
+            val target = TransferTarget(destinationPath, localName = localName, sizeBytes = totalBytes)
+            val decisions = planTransferTargets(listOf(target), existing, consentedCollisionPaths)
+            val hasCollision = decisions.any { it.disposition != TransferDisposition.NEW }
+            if (!sizeConfirmed && (hasCollision || requiresTransferConfirmation(totalBytes))) {
+                pendingUploads[server.id] = PendingUploadPick(server, source, destinationDirectory)
+                updateFiles(server.id) {
+                    it.copy(
+                        pendingTransferConfirmation = PendingTransferConfirmation(
+                            serverId = server.id,
+                            direction = FileTransferDirection.UPLOAD,
+                            remotePath = destinationPath,
+                            localName = localName,
+                            totalBytes = totalBytes,
+                            targets = decisions,
+                        ),
+                    )
+                }
+                return
+            }
+            val decision = decisions.single()
+            if (decision.willTransfer) {
+                startFileUpload(server, source, localName, destinationPath, totalBytes)
+            } else {
+                retainSkippedUpload(server, source, destinationDirectory, localName, totalBytes, destinationPath)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failed: Throwable) {
+            retainTransferReceipt(
+                FileTransferReceipt(
+                    id = newTransferId(),
+                    direction = FileTransferDirection.UPLOAD,
+                    serverId = server.id,
+                    serverName = server.name,
+                    remotePath = destinationPath,
+                    localFileName = localName,
+                    outcome = FileTransferOutcome.FAILED,
+                    error = "Upload preflight failed: ${failed.message}",
+                    durationMs = (currentTimeEpochMs() - started).coerceAtLeast(0L),
+                    completedAtEpochMs = currentTimeEpochMs(),
+                    retry = FileTransferRetryPayload.Upload(server.id, source, destinationDirectory, localName, totalBytes),
+                ),
+            )
+            setFilesMessage(server.id, "Upload preflight failed: ${failed.message}")
+        }
+    }
+
+    private fun retainSkippedUpload(
+        server: Server,
+        source: PlatformFile,
+        directory: String,
+        localName: String,
+        totalBytes: Long,
+        destinationPath: String,
+    ) {
+        retainTransferReceipt(
+            FileTransferReceipt(
+                id = newTransferId(),
+                direction = FileTransferDirection.UPLOAD,
+                serverId = server.id,
+                serverName = server.name,
+                remotePath = destinationPath,
+                localFileName = localName,
+                outcome = FileTransferOutcome.SKIPPED,
+                error = "Destination already exists; overwrite was not approved",
+                durationMs = 0L,
+                completedAtEpochMs = currentTimeEpochMs(),
+                retry = FileTransferRetryPayload.Upload(server.id, source, directory, localName, totalBytes),
+            ),
+        )
+        setFilesMessage(server.id, "Upload skipped: $destinationPath already exists")
+    }
+
+    /** Confirm this node's size/collision dialog. Consent is bound to exact target paths. */
+    fun confirmPendingTransfer(serverId: String, consentedCollisionPaths: Set<String> = emptySet()) {
         val pending = filesState(serverId).pendingTransferConfirmation ?: return
         if (pending.serverId != serverId) return
         updateFiles(serverId) { it.copy(pendingTransferConfirmation = null) }
@@ -487,36 +655,50 @@ class FilesViewModel(
             FileTransferDirection.DOWNLOAD -> {
                 val pick = pendingDownloads.remove(serverId)
                 if (pick != null) {
-                    startFileDownload(
-                        server = pick.server,
-                        remotePath = pending.remotePath,
-                        destination = pick.destination,
-                        localName = pending.localName,
-                        totalBytes = pending.totalBytes,
-                    )
+                    startFileDownload(pick.server, pick.entry, pick.destination)
                 }
             }
             FileTransferDirection.UPLOAD -> {
                 val pick = pendingUploads.remove(serverId)
                 if (pick != null) {
-                    startFileUpload(
-                        server = pick.server,
-                        source = pick.source,
-                        localName = pending.localName,
-                        remotePath = pending.remotePath,
-                        totalBytes = pending.totalBytes,
-                    )
+                    // Re-list on confirmation: a target created while the dialog was open is
+                    // never overwritten without newly named consent.
+                    viewModelScope.launch {
+                        preflightFileUpload(
+                            pick.server,
+                            pick.source,
+                            pick.destinationDirectory,
+                            pending.localName,
+                            pending.totalBytes,
+                            sizeConfirmed = true,
+                            consentedCollisionPaths = consentedCollisionPaths.intersect(pending.collisionTargetPaths),
+                        )
+                    }
                 }
             }
-            // Node copies are started directly from the destination dialog, never parked here.
-            FileTransferDirection.NODE_TO_NODE -> Unit
+            FileTransferDirection.NODE_TO_NODE -> {
+                val pick = pendingNodeCopies.remove(serverId)
+                if (pick != null) {
+                    viewModelScope.launch {
+                        preflightNodeCopy(
+                            pick.source,
+                            pick.target,
+                            pick.targetDirectory,
+                            pick.targets,
+                            sizeConfirmed = true,
+                            consentedCollisionPaths = consentedCollisionPaths.intersect(pending.collisionTargetPaths),
+                        )
+                    }
+                }
+            }
         }
     }
 
-    /** "Cancel" on the large-transfer dialog: drops this node's stashed pick. */
+    /** "Cancel" on the size/collision dialog: drops this node's stashed pick. */
     fun dismissPendingTransfer(serverId: String) {
         pendingDownloads.remove(serverId)
         pendingUploads.remove(serverId)
+        pendingNodeCopies.remove(serverId)
         updateFiles(serverId) { it.copy(pendingTransferConfirmation = null) }
     }
 
@@ -530,15 +712,16 @@ class FilesViewModel(
     }
 
     /**
-     * Copies selected files to another node as a queued sequence with one overall progress
-     * summary. Cancelling any row stops the queue; the controller audits the whole batch as
-     * one operation per file, with a single honest receipt for each copy.
+     * Copies selected files to another node as a queued sequence. Destination metadata is
+     * refreshed before dispatch; collisions default to SKIP and individual failures do not
+     * stop later files. Cancelling any row stops the queue and skips undispatched rows.
      */
     fun copyFilesToNode(
         source: Server,
         sourcePaths: List<String>,
         target: Server,
         targetDirectory: String,
+        sourceSizes: Map<String, Long> = emptyMap(),
     ) {
         if (sourcePaths.isEmpty()) return
         val directory = normalizeRemotePath(targetDirectory)
@@ -546,51 +729,285 @@ class FilesViewModel(
             setFilesMessage(source.id, "Copy needs an absolute destination directory beginning with /")
             return
         }
-        val rows = sourcePaths.map { sourcePath ->
+        val targets = sourcePaths.distinct().map { sourcePath ->
             val name = sourcePath.substringAfterLast('/')
+            TransferTarget(
+                targetPath = remotePathForUpload(directory, name),
+                sourcePath = sourcePath,
+                localName = name,
+                sizeBytes = sourceSizes[sourcePath]
+                    ?: filesState(source.id).files.firstOrNull { it.fullPath == sourcePath }?.sizeBytes
+                    ?: -1L,
+            )
+        }
+        viewModelScope.launch {
+            preflightNodeCopy(source, target, directory, targets)
+        }
+    }
+
+    private suspend fun preflightNodeCopy(
+        source: Server,
+        target: Server,
+        directory: String,
+        targets: List<TransferTarget>,
+        sizeConfirmed: Boolean = false,
+        consentedCollisionPaths: Set<String> = emptySet(),
+    ) {
+        val started = currentTimeEpochMs()
+        try {
+            val existing = controller.listFiles(target, directory).mapTo(mutableSetOf()) { it.fullPath }
+            val decisions = planTransferTargets(targets, existing, consentedCollisionPaths)
+            val hasCollision = decisions.any { it.disposition != TransferDisposition.NEW }
+            val totalBytes = targets.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+            // Preserve the existing per-file 100 MB gate; a batch of smaller files does not
+            // become a "large transfer" merely because their combined size crosses it.
+            val requiresSizeConfirmation = targets.any { requiresTransferConfirmation(it.sizeBytes) }
+            if (!sizeConfirmed && (hasCollision || requiresSizeConfirmation)) {
+                pendingNodeCopies[source.id] = PendingNodeCopyPick(source, target, directory, targets)
+                updateFiles(source.id) {
+                    it.copy(
+                        pendingTransferConfirmation = PendingTransferConfirmation(
+                            serverId = source.id,
+                            direction = FileTransferDirection.NODE_TO_NODE,
+                            remotePath = targets.first().sourcePath.orEmpty(),
+                            localName = if (targets.size == 1) targets.single().localName else "${targets.size} files",
+                            totalBytes = totalBytes,
+                            targets = decisions,
+                            targetServerId = target.id,
+                            requiresSizeConfirmation = requiresSizeConfirmation,
+                        ),
+                    )
+                }
+                return
+            }
+            startNodeCopyBatch(source, target, decisions)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failed: Throwable) {
+            targets.forEach { transferTarget ->
+                retainTransferReceipt(
+                    FileTransferReceipt(
+                        id = newTransferId(),
+                        direction = FileTransferDirection.NODE_TO_NODE,
+                        serverId = source.id,
+                        serverName = source.name,
+                        remotePath = transferTarget.sourcePath.orEmpty(),
+                        localFileName = transferTarget.localName,
+                        outcome = FileTransferOutcome.FAILED,
+                        error = "Copy preflight failed: ${failed.message}",
+                        durationMs = (currentTimeEpochMs() - started).coerceAtLeast(0L),
+                        completedAtEpochMs = currentTimeEpochMs(),
+                        targetServerId = target.id,
+                        targetServerName = target.name,
+                        targetPath = transferTarget.targetPath,
+                        retry = nodeCopyRetry(source, target, transferTarget),
+                    ),
+                )
+            }
+            setFilesMessage(source.id, "Copy preflight failed: ${failed.message}")
+        }
+    }
+
+    private fun startNodeCopyBatch(
+        source: Server,
+        target: Server,
+        decisions: List<TransferTargetDecision>,
+    ) {
+        val skipped = decisions.filterNot { it.willTransfer }
+        skipped.forEach { decision ->
+            retainTransferReceipt(
+                FileTransferReceipt(
+                    id = newTransferId(),
+                    direction = FileTransferDirection.NODE_TO_NODE,
+                    serverId = source.id,
+                    serverName = source.name,
+                    remotePath = decision.target.sourcePath.orEmpty(),
+                    localFileName = decision.target.localName,
+                    outcome = FileTransferOutcome.SKIPPED,
+                    error = "Destination already exists; overwrite was not approved",
+                    durationMs = 0L,
+                    completedAtEpochMs = currentTimeEpochMs(),
+                    targetServerId = target.id,
+                    targetServerName = target.name,
+                    targetPath = decision.target.targetPath,
+                    retry = nodeCopyRetry(source, target, decision.target),
+                ),
+            )
+        }
+        val transferDecisions = decisions.filter { it.willTransfer }
+        if (transferDecisions.isEmpty()) {
+            setFilesMessage(source.id, "Copy skipped ${skipped.size} existing target(s); nothing was dispatched")
+            return
+        }
+        val rows = transferDecisions.map { decision ->
             ActiveFileTransfer(
                 id = newTransferId(),
                 serverId = source.id,
                 direction = FileTransferDirection.NODE_TO_NODE,
-                remotePath = sourcePath,
-                localFileName = name,
-                totalBytes = -1L,
+                remotePath = decision.target.sourcePath.orEmpty(),
+                localFileName = decision.target.localName,
+                totalBytes = decision.target.sizeBytes,
                 targetServerId = target.id,
-                targetPath = remotePathForUpload(directory, name),
+                targetPath = decision.target.targetPath,
             )
         }
         rows.forEach { addActiveTransfer(source.id, it) }
 
         val job = viewModelScope.launch {
-            rows.forEach { row ->
-                val targetPath = row.targetPath ?: return@forEach
+            var succeeded = 0
+            var failureCount = 0
+            rows.forEachIndexed { index, row ->
+                val decision = transferDecisions[index]
+                val targetPath = row.targetPath ?: return@forEachIndexed
+                val started = currentTimeEpochMs()
+                var audit: FileTransferAuditReceipt? = null
                 try {
                     val bytes = controller.copyFileBetweenNodes(
                         source,
                         target,
                         row.remotePath,
                         targetPath,
-                    ) { progress -> updateTransferProgress(source.id, row.id, progress) }
+                        onProgress = { progress -> updateTransferProgress(source.id, row.id, progress) },
+                        onAudit = { audit = it },
+                    )
+                    retainTransferReceipt(
+                        FileTransferReceipt(
+                            id = row.id,
+                            direction = FileTransferDirection.NODE_TO_NODE,
+                            serverId = source.id,
+                            serverName = source.name,
+                            remotePath = row.remotePath,
+                            localFileName = row.localFileName,
+                            outcome = audit?.outcome?.toFileTransferOutcome() ?: FileTransferOutcome.SUCCESS,
+                            error = audit?.error,
+                            durationMs = audit?.durationMs ?: currentTimeEpochMs() - started,
+                            completedAtEpochMs = currentTimeEpochMs(),
+                            auditId = audit?.auditId,
+                            targetServerId = target.id,
+                            targetServerName = target.name,
+                            targetPath = targetPath,
+                            retry = nodeCopyRetry(source, target, decision.target),
+                        ),
+                    )
                     removeActiveTransfer(source.id, row.id)
+                    succeeded++
                     setFilesMessage(source.id, "Copied ${row.localFileName} to ${target.name}:$targetPath ($bytes bytes)")
                 } catch (timeout: TimeoutCancellationException) {
+                    retainTransferReceipt(
+                        FileTransferReceipt(
+                            id = row.id,
+                            direction = FileTransferDirection.NODE_TO_NODE,
+                            serverId = source.id,
+                            serverName = source.name,
+                            remotePath = row.remotePath,
+                            localFileName = row.localFileName,
+                            outcome = audit?.outcome?.toFileTransferOutcome() ?: FileTransferOutcome.TIMEOUT,
+                            error = audit?.error ?: timeout.message ?: "Copy timed out",
+                            durationMs = audit?.durationMs ?: currentTimeEpochMs() - started,
+                            completedAtEpochMs = currentTimeEpochMs(),
+                            auditId = audit?.auditId,
+                            targetServerId = target.id,
+                            targetServerName = target.name,
+                            targetPath = targetPath,
+                            retry = nodeCopyRetry(source, target, decision.target),
+                        ),
+                    )
                     removeActiveTransfer(source.id, row.id)
-                    setFilesMessage(source.id, "Copy timed out: ${row.localFileName}")
+                    failureCount++
+                    setFilesMessage(source.id, "Copy timed out: ${row.localFileName}; continuing batch")
                 } catch (cancelled: CancellationException) {
-                    if (!viewModelScope.isActive) throw cancelled
-                    // A cancelled queue stops the whole batch: no row may linger as "active".
-                    rows.forEach { queued -> removeActiveTransfer(source.id, queued.id) }
+                    retainTransferReceipt(
+                        FileTransferReceipt(
+                            id = row.id,
+                            direction = FileTransferDirection.NODE_TO_NODE,
+                            serverId = source.id,
+                            serverName = source.name,
+                            remotePath = row.remotePath,
+                            localFileName = row.localFileName,
+                            outcome = audit?.outcome?.toFileTransferOutcome() ?: FileTransferOutcome.CANCELLED,
+                            error = audit?.error ?: cancelled.message ?: "Copy cancelled",
+                            durationMs = audit?.durationMs ?: currentTimeEpochMs() - started,
+                            completedAtEpochMs = currentTimeEpochMs(),
+                            auditId = audit?.auditId,
+                            targetServerId = target.id,
+                            targetServerName = target.name,
+                            targetPath = targetPath,
+                            retry = nodeCopyRetry(source, target, decision.target),
+                        ),
+                    )
+                    rows.drop(index + 1).forEachIndexed { queuedOffset, queued ->
+                        val queuedDecision = transferDecisions[index + 1 + queuedOffset]
+                        retainTransferReceipt(
+                            FileTransferReceipt(
+                                id = queued.id,
+                                direction = FileTransferDirection.NODE_TO_NODE,
+                                serverId = source.id,
+                                serverName = source.name,
+                                remotePath = queued.remotePath,
+                                localFileName = queued.localFileName,
+                                outcome = FileTransferOutcome.SKIPPED,
+                                error = "Queue cancelled before this file was dispatched",
+                                durationMs = 0L,
+                                completedAtEpochMs = currentTimeEpochMs(),
+                                targetServerId = target.id,
+                                targetServerName = target.name,
+                                targetPath = queued.targetPath,
+                                retry = nodeCopyRetry(source, target, queuedDecision.target),
+                            ),
+                        )
+                    }
+                    rows.forEach { removeActiveTransfer(source.id, it.id) }
                     setFilesMessage(source.id, "Copy cancelled: ${row.localFileName}")
+                    if (!viewModelScope.isActive) throw cancelled
                     return@launch
                 } catch (failed: Throwable) {
-                    rows.forEach { queued -> removeActiveTransfer(source.id, queued.id) }
-                    setFilesMessage(source.id, "Copy failed: ${row.localFileName} — ${failed.message}")
-                    return@launch
+                    retainTransferReceipt(
+                        FileTransferReceipt(
+                            id = row.id,
+                            direction = FileTransferDirection.NODE_TO_NODE,
+                            serverId = source.id,
+                            serverName = source.name,
+                            remotePath = row.remotePath,
+                            localFileName = row.localFileName,
+                            outcome = audit?.outcome?.toFileTransferOutcome() ?: FileTransferOutcome.FAILED,
+                            error = audit?.error ?: failed.message ?: "Copy failed",
+                            durationMs = audit?.durationMs ?: currentTimeEpochMs() - started,
+                            completedAtEpochMs = currentTimeEpochMs(),
+                            auditId = audit?.auditId,
+                            targetServerId = target.id,
+                            targetServerName = target.name,
+                            targetPath = targetPath,
+                            retry = nodeCopyRetry(source, target, decision.target),
+                        ),
+                    )
+                    removeActiveTransfer(source.id, row.id)
+                    failureCount++
+                    setFilesMessage(source.id, "Copy failed: ${row.localFileName} — ${failed.message}; continuing batch")
                 }
+            }
+            if (failureCount == 0) {
+                setFilesMessage(
+                    source.id,
+                    if (rows.size == 1) "Copied ${rows.single().localFileName} to ${target.name}"
+                    else "Copied $succeeded file(s) to ${target.name}",
+                )
+            } else {
+                setFilesMessage(source.id, "Copy finished: $succeeded succeeded, $failureCount failed")
             }
         }
         rows.forEach { registerTransferJob(it.id, source.id, job) }
     }
+
+    private fun nodeCopyRetry(source: Server, target: Server, transferTarget: TransferTarget) =
+        FileTransferRetryPayload.NodeCopy(
+            sourceServerId = source.id,
+            targetServerId = target.id,
+            sourcePath = transferTarget.sourcePath.orEmpty(),
+            targetDirectory = parentRemotePath(transferTarget.targetPath),
+            targetPath = transferTarget.targetPath,
+            localName = transferTarget.localName,
+            sizeBytes = transferTarget.sizeBytes,
+        )
 
     // ------------------------------------------------------------------
     // Remote file management: New folder / Delete / Rename / Move.
@@ -811,34 +1228,56 @@ class FilesViewModel(
 
     private fun startFileDownload(
         server: Server,
-        remotePath: String,
+        entry: RemoteFileEntry,
         destination: PlatformFile,
-        localName: String,
-        totalBytes: Long,
     ) {
         val streams = transferStreams ?: run {
             setFilesMessage(server.id, "File transfers are not supported on this platform")
             return
         }
         val id = newTransferId()
-        addActiveTransfer(server.id, ActiveFileTransfer(id, server.id, FileTransferDirection.DOWNLOAD, remotePath, localName, 0L, totalBytes))
+        val started = currentTimeEpochMs()
+        var audit: FileTransferAuditReceipt? = null
+        val retry = FileTransferRetryPayload.Download(server.id, entry)
+        addActiveTransfer(
+            server.id,
+            ActiveFileTransfer(id, server.id, FileTransferDirection.DOWNLOAD, entry.fullPath, entry.name, 0L, entry.sizeBytes),
+        )
         val job = viewModelScope.launch {
             try {
                 val sink = withContext(ioDispatcher) { streams.openSink(destination) }
-                val bytes = controller.downloadFile(server, remotePath, sink) { progress ->
-                    updateTransferProgress(server.id, id, progress)
-                }
+                val bytes = controller.downloadFile(
+                    server,
+                    entry.fullPath,
+                    sink,
+                    onProgress = { progress -> updateTransferProgress(server.id, id, progress) },
+                    onAudit = { audit = it },
+                )
+                retainTransferAttempt(
+                    id, server, entry.fullPath, entry.name, FileTransferOutcome.SUCCESS, null, started, audit, retry,
+                )
                 removeActiveTransfer(server.id, id)
-                setFilesMessage(server.id, "Downloaded $localName ($bytes bytes)")
+                setFilesMessage(server.id, "Downloaded ${entry.name} ($bytes bytes)")
             } catch (timeout: TimeoutCancellationException) {
+                retainTransferAttempt(
+                    id, server, entry.fullPath, entry.name, FileTransferOutcome.TIMEOUT,
+                    timeout.message ?: "Download timed out", started, audit, retry,
+                )
                 removeActiveTransfer(server.id, id)
-                setFilesMessage(server.id, "Download timed out: $localName")
+                setFilesMessage(server.id, "Download timed out: ${entry.name}")
             } catch (cancelled: CancellationException) {
-                // Scope teardown rethrows; an explicit per-row cancel surfaces as a status.
-                if (!viewModelScope.isActive) throw cancelled
+                retainTransferAttempt(
+                    id, server, entry.fullPath, entry.name, FileTransferOutcome.CANCELLED,
+                    cancelled.message ?: "Download cancelled", started, audit, retry,
+                )
                 removeActiveTransfer(server.id, id)
-                setFilesMessage(server.id, "Download cancelled: $localName")
+                setFilesMessage(server.id, "Download cancelled: ${entry.name}")
+                if (!viewModelScope.isActive) throw cancelled
             } catch (failed: Throwable) {
+                retainTransferAttempt(
+                    id, server, entry.fullPath, entry.name, FileTransferOutcome.FAILED,
+                    failed.message ?: "Download failed", started, audit, retry,
+                )
                 removeActiveTransfer(server.id, id)
                 setFilesMessage(server.id, "Download failed: ${failed.message}")
             }
@@ -858,28 +1297,185 @@ class FilesViewModel(
             return
         }
         val id = newTransferId()
-        addActiveTransfer(server.id, ActiveFileTransfer(id, server.id, FileTransferDirection.UPLOAD, remotePath, localName, 0L, totalBytes))
+        val started = currentTimeEpochMs()
+        var audit: FileTransferAuditReceipt? = null
+        val retry = FileTransferRetryPayload.Upload(
+            server.id, source, parentRemotePath(remotePath), localName, totalBytes,
+        )
+        addActiveTransfer(
+            server.id,
+            ActiveFileTransfer(id, server.id, FileTransferDirection.UPLOAD, remotePath, localName, 0L, totalBytes),
+        )
         val job = viewModelScope.launch {
             try {
                 val transferSource = withContext(ioDispatcher) { streams.openSource(source) }
-                val bytes = controller.uploadFile(server, transferSource, remotePath, totalBytes) { progress ->
-                    updateTransferProgress(server.id, id, progress)
-                }
+                val bytes = controller.uploadFile(
+                    server,
+                    transferSource,
+                    remotePath,
+                    totalBytes,
+                    onProgress = { progress -> updateTransferProgress(server.id, id, progress) },
+                    onAudit = { audit = it },
+                )
+                retainTransferAttempt(
+                    id, server, remotePath, localName, FileTransferOutcome.SUCCESS, null, started, audit, retry,
+                )
                 removeActiveTransfer(server.id, id)
                 setFilesMessage(server.id, "Uploaded $localName to $remotePath ($bytes bytes)")
             } catch (timeout: TimeoutCancellationException) {
+                retainTransferAttempt(
+                    id, server, remotePath, localName, FileTransferOutcome.TIMEOUT,
+                    timeout.message ?: "Upload timed out", started, audit, retry,
+                )
                 removeActiveTransfer(server.id, id)
                 setFilesMessage(server.id, "Upload timed out: $localName")
             } catch (cancelled: CancellationException) {
-                if (!viewModelScope.isActive) throw cancelled
+                retainTransferAttempt(
+                    id, server, remotePath, localName, FileTransferOutcome.CANCELLED,
+                    cancelled.message ?: "Upload cancelled", started, audit, retry,
+                )
                 removeActiveTransfer(server.id, id)
                 setFilesMessage(server.id, "Upload cancelled: $localName")
+                if (!viewModelScope.isActive) throw cancelled
             } catch (failed: Throwable) {
+                retainTransferAttempt(
+                    id, server, remotePath, localName, FileTransferOutcome.FAILED,
+                    failed.message ?: "Upload failed", started, audit, retry,
+                )
                 removeActiveTransfer(server.id, id)
                 setFilesMessage(server.id, "Upload failed: ${failed.message}")
             }
         }
         registerTransferJob(id, server.id, job)
+    }
+
+    /**
+     * Bulk "Retry failed" re-dispatches every retryable non-download receipt. Each retry
+     * re-runs destination preflight and consent; it never blindly overwrites a collision.
+     * Downloads deliberately need a fresh SAF destination, so they stay individual actions.
+     */
+    fun retryFailedTransfers() {
+        val failed = _transferReceipts.value.filter { it.retryable }
+        if (failed.isEmpty()) return
+        failed.groupBy { it.serverId }.forEach { (serverId, receipts) ->
+            val downloads = receipts.count { it.retry is FileTransferRetryPayload.Download }
+            val rechecked = receipts.size - downloads
+            receipts.filter { it.retry !is FileTransferRetryPayload.Download }
+                .forEach { retryTransfer(it.id) }
+            setFilesMessage(
+                serverId,
+                buildString {
+                    append("Retry failed: $rechecked rechecked and re-dispatched")
+                    if (downloads > 0) append("; $downloads download(s) need the system saver (retry individually)")
+                },
+            )
+        }
+    }
+
+    /** Retry re-runs metadata/collision preflight. Download destinations always come from SAF. */
+    fun retryTransfer(receiptId: String, downloadDestination: PlatformFile? = null) {
+        val receipt = _transferReceipts.value.firstOrNull { it.id == receiptId } ?: return
+        val payload = receipt.retry ?: return
+        when (payload) {
+            is FileTransferRetryPayload.Download -> {
+                val destination = downloadDestination ?: return
+                viewModelScope.launch {
+                    val server = repository.getServerById(payload.serverId)
+                    if (server == null) {
+                        retainMissingNodeRetry(receipt, "The source node is no longer available")
+                    } else {
+                        prepareFileDownload(server, payload.entry, destination)
+                    }
+                }
+            }
+            is FileTransferRetryPayload.Upload -> {
+                viewModelScope.launch {
+                    val server = repository.getServerById(payload.serverId)
+                    if (server == null) {
+                        retainMissingNodeRetry(receipt, "The destination node is no longer available")
+                    } else {
+                        prepareFileUpload(server, payload.source, payload.destinationDirectory)
+                    }
+                }
+            }
+            is FileTransferRetryPayload.NodeCopy -> {
+                viewModelScope.launch {
+                    val source = repository.getServerById(payload.sourceServerId)
+                    val target = repository.getServerById(payload.targetServerId)
+                    if (source == null || target == null) {
+                        retainMissingNodeRetry(receipt, "A copy endpoint is no longer available")
+                    } else {
+                        copyFilesToNode(
+                            source,
+                            listOf(payload.sourcePath),
+                            target,
+                            payload.targetDirectory,
+                            sourceSizes = mapOf(payload.sourcePath to payload.sizeBytes),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun retainMissingNodeRetry(receipt: FileTransferReceipt, error: String) {
+        retainTransferReceipt(
+            receipt.copy(
+                id = newTransferId(),
+                outcome = FileTransferOutcome.FAILED,
+                error = error,
+                durationMs = 0L,
+                completedAtEpochMs = currentTimeEpochMs(),
+                auditId = null,
+            ),
+        )
+    }
+
+    private fun retainTransferAttempt(
+        id: String,
+        server: Server,
+        remotePath: String,
+        localName: String,
+        fallbackOutcome: FileTransferOutcome,
+        fallbackError: String?,
+        startedEpochMs: Long,
+        audit: FileTransferAuditReceipt?,
+        retry: FileTransferRetryPayload,
+    ) {
+        retainTransferReceipt(
+            FileTransferReceipt(
+                id = id,
+                direction = if (retry is FileTransferRetryPayload.Download) {
+                    FileTransferDirection.DOWNLOAD
+                } else {
+                    FileTransferDirection.UPLOAD
+                },
+                serverId = server.id,
+                serverName = server.name,
+                remotePath = remotePath,
+                localFileName = localName,
+                outcome = audit?.outcome?.toFileTransferOutcome() ?: fallbackOutcome,
+                error = audit?.error ?: fallbackError,
+                durationMs = audit?.durationMs ?: (currentTimeEpochMs() - startedEpochMs).coerceAtLeast(0L),
+                completedAtEpochMs = currentTimeEpochMs(),
+                auditId = audit?.auditId,
+                retry = retry,
+            ),
+        )
+    }
+
+    private fun AuditOutcome.toFileTransferOutcome(): FileTransferOutcome = when (this) {
+        AuditOutcome.SUCCESS -> FileTransferOutcome.SUCCESS
+        AuditOutcome.FAILED -> FileTransferOutcome.FAILED
+        AuditOutcome.CANCELLED -> FileTransferOutcome.CANCELLED
+        AuditOutcome.TIMEOUT -> FileTransferOutcome.TIMEOUT
+        AuditOutcome.BLOCKED -> FileTransferOutcome.BLOCKED
+    }
+
+    private fun retainTransferReceipt(receipt: FileTransferReceipt) {
+        _transferReceipts.update { existing ->
+            (existing + receipt).takeLast(MAX_RETAINED_TRANSFER_RECEIPTS)
+        }
     }
 
     private fun newTransferId(): String = "xfer-${nextTransferSeq++}"
@@ -890,7 +1486,9 @@ class FilesViewModel(
     }
 
     private fun addActiveTransfer(serverId: String, transfer: ActiveFileTransfer) {
-        updateFiles(serverId) { it.copy(activeTransfers = it.activeTransfers + transfer) }
+        updateFiles(serverId) {
+            it.copy(activeTransfers = (it.activeTransfers + transfer).takeLast(MAX_ACTIVE_TRANSFER_ROWS))
+        }
     }
 
     private fun removeActiveTransfer(serverId: String, id: String) {

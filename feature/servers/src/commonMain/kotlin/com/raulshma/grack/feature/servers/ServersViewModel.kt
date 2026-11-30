@@ -8,7 +8,13 @@ import com.raulshma.grack.core.model.AuditCategory
 import com.raulshma.grack.core.model.AuthType
 import com.raulshma.grack.core.model.ContainerAction
 import com.raulshma.grack.core.model.ConfirmationLevel
+import com.raulshma.grack.core.model.CredentialReadiness
+import com.raulshma.grack.core.model.CredentialReadinessInput
+import com.raulshma.grack.core.model.deriveCredentialReadiness
 import com.raulshma.grack.core.model.HostKeyChallenge
+import com.raulshma.grack.core.model.MAX_PINNED_NODES
+import com.raulshma.grack.core.model.MAX_SAVED_INVENTORY_VIEWS
+import com.raulshma.grack.core.model.SavedInventoryView
 import com.raulshma.grack.core.model.NetworkInterfaceInfo
 import com.raulshma.grack.core.model.NetworkPortInfo
 import com.raulshma.grack.core.model.OsCapabilities
@@ -25,6 +31,7 @@ import com.raulshma.grack.core.security.BiometricGate
 import com.raulshma.grack.core.security.SecureVault
 import com.raulshma.grack.core.ssh.ContainerStateCache
 import com.raulshma.grack.core.ssh.HomelabController
+import com.raulshma.grack.core.ssh.NodeFreshnessState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -33,6 +40,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -42,6 +50,8 @@ import kotlin.random.Random
 
 data class ServersUiState(
     val servers: List<ServerRuntimeState> = emptyList(),
+    /** Shared freshness from the controller; the same value Overview and details render. */
+    val nodeFreshness: Map<String, NodeFreshnessState> = emptyMap(),
     val sshKeys: List<SshKeyRecord> = emptyList(),
     val tunnels: List<PortForwardTunnel> = emptyList(),
     val activeTunnelIds: Set<String> = emptySet(),
@@ -61,7 +71,15 @@ data class ServersUiState(
     val sudoSecretServerIds: Set<String> = emptySet(),
     /** A destructive widget tap awaiting in-app confirmation on the node detail (Phase 8). */
     val pendingWidgetContainerAction: WidgetPendingContainerAction? = null,
+    val inventoryFilters: InventoryFilters = InventoryFilters(),
+    val selectedNodeIds: Set<String> = emptySet(),
+    /** One honest per-node outcome for the last bulk action; not a fabricated success. */
+    val bulkReceipts: Map<String, String> = emptyMap(),
+    val credentialReadiness: Map<String, CredentialReadiness> = emptyMap(),
+    val maintenanceErrors: Map<String, String> = emptyMap(),
 )
+
+enum class BulkNodeAction { POLL, WAKE, CHECK_UPDATES }
 
 /**
  * Credential edits collected by [AddEditServerSheet]. Passwords are persisted through the
@@ -163,6 +181,11 @@ class ServersViewModel(
     /** Inventory sort selection (Phase E); pure presentation applied in [uiState]. */
     private val _sortOption = MutableStateFlow(ServersSortOption.CUSTOM)
 
+    private val _inventoryFilters = MutableStateFlow(InventoryFilters())
+    private val _selectedNodeIds = MutableStateFlow<Set<String>>(emptySet())
+    private val _bulkReceipts = MutableStateFlow<Map<String, String>>(emptyMap())
+    private val _credentialReadiness = MutableStateFlow<Map<String, CredentialReadiness>>(emptyMap())
+
     private val _netFiles = MutableStateFlow<Map<String, NetworkState>>(emptyMap())
     val networkFilesStates: StateFlow<Map<String, NetworkState>> = _netFiles.asStateFlow()
 
@@ -174,6 +197,7 @@ class ServersViewModel(
 
     val uiState: StateFlow<ServersUiState> = combine(
         controller.runtimeStates,
+        controller.nodeFreshness,
         repository.sshKeys,
         repository.tunnels,
         controller.activeTunnels,
@@ -188,29 +212,43 @@ class ServersViewModel(
         _pendingWidgetAction,
         _polling,
         _sortOption,
+        _inventoryFilters,
+        _selectedNodeIds,
+        _bulkReceipts,
+        _credentialReadiness,
+        controller.maintenanceErrors,
     ) { arr ->
         @Suppress("UNCHECKED_CAST")
         val runtimeMap = arr[0] as Map<String, ServerRuntimeState>
         @Suppress("UNCHECKED_CAST")
-        val keys = arr[1] as List<SshKeyRecord>
+        val freshness = arr[1] as Map<String, NodeFreshnessState>
         @Suppress("UNCHECKED_CAST")
-        val tunnels = arr[2] as List<PortForwardTunnel>
+        val keys = arr[2] as List<SshKeyRecord>
         @Suppress("UNCHECKED_CAST")
-        val activeTunnels = arr[3] as Set<String>
-        val prefs = arr[4] as UserPreferences
-        val search = arr[5] as String
-        val tag = arr[6] as String
-        val challenge = arr[7] as HostKeyChallenge?
+        val tunnels = arr[3] as List<PortForwardTunnel>
         @Suppress("UNCHECKED_CAST")
-        val testMessages = arr[8] as Map<String, String>
+        val activeTunnels = arr[4] as Set<String>
+        val prefs = arr[5] as UserPreferences
+        val search = arr[6] as String
+        val tag = arr[7] as String
+        val challenge = arr[8] as HostKeyChallenge?
         @Suppress("UNCHECKED_CAST")
-        val testingIds = arr[9] as Set<String>
-        val dismissedIds = arr[10] as Set<String>
-        val sudoSecretIds = arr[11] as Set<String>
-        val pendingWidgetAction = arr[12] as WidgetPendingContainerAction?
+        val testMessages = arr[9] as Map<String, String>
         @Suppress("UNCHECKED_CAST")
-        val pollingIds = arr[13] as Set<String>
-        val sortOption = arr[14] as ServersSortOption
+        val testingIds = arr[10] as Set<String>
+        val dismissedIds = arr[11] as Set<String>
+        val sudoSecretIds = arr[12] as Set<String>
+        val pendingWidgetAction = arr[13] as WidgetPendingContainerAction?
+        @Suppress("UNCHECKED_CAST")
+        val pollingIds = arr[14] as Set<String>
+        val sortOption = arr[15] as ServersSortOption
+        val inventoryFilters = arr[16] as InventoryFilters
+        val selectedNodeIds = arr[17] as Set<String>
+        val bulkReceipts = arr[18] as Map<String, String>
+        @Suppress("UNCHECKED_CAST")
+        val readiness = arr[19] as Map<String, CredentialReadiness>
+        @Suppress("UNCHECKED_CAST")
+        val maintenanceErrors = arr[20] as Map<String, String>
 
         // The base order is the stored drag order; the sort policy re-orders the snapshot for
         // every non-Custom option (Custom is a pass-through of that base order).
@@ -222,6 +260,7 @@ class ServersViewModel(
         }
         ServersUiState(
             servers = all,
+            nodeFreshness = freshness,
             sshKeys = keys,
             tunnels = tunnels,
             activeTunnelIds = activeTunnels,
@@ -236,10 +275,16 @@ class ServersViewModel(
             sudoSecretServerIds = sudoSecretIds,
             pendingWidgetContainerAction = pendingWidgetAction,
             sortOption = sortOption,
+            inventoryFilters = inventoryFilters,
+            selectedNodeIds = selectedNodeIds,
+            bulkReceipts = bulkReceipts,
+            credentialReadiness = readiness,
+            maintenanceErrors = maintenanceErrors,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ServersUiState())
 
     init {
+        viewModelScope.launch { repository.servers.collect { refreshCredentialReadiness() } }
         // Refresh which nodes hold a dedicated sudo password whenever the inventory changes
         // (save, import, delete) so the edit sheet's set/change/clear UI stays truthful.
         viewModelScope.launch {
@@ -253,8 +298,14 @@ class ServersViewModel(
         }
     }
 
-    fun setSearch(q: String) { _search.value = q }
-    fun setSelectedTag(t: String) { _selectedTag.value = t }
+    fun setSearch(q: String) {
+        _search.value = q
+        _inventoryFilters.update { it.copy(text = q) }
+    }
+    fun setSelectedTag(t: String) {
+        _selectedTag.value = t
+        _inventoryFilters.update { it.copy(tag = t) }
+    }
 
     /** Inventory sort (Phase E); selection only — the policy owns the ordering rules. */
     fun setSortOption(option: ServersSortOption) { _sortOption.value = option }
@@ -296,7 +347,7 @@ class ServersViewModel(
                 }
         }
 
-    private fun setServerMessage(serverId: String, message: String?) {
+    fun setServerMessage(serverId: String, message: String?) {
         _testMsg.update { current ->
             if (message == null) current - serverId else current + (serverId to message)
         }
@@ -450,6 +501,154 @@ class ServersViewModel(
         }
     }
 
+    // ---- Inventory triage: filters, saved views, pins and multi-select ------------------------
+
+    fun setInventoryFilters(transform: (InventoryFilters) -> InventoryFilters) {
+        _inventoryFilters.update(transform)
+    }
+
+    fun applySavedView(view: SavedInventoryView) {
+        _inventoryFilters.value = view.toFilters()
+    }
+
+    fun saveCurrentView(name: String) {
+        val label = name.trim().take(80)
+        if (label.isBlank()) return
+        viewModelScope.launch {
+            repository.updatePreferences { prefs ->
+                val view = SavedInventoryView(
+                    id = "view-${Random.nextInt(100_000, 999_999)}",
+                    name = label,
+                    searchQuery = _inventoryFilters.value.text,
+                    selectedTag = _inventoryFilters.value.tag,
+                    health = _inventoryFilters.value.health,
+                    freshness = _inventoryFilters.value.freshness,
+                    updateState = _inventoryFilters.value.updateState,
+                )
+                prefs.copy(
+                    savedInventoryViews = (prefs.savedInventoryViews + view)
+                        .takeLast(MAX_SAVED_INVENTORY_VIEWS),
+                )
+            }
+        }
+    }
+
+    fun deleteSavedView(id: String) {
+        viewModelScope.launch {
+            repository.updatePreferences { prefs ->
+                prefs.copy(savedInventoryViews = prefs.savedInventoryViews.filterNot { it.id == id })
+            }
+        }
+    }
+
+    fun togglePinnedNode(serverId: String) {
+        viewModelScope.launch {
+            repository.updatePreferences { prefs ->
+                val pinned = if (serverId in prefs.pinnedServerIds) {
+                    prefs.pinnedServerIds.filterNot { it == serverId }
+                } else {
+                    (prefs.pinnedServerIds + serverId).takeLast(MAX_PINNED_NODES)
+                }
+                prefs.copy(pinnedServerIds = pinned)
+            }
+        }
+    }
+
+    fun toggleNodeSelection(serverId: String) {
+        _selectedNodeIds.update { ids ->
+            if (serverId in ids) ids - serverId else ids + serverId
+        }
+    }
+
+    fun clearNodeSelection() { _selectedNodeIds.value = emptySet() }
+    fun clearBulkReceipts() { _bulkReceipts.value = emptyMap() }
+
+    /**
+     * Derives readiness from metadata + vault presence. Test connections never call this with
+     * a secret value: only booleans about what is already stored are ever read.
+     */
+    suspend fun refreshCredentialReadiness() {
+        val servers = uiState.value.servers.map { it.server }
+        val keys = repository.sshKeys.first()
+        val result = servers.associate { server ->
+            val key = keys.firstOrNull { it.id == server.sshKeyId }
+            val ref = key?.privateKeyVaultRef
+            server.id to deriveCredentialReadiness(
+                CredentialReadinessInput(
+                    authType = server.authType,
+                    sshKeyId = server.sshKeyId,
+                    keyRecordPresent = server.sshKeyId == null || key != null,
+                    privateKeyPresent = ref?.let { runCatching { vault.containsSecret(it) }.getOrDefault(false) } ?: true,
+                    keyHasPassphrase = key?.hasPassphrase ?: false,
+                    passphrasePresent = ref?.let { runCatching { vault.containsSecret("${it}_pass") }.getOrDefault(false) } ?: false,
+                    loginPasswordPresent = server.credentialVaultId?.let {
+                        runCatching { vault.containsSecret(it) }.getOrDefault(false)
+                    } ?: false,
+                    sudoAuth = server.sudoAuth,
+                    sudoPasswordPresent = runCatching { vault.containsSecret(sudoSecretVaultId(server.id)) }.getOrDefault(false),
+                ),
+            )
+        }
+        _credentialReadiness.value = result
+    }
+
+    /** Fan-out with one honest per-node receipt; Safe Mode is recorded, never bypassed. */
+    fun runBulkAction(action: BulkNodeAction) {
+        val ids = _selectedNodeIds.value
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            val prefs = uiState.value.preferences
+            ids.forEach { id ->
+                val server = repository.getServerById(id) ?: run {
+                    _bulkReceipts.update { it + (id to "Node is no longer available") }
+                    return@forEach
+                }
+                val title = when (action) {
+                    BulkNodeAction.POLL -> "Bulk poll: ${server.name}"
+                    BulkNodeAction.WAKE -> "Bulk wake: ${server.name}"
+                    BulkNodeAction.CHECK_UPDATES -> "Bulk update scan: ${server.name}"
+                }
+                if (action != BulkNodeAction.POLL && prefs.safeReadOnlyMode) {
+                    controller.recordBlockedAction(
+                        server = server,
+                        category = AuditCategory.SSH,
+                        actionTitle = title,
+                        command = when (action) {
+                            BulkNodeAction.WAKE -> "wake-on-lan ${server.macAddress}"
+                            else -> "check-updates"
+                        },
+                        reason = "Safe Read-Only Mode active",
+                        triggerSource = TriggerSource.UI,
+                    )
+                    _bulkReceipts.update { it + (id to "Blocked: Safe Read-Only Mode active") }
+                    return@forEach
+                }
+                val receipt = runCatching {
+                    when (action) {
+                        BulkNodeAction.POLL -> {
+                            controller.pollServerOnce(server)
+                            val state = controller.runtimeStates.value[id]
+                            if (state?.lastError != null) "Poll failed: ${state.lastError}" else "Poll succeeded"
+                        }
+                        BulkNodeAction.WAKE -> {
+                            val result = controller.sendWakeOnLan(server)
+                            if (result.isSuccess) "Wake dispatched" else "Wake failed: ${result.exceptionOrNull()?.message}"
+                        }
+                        BulkNodeAction.CHECK_UPDATES -> {
+                            val report = controller.scanNodeUpdates(server, vault)
+                            "Scan complete · ${report.osUpdateCount} OS / ${report.containerUpdateCount} container update(s)"
+                        }
+                    }
+                }.getOrElse { "Failed: ${it.message ?: "unknown error"}" }
+                _bulkReceipts.update { it + (id to receipt) }
+            }
+        }
+    }
+
+    fun dismissMaintenance(server: Server) {
+        viewModelScope.launch { controller.dismissMaintenance(server) }
+    }
+
     fun pollServer(server: Server) {
         // Same guard as the cluster pull-to-refresh: a poll already in flight for this node
         // must not be doubled up by a second tap or a concurrent poll-all.
@@ -467,6 +666,28 @@ class ServersViewModel(
                         "Poll failed for ${server.name}: ${state.lastError}"
                     } else {
                         "Poll finished — ${server.name} is ${state?.health?.name ?: "UNKNOWN"}"
+                    },
+                )
+            } finally {
+                _polling.update { it - server.id }
+            }
+        }
+    }
+
+    /** Targeted reconnect: clears stale failure truth, then makes one real poll attempt. */
+    fun reconnectServer(server: Server) {
+        if (server.id in _polling.value) return
+        _polling.update { it + server.id }
+        viewModelScope.launch {
+            try {
+                controller.reconnectServer(server)
+                val state = controller.runtimeStates.value[server.id]
+                setServerMessage(
+                    server.id,
+                    if (state?.lastError != null) {
+                        "Reconnect failed for ${server.name}: ${state.lastError}"
+                    } else {
+                        "Reconnected to ${server.name} — ${state?.health?.name ?: "UNKNOWN"}"
                     },
                 )
             } finally {
@@ -624,6 +845,47 @@ class ServersViewModel(
                 ),
             )
             setNetworkFilesMessage(serverId, "Saved tunnel definition. Start it explicitly when needed.")
+        }
+    }
+
+    /** Safe edit: label-only while active, endpoint changes only after stopping. */
+    fun updateTunnel(
+        tunnel: PortForwardTunnel,
+        label: String,
+        localPort: Int,
+        remoteHost: String,
+        remotePort: Int,
+    ) {
+        val activePorts = _netFiles.value.values.flatMap { state ->
+            state.tunnelStates.mapNotNull { (id, runtime) ->
+                runtime.boundLocalPort?.let { id to it }
+            }
+        }.toMap()
+        val decision = preflightTunnelEdit(
+            existing = tunnel,
+            label = label,
+            localPort = localPort,
+            remoteHost = remoteHost,
+            remotePort = remotePort,
+            active = tunnel.id in controller.activeTunnels.value,
+            savedTunnels = uiState.value.tunnels,
+            activeLocalPorts = activePorts,
+        )
+        val reason = (decision as? TunnelEditDecision.Rejected)?.reason
+        if (reason != null) {
+            setNetworkFilesMessage(tunnel.serverId, reason)
+            return
+        }
+        viewModelScope.launch {
+            repository.upsertTunnel(
+                tunnel.copy(
+                    label = label.ifBlank { tunnel.label },
+                    localPort = localPort,
+                    remoteHost = remoteHost.trim(),
+                    remotePort = remotePort,
+                ),
+            )
+            setNetworkFilesMessage(tunnel.serverId, "Tunnel ${tunnel.label} updated")
         }
     }
 

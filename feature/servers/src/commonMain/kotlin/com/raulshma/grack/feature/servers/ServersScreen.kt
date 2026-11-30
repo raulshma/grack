@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,12 +38,16 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeveloperBoard
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.ReceiptLong
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Router
@@ -100,6 +105,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -131,6 +137,10 @@ import com.raulshma.grack.core.designsystem.monoNumericStyle
 import com.raulshma.grack.core.model.AuthType
 import com.raulshma.grack.core.model.Formatters
 import com.raulshma.grack.core.model.HostKeyChallenge
+import com.raulshma.grack.core.model.NodeUpdateReport
+import com.raulshma.grack.core.model.requiresRepair
+import com.raulshma.grack.core.ssh.isPending
+import com.raulshma.grack.core.ssh.statusLabel
 import com.raulshma.grack.core.model.PortForwardTunnel
 import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.model.ServerHealth
@@ -156,6 +166,10 @@ fun ServersScreen(
     selectedServerId: String?,
     onSelectServer: (String?) -> Unit,
     onOpenTerminal: (String, String?) -> Unit,
+    /** Node-scoped destinations keep the id in the typed route; no command is saved. */
+    onOpenFiles: (String) -> Unit = {},
+    onOpenUpdates: (String) -> Unit = {},
+    onOpenAudit: (String) -> Unit = {},
     modifier: Modifier = Modifier,
     initialOpenAddSheet: Boolean = false,
     onConsumedOpenAddSheet: () -> Unit = {},
@@ -166,8 +180,10 @@ fun ServersScreen(
     viewModel: ServersViewModel = koinViewModel(),
 ) {
     val state by viewModel.uiState.collectAsState()
+    val clipboard = LocalClipboardManager.current
     // Only the editor identity is saved. Plaintext credentials and pending consent stay in
     // ordinary memory inside AddEditServerSheet; non-secret fields use their own saveable keys.
+    var showAllTunnels by remember { mutableStateOf(false) }
     var editorServerId by rememberSaveable { mutableStateOf<String?>(null) }
     var isNewWizard by rememberSaveable { mutableStateOf(false) }
     val showAddEditWizard = remember(
@@ -191,6 +207,17 @@ fun ServersScreen(
     fun openNewEditor() {
         editorServerId = "srv-${Random.nextInt(10000, 99999)}"
         isNewWizard = true
+    }
+
+    fun setInventoryFilter(dimension: String, value: String) {
+        viewModel.setInventoryFilters { filters ->
+            when (dimension) {
+                "health" -> filters.copy(health = value)
+                "freshness" -> filters.copy(freshness = value)
+                "update" -> filters.copy(updateState = value)
+                else -> filters
+            }
+        }
     }
 
 
@@ -228,6 +255,15 @@ fun ServersScreen(
                         onOpenDrawer = onOpenDrawer,
                         isRefreshing = state.pollingServerIds.isNotEmpty(),
                         onRefresh = viewModel::pollAllServers,
+                        onTogglePinned = viewModel::togglePinnedNode,
+                        onToggleSelected = viewModel::toggleNodeSelection,
+                        onBulkAction = viewModel::runBulkAction,
+                        onClearSelection = viewModel::clearNodeSelection,
+                        onApplyView = viewModel::applySavedView,
+                        onSaveView = viewModel::saveCurrentView,
+                        onDeleteView = viewModel::deleteSavedView,
+                        onSetFilter = ::setInventoryFilter,
+                        onOpenAllTunnels = { showAllTunnels = true },
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -247,6 +283,9 @@ fun ServersScreen(
                             onSelectServer(null)
                         },
                         onOpenTerminal = onOpenTerminal,
+                        onOpenFiles = onOpenFiles,
+                        onOpenUpdates = onOpenUpdates,
+                        onOpenAudit = onOpenAudit,
                         pendingWidgetAction = pendingWidgetContainerAction,
                         onConsumePendingWidgetAction = onConsumePendingWidgetAction,
                         viewModel = viewModel,
@@ -281,6 +320,15 @@ fun ServersScreen(
                     onOpenDrawer = onOpenDrawer,
                     isRefreshing = state.pollingServerIds.isNotEmpty(),
                     onRefresh = viewModel::pollAllServers,
+                    onTogglePinned = viewModel::togglePinnedNode,
+                    onToggleSelected = viewModel::toggleNodeSelection,
+                    onBulkAction = viewModel::runBulkAction,
+                    onClearSelection = viewModel::clearNodeSelection,
+                    onApplyView = viewModel::applySavedView,
+                    onSaveView = viewModel::saveCurrentView,
+                    onDeleteView = viewModel::deleteSavedView,
+                    onSetFilter = ::setInventoryFilter,
+                    onOpenAllTunnels = { showAllTunnels = true },
                     modifier = Modifier.fillMaxSize(),
                 )
             } else {
@@ -298,6 +346,9 @@ fun ServersScreen(
                         onSelectServer(null)
                     },
                     onOpenTerminal = onOpenTerminal,
+                    onOpenFiles = onOpenFiles,
+                    onOpenUpdates = onOpenUpdates,
+                    onOpenAudit = onOpenAudit,
                     pendingWidgetAction = pendingWidgetContainerAction,
                     onConsumePendingWidgetAction = onConsumePendingWidgetAction,
                     viewModel = viewModel,
@@ -332,6 +383,19 @@ fun ServersScreen(
             onDismiss = { viewModel.dismissChallenge(challenge) },
         )
     }
+
+    if (showAllTunnels) {
+        GlobalTunnelsSheet(
+            tunnels = state.tunnels,
+            servers = state.servers.map { it.server },
+            activeTunnelIds = state.activeTunnelIds,
+            runtimeByServer = viewModel.networkFilesStates.value,
+            onCopyEndpoint = { endpoint -> clipboard.setText(AnnotatedString(endpoint)) },
+            onDismiss = { showAllTunnels = false },
+            onToggle = { tunnel, server -> viewModel.toggleTunnel(tunnel, server) },
+            onMessage = { id, message -> viewModel.setNetworkFilesMessage(id, message) },
+        )
+    }
 }
 
 @Composable
@@ -346,29 +410,39 @@ private fun ServersInventoryPane(
     onOpenDrawer: () -> Unit,
     isRefreshing: Boolean,
     onRefresh: () -> Unit,
+    onTogglePinned: (String) -> Unit,
+    onToggleSelected: (String) -> Unit,
+    onBulkAction: (BulkNodeAction) -> Unit,
+    onClearSelection: () -> Unit,
+    onApplyView: (com.raulshma.grack.core.model.SavedInventoryView) -> Unit,
+    onSaveView: (String) -> Unit,
+    onDeleteView: (String) -> Unit,
+    onSetFilter: (String, String) -> Unit,
+    onOpenAllTunnels: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val design = LocalGlassrackDesign.current
+    var viewsExpanded by remember { mutableStateOf(false) }
+    var activeViewId by remember { mutableStateOf<String?>(null) }
+    val activeViewName = state.preferences.savedInventoryViews.firstOrNull { it.id == activeViewId }?.name.orEmpty()
     val allTags = remember(state.servers) {
         listOf("All") + state.servers.flatMap { listOf(it.server.groupTag) + it.server.tags }
             .filter { it.isNotBlank() }
             .distinct()
             .sorted()
     }
-    val filtered = remember(state.servers, state.searchQuery, state.selectedTag) {
-        val q = state.searchQuery.trim().lowercase()
-        state.servers.filter { rt ->
-            val tagOk = state.selectedTag == "All" ||
-                rt.server.groupTag == state.selectedTag ||
-                state.selectedTag in rt.server.tags
-            val qOk = q.isEmpty() ||
-                rt.server.name.lowercase().contains(q) ||
-                rt.server.primaryHost.lowercase().contains(q) ||
-                rt.server.groupTag.lowercase().contains(q) ||
-                rt.server.tags.any { it.lowercase().contains(q) } ||
-                rt.server.notes.lowercase().contains(q)
-            tagOk && qOk
-        }
+    val filtered = remember(
+        state.servers, state.inventoryFilters, state.nodeFreshness, state.preferences.pinnedServerIds,
+    ) {
+        pinInventory(
+            filterInventory(
+                entries = state.servers,
+                filters = state.inventoryFilters,
+                freshness = state.nodeFreshness,
+                allServers = state.servers.map { it.server },
+            ),
+            state.preferences.pinnedServerIds.toSet(),
+        )
     }
 
     // Pull-to-refresh arms only on the inventory list itself: the detail pane (whose header
@@ -401,14 +475,21 @@ private fun ServersInventoryPane(
                     )
                 }
             }
-            FilledTonalButton(
-                onClick = onAddClick,
-                shape = RoundedCornerShape(999.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-            ) {
-                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Add Node")
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                FilledTonalButton(
+                    onClick = onOpenAllTunnels,
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text("Tunnels") }
+                FilledTonalButton(
+                    onClick = onAddClick,
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Add Node")
+                }
             }
         }
 
@@ -456,6 +537,71 @@ private fun ServersInventoryPane(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                     )
                 }
+            }
+        }
+
+        // AND-combined triage filters plus persisted named views. Every chip is 48dp tall.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            InventoryHealthOptions.forEach { value ->
+                FilterChoiceChip(value, state.inventoryFilters.health == value) {
+                    onSetFilter("health", value)
+                }
+            }
+            InventoryFreshnessOptions.forEach { value ->
+                FilterChoiceChip("F:$value", state.inventoryFilters.freshness == value) {
+                    onSetFilter("freshness", value)
+                }
+            }
+            InventoryUpdateOptions.forEach { value ->
+                FilterChoiceChip("U:$value", state.inventoryFilters.updateState == value) {
+                    onSetFilter("update", value)
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box {
+                FilledTonalButton(
+                    onClick = { viewsExpanded = true },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text(if (activeViewId == null) "Views" else "View: $activeViewName") }
+                DropdownMenu(expanded = viewsExpanded, onDismissRequest = { viewsExpanded = false }) {
+                    state.preferences.savedInventoryViews.forEach { view ->
+                        DropdownMenuItem(
+                            text = { Text(view.name) },
+                            onClick = {
+                                viewsExpanded = false
+                                activeViewId = view.id
+                                onApplyView(view)
+                            },
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text("Save current view") },
+                        onClick = {
+                            viewsExpanded = false
+                            onSaveView("View ${state.preferences.savedInventoryViews.size + 1}")
+                        },
+                    )
+                    activeViewId?.let { id ->
+                        DropdownMenuItem(
+                            text = { Text("Delete this view") },
+                            onClick = { viewsExpanded = false; onDeleteView(id); activeViewId = null },
+                        )
+                    }
+                }
+            }
+            TextButton(onClick = onClearSelection, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(if (state.selectedNodeIds.isEmpty()) "Select nodes" else "Done (${state.selectedNodeIds.size})")
             }
         }
 
@@ -584,6 +730,34 @@ private fun ServersInventoryPane(
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
+                                        // The same controller-derived freshness Overview and
+                                        // details show: cached data is never called offline.
+                                        state.credentialReadiness[rt.server.id]?.takeIf { it.requiresRepair() }?.let { readiness ->
+                                            Text(
+                                                text = "Credentials need repair: ${readiness.name}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = design.statusFault,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.semantics {
+                                                    stateDescription = "Credential readiness: ${readiness.name}; repair required"
+                                                },
+                                            )
+                                        }
+                                        state.nodeFreshness[rt.server.id]?.let { freshness ->
+                                            Text(
+                                                text = freshness.label(),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = when (freshness.status) {
+                                                    com.raulshma.grack.core.ssh.NodeFreshness.OFFLINE,
+                                                    com.raulshma.grack.core.ssh.NodeFreshness.STALE -> design.statusFault
+                                                    com.raulshma.grack.core.ssh.NodeFreshness.LIVE -> design.statusOk
+                                                    else -> mutedColor
+                                                },
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                     }
                                     if (metric != null) {
                                         Column(
@@ -643,17 +817,106 @@ private fun ServersInventoryPane(
                                                 .clearAndSetSemantics { },
                                         )
                                     }
-                                } else if (rt.lastError != null) {
+                                }
+                                val freshness = state.nodeFreshness[rt.server.id]
+                                if (rt.lastError != null &&
+                                    freshness?.status != com.raulshma.grack.core.ssh.NodeFreshness.PAUSED
+                                ) {
                                     Spacer(Modifier.height(6.dp))
                                     Text(
-                                        text = "Offline: ${rt.lastError}",
+                                        text = "Last attempt failed: ${rt.lastError}",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = if (isSelected) contentColor else design.statusFault,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                                    horizontalArrangement = Arrangement.End,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    state.bulkReceipts[rt.server.id]?.let { receipt ->
+                                        Text(
+                                            text = receipt,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (receipt.startsWith("Blocked") || receipt.startsWith("Failed")) {
+                                                design.statusFault
+                                            } else {
+                                                mutedColor
+                                            },
+                                            modifier = Modifier.weight(1f),
+                                            maxLines = 2,
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onTogglePinned(rt.server.id) },
+                                        modifier = Modifier.size(48.dp).testTag("inventory-pin-${rt.server.id}"),
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.PushPin,
+                                            contentDescription = if (rt.server.id in state.preferences.pinnedServerIds) {
+                                                "Unpin ${rt.server.name}"
+                                            } else {
+                                                "Pin ${rt.server.name}"
+                                            },
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onToggleSelected(rt.server.id) },
+                                        modifier = Modifier.size(48.dp).testTag("inventory-select-${rt.server.id}")
+                                            .semantics {
+                                                stateDescription = if (rt.server.id in state.selectedNodeIds) {
+                                                    "Selected"
+                                                } else {
+                                                    "Not selected"
+                                                }
+                                            },
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Check,
+                                            contentDescription = if (rt.server.id in state.selectedNodeIds) {
+                                                "Deselect ${rt.server.name}"
+                                            } else {
+                                                "Select ${rt.server.name}"
+                                            },
+                                            tint = if (rt.server.id in state.selectedNodeIds) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                        )
+                                    }
+                                }
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (state.selectedNodeIds.isNotEmpty()) {
+            Surface(
+                modifier = Modifier.fillMaxWidth().testTag("bulk-action-bar"),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                shadowElevation = 6.dp,
+            ) {
+                Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    Text(
+                        "${state.selectedNodeIds.size} node(s) selected",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            "Poll" to BulkNodeAction.POLL,
+                            "Wake" to BulkNodeAction.WAKE,
+                            "Check updates" to BulkNodeAction.CHECK_UPDATES,
+                        ).forEach { (label, action) ->
+                            Button(
+                                onClick = { onBulkAction(action) },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) { Text(label) }
                         }
                     }
                 }
@@ -667,6 +930,23 @@ private fun ServersInventoryPane(
  * of [ServersSortOption] entries. Rendered as the leading item of the inventory filter row;
  * the check column is reserved in every item so opening the menu never shifts label text.
  */
+@Composable
+private fun FilterChoiceChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(999.dp),
+        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.heightIn(min = 48.dp).testTag("inventory-filter-$label"),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp),
+        )
+    }
+}
+
 @Composable
 private fun InventorySortPill(
     selected: ServersSortOption,
@@ -738,17 +1018,22 @@ private fun ServerDetailPane(
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onOpenTerminal: (String, String?) -> Unit,
+    onOpenFiles: (String) -> Unit,
+    onOpenUpdates: (String) -> Unit,
+    onOpenAudit: (String) -> Unit,
     pendingWidgetAction: WidgetPendingContainerAction?,
     onConsumePendingWidgetAction: () -> Unit,
     viewModel: ServersViewModel,
     modifier: Modifier = Modifier,
 ) {
     val design = LocalGlassrackDesign.current
+    val clipboard = LocalClipboardManager.current
     val server = runtime.server
     var selectedTab by rememberSaveable(server.id) { mutableIntStateOf(0) }
     val tabs = listOf("Overview", "Containers", "Processes", "Services", "Network")
     var confirmPowerAction by remember { mutableStateOf<Boolean?>(null) }
     var confirmDeleteNode by remember { mutableStateOf(false) }
+    var showNodeActions by rememberSaveable(server.id) { mutableStateOf(false) }
 
     // Phase 5 (request #4): collapsing detail header. One state + one connection cover all
     // five detail tabs; showing a different node resets the header to expanded.
@@ -782,7 +1067,9 @@ private fun ServerDetailPane(
     }
     val heroActions = buildList {
         add(HeroActionItem("SSH", Icons.Rounded.Terminal) { onOpenTerminal(server.id, null) })
+        add(HeroActionItem("Actions", Icons.Rounded.MoreVert) { showNodeActions = true })
         add(HeroActionItem("Poll", Icons.Rounded.Refresh) { viewModel.pollServer(server) })
+        add(HeroActionItem("Reconnect", Icons.Rounded.RestartAlt) { viewModel.reconnectServer(server) })
         if (server.macAddress.isNotBlank()) {
             add(HeroActionItem("Wake", Icons.Rounded.Bolt) { viewModel.wakeServer(server) })
         }
@@ -882,6 +1169,7 @@ private fun ServerDetailPane(
                         append(" · ")
                         append(runtime.health.name)
                         runtime.latestMetric?.let { append(" · ${it.latencyMs}ms") }
+                        allState.nodeFreshness[server.id]?.let { append(" · ${it.label()}") }
                     },
                     containerColor = heroContainerColor,
                     contentColor = heroContentColor,
@@ -933,6 +1221,52 @@ private fun ServerDetailPane(
                     }
                 }
             }
+        }
+
+        allState.nodeFreshness[server.id]?.let { freshness ->
+            Text(
+                text = "Last successful sample: ${freshness.lastSuccessfulSampleLabel()}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+            )
+        }
+
+        com.raulshma.grack.core.model.NodeUpdateReport.fromJson(server.updateReportJson)?.maintenance?.let { maintenance ->
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = if (maintenance.isPending) {
+                    MaterialTheme.colorScheme.secondaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerLow
+                },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).semantics {
+                    stateDescription = "Maintenance status: ${maintenance.statusLabel()}"
+                },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "Maintenance: ${maintenance.statusLabel()}",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (maintenance.isPending) {
+                        TextButton(onClick = { viewModel.dismissMaintenance(server) }) { Text("Dismiss") }
+                    }
+                }
+            }
+        }
+        allState.maintenanceErrors[server.id]?.let { error ->
+            Text(
+                text = error,
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+            )
         }
 
         Row(
@@ -1050,6 +1384,43 @@ private fun ServerDetailPane(
             onDismiss = {
                 viewModel.dismissPendingWidgetAction(server)
                 onConsumePendingWidgetAction()
+            },
+        )
+    }
+
+    if (showNodeActions) {
+        NodeActionsSheet(
+            server = server,
+            onDismiss = { showNodeActions = false },
+            onOpenFiles = { showNodeActions = false; onOpenFiles(server.id) },
+            onOpenTerminal = { showNodeActions = false; onOpenTerminal(server.id, null) },
+            onReconnect = { showNodeActions = false; viewModel.reconnectServer(server) },
+            onUpdates = { showNodeActions = false; onOpenUpdates(server.id) },
+            onLogsServices = {
+                showNodeActions = false
+                selectedTab = 3
+                headerState.expandAnimated()
+            },
+            onAudit = { showNodeActions = false; onOpenAudit(server.name) },
+            onTunnels = {
+                showNodeActions = false
+                selectedTab = 4
+                headerState.expandAnimated()
+            },
+            onWake = { showNodeActions = false; viewModel.wakeServer(server) },
+            onEdit = { showNodeActions = false; onEdit() },
+            onDelete = {
+                showNodeActions = false
+                if (requiresConfirmation(actionIsDestructive = true, prefs = allState.preferences)) {
+                    confirmDeleteNode = true
+                } else {
+                    onDelete()
+                }
+            },
+            onCopyHost = {
+                showNodeActions = false
+                clipboard.setText(AnnotatedString("ssh ${server.username}@${server.primaryHost} -p ${server.port}"))
+                viewModel.setServerMessage(server.id, "Copied SSH endpoint for ${server.name}")
             },
         )
     }
@@ -1727,7 +2098,8 @@ private fun MetricHistorySection(
         }
         if (pausedReasons.isNotEmpty()) {
             Text(
-                text = "Polling paused — history builds when polling resumes.",
+                text = "Polling paused (${pausedReasons.joinToString(", ") { com.raulshma.grack.core.ssh.describePausedReason(it) }}) — " +
+                    "history builds when polling resumes.",
                 style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -3178,4 +3550,151 @@ private fun HostKeyChallengeDialog(
             }
         },
     )
+}
+
+/** Global runtime/status view of saved tunnels, backed by controller-owned active state. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GlobalTunnelsSheet(
+    tunnels: List<PortForwardTunnel>,
+    servers: List<Server>,
+    activeTunnelIds: Set<String>,
+    runtimeByServer: Map<String, NetworkState>,
+    onCopyEndpoint: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onToggle: (PortForwardTunnel, Server) -> Unit,
+    onMessage: (String, String) -> Unit,
+) {
+    val byId = servers.associateBy { it.id }
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().heightIn(max = 480.dp),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item { Text("Active & Saved Tunnels", style = MaterialTheme.typography.titleLarge) }
+            if (tunnels.isEmpty()) {
+                item {
+                    Text(
+                        "No saved tunnels. Define one in a node's Network tab.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            itemsIndexed(tunnels) { _, tunnel ->
+                val server = byId[tunnel.serverId]
+                val active = tunnel.id in activeTunnelIds
+                val runtime = runtimeByServer[tunnel.serverId]?.tunnelStates?.get(tunnel.id)
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth().testTag("global-tunnel-${tunnel.id}"),
+                ) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("${tunnel.label} · ${server?.name ?: tunnel.serverId}", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "localhost:${tunnel.localPort} → ${tunnel.remoteHost}:${tunnel.remotePort}",
+                            style = MaterialTheme.typography.labelSmall.merge(LocalGlassrackDesign.current.monoNumericStyle),
+                        )
+                        Text(
+                            text = when {
+                                runtime?.lastError != null -> "Error: ${runtime.lastError}"
+                                active -> "Active · bound to ${runtime?.boundLocalPort ?: tunnel.localPort}"
+                                else -> "Saved · not started"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (runtime?.lastError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (server != null) {
+                                Button(
+                                    onClick = { onToggle(tunnel, server) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) { Text(if (active) "Stop" else "Start") }
+                            }
+                            TextButton(
+                                onClick = {
+                                    val endpoint = "localhost:${tunnel.localPort}"
+                                    onCopyEndpoint(endpoint)
+                                    onMessage(tunnel.serverId, "Copied $endpoint")
+                                },
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) { Text("Copy endpoint") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * One node-scoped launcher: every related action stays anchored to [server], and only the
+ * safe node id crosses a navigation boundary. Each row is a 48dp target with a real label.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun NodeActionsSheet(
+    server: Server,
+    onDismiss: () -> Unit,
+    onOpenFiles: () -> Unit,
+    onOpenTerminal: () -> Unit,
+    onReconnect: () -> Unit,
+    onUpdates: () -> Unit,
+    onLogsServices: () -> Unit,
+    onAudit: () -> Unit,
+    onTunnels: () -> Unit,
+    onWake: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+    onCopyHost: () -> Unit,
+) {
+    val actions = listOf(
+        Triple("Files", Icons.Rounded.Folder, onOpenFiles),
+        Triple("SSH", Icons.Rounded.Terminal, onOpenTerminal),
+        Triple("Reconnect", Icons.Rounded.RestartAlt, onReconnect),
+        Triple("Updates", Icons.Rounded.SystemUpdate, onUpdates),
+        Triple("Logs & services", Icons.Rounded.History, onLogsServices),
+        Triple("Audit", Icons.Rounded.ReceiptLong, onAudit),
+        Triple("Tunnels & network", Icons.Rounded.Lan, onTunnels),
+        Triple("Wake", Icons.Rounded.Bolt, onWake),
+        Triple("Edit", Icons.Rounded.Edit, onEdit),
+        Triple("Delete", Icons.Rounded.Delete, onDelete),
+        Triple("Copy host", Icons.Rounded.ContentCopy, onCopyHost),
+    )
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().heightIn(max = 480.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            item {
+                Text(
+                    text = "Actions · ${server.name}",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            itemsIndexed(actions) { _, (label, icon, action) ->
+                Surface(
+                    onClick = action,
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("node-action-$label"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Icon(icon, contentDescription = null)
+                        Text(label, style = MaterialTheme.typography.bodyLarge)
+                    }
+                }
+            }
+        }
+    }
 }

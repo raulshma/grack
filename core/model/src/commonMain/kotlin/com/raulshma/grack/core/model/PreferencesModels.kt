@@ -82,6 +82,23 @@ data class TerminalAppearance(
     val customExtraKeys: List<String> = listOf("ESC", "TAB", "CTRL", "ALT", "UP", "DOWN", "LEFT", "RIGHT", "|", "~", "/", "-", ":", "CTRL_C"),
 )
 
+/** Bounds for persisted inventory triage state (also enforced on backup import). */
+const val MAX_SAVED_INVENTORY_VIEWS: Int = 12
+const val MAX_PINNED_NODES: Int = 50
+
+/** Named inventory filters. Stored as plain strings/ids — never a command or credential. */
+@Immutable
+@Serializable
+data class SavedInventoryView(
+    val id: String,
+    val name: String,
+    val searchQuery: String = "",
+    val selectedTag: String = "All",
+    val health: String = "ALL",
+    val freshness: String = "ALL",
+    val updateState: String = "ALL",
+)
+
 @Immutable
 @Serializable
 data class UserPreferences(
@@ -106,6 +123,10 @@ data class UserPreferences(
     val lastFilesServerId: String? = null,
     /** Last browsed remote directory per node; keyed by safe node id, never a credential. */
     val lastFilesPathsByServerId: Map<String, String> = emptyMap(),
+    /** Bounded named inventory views; included in encrypted backups via preferences. */
+    val savedInventoryViews: List<SavedInventoryView> = emptyList(),
+    /** Node ids pinned to the top of the inventory; bounded and validated on import. */
+    val pinnedServerIds: List<String> = emptyList(),
 )
 
 /**

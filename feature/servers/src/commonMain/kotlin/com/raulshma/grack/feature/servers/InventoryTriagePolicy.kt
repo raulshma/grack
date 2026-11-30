@@ -1,0 +1,73 @@
+package com.raulshma.grack.feature.servers
+
+import com.raulshma.grack.core.model.NodeUpdateReport
+import com.raulshma.grack.core.model.Server
+import com.raulshma.grack.core.model.SavedInventoryView
+import com.raulshma.grack.core.model.ServerHealth
+import com.raulshma.grack.core.model.ServerRuntimeState
+import com.raulshma.grack.core.ssh.NodeFreshness
+import com.raulshma.grack.core.ssh.NodeFreshnessState
+
+/** AND-combined inventory filters. String names map to saved-view fields in preferences. */
+data class InventoryFilters(
+    val text: String = "",
+    val tag: String = "All",
+    val health: String = "ALL",
+    val freshness: String = "ALL",
+    val updateState: String = "ALL",
+)
+
+val InventoryHealthOptions = listOf("ALL", "ONLINE", "WARNING", "OFFLINE", "CONNECTING", "UNKNOWN")
+val InventoryFreshnessOptions = listOf("ALL", "LIVE", "CACHED", "STALE", "OFFLINE", "PAUSED", "UNKNOWN")
+val InventoryUpdateOptions = listOf("ALL", "PENDING", "CLEAR", "UNSCANNED")
+
+/**
+ * Search covers every endpoint a human might paste: primary host, fallback host and the
+ * resolved jump endpoint. All five filter dimensions combine with AND.
+ */
+fun filterInventory(
+    entries: List<ServerRuntimeState>,
+    filters: InventoryFilters,
+    freshness: Map<String, NodeFreshnessState> = emptyMap(),
+    allServers: List<Server> = emptyList(),
+): List<ServerRuntimeState> {
+    val byId = allServers.associateBy { it.id }
+    val query = filters.text.trim().lowercase()
+    return entries.filter { rt ->
+        val server = rt.server
+        val jumpEndpoint = server.jumpHostServerId?.let { byId[it]?.primaryHost }.orEmpty()
+        val textOk = query.isEmpty() || listOf(
+            server.name, server.primaryHost, server.fallbackHost, jumpEndpoint,
+            server.groupTag, server.notes,
+        ).any { it.contains(query, ignoreCase = true) } || server.tags.any { it.contains(query, ignoreCase = true) }
+        val tagOk = filters.tag == "All" || server.groupTag == filters.tag || filters.tag in server.tags
+        val healthOk = filters.health == "ALL" || rt.health.name == filters.health
+        val freshnessOk = filters.freshness == "ALL" ||
+            freshness[server.id]?.status?.name == filters.freshness
+        val report = NodeUpdateReport.fromJson(server.updateReportJson)
+        val updateOk = when (filters.updateState) {
+            "ALL" -> true
+            "PENDING" -> report?.hasAnyUpdates == true
+            "CLEAR" -> report != null && !report.hasAnyUpdates
+            "UNSCANNED" -> report == null
+            else -> true
+        }
+        textOk && tagOk && healthOk && freshnessOk && updateOk
+    }
+}
+
+/** Pinned nodes float to the top; ordering inside each group is left to the sort policy. */
+fun pinInventory(entries: List<ServerRuntimeState>, pinnedIds: Set<String>): List<ServerRuntimeState> {
+    if (pinnedIds.isEmpty()) return entries
+    val pinned = entries.filter { it.server.id in pinnedIds }
+    val rest = entries.filterNot { it.server.id in pinnedIds }
+    return pinned + rest
+}
+
+fun SavedInventoryView.toFilters() = InventoryFilters(
+    text = searchQuery,
+    tag = selectedTag,
+    health = health,
+    freshness = freshness,
+    updateState = updateState,
+)

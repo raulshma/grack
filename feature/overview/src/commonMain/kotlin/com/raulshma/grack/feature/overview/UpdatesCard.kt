@@ -250,8 +250,11 @@ fun UpdatesSheet(
     onApplyOs: (Server) -> Unit,
     onUpdateStack: (Server, projectName: String, workingDir: String?, configFiles: String?) -> Unit,
     onPullContainer: (Server, ContainerInfo) -> Unit,
+    onShowAllNodes: () -> Unit = {},
 ) {
     val design = LocalGlassrackDesign.current
+    val shownServers = state.focusedServerId?.let { id -> state.servers.filter { it.id == id } }
+        ?: state.servers
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
@@ -269,7 +272,19 @@ fun UpdatesSheet(
                 onAction = onScanNow,
             )
 
-            if (state.servers.isEmpty()) {
+            state.focusedServerId?.let { focusId ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "Focused on ${state.servers.firstOrNull { it.id == focusId }?.name ?: focusId}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onShowAllNodes) { Text("Show all nodes") }
+                }
+            }
+
+            if (shownServers.isEmpty()) {
                 Text(
                     text = "Add a node to scan for updates.",
                     style = MaterialTheme.typography.bodyMedium,
@@ -282,7 +297,7 @@ fun UpdatesSheet(
                         .height(420.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(state.servers, key = { it.id }) { server ->
+                    items(shownServers, key = { it.id }) { server ->
                         val report = state.reports[server.id]
                         val health = state.serverHealth[server.id]
                         val busy = server.id in state.busyServerIds

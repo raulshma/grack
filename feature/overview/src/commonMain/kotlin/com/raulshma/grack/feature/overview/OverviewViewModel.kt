@@ -26,6 +26,7 @@ import com.raulshma.grack.core.model.currentTimeEpochMs
 import com.raulshma.grack.core.model.requiresConfirmation
 import com.raulshma.grack.core.ssh.CommandResolver
 import com.raulshma.grack.core.ssh.HomelabController
+import com.raulshma.grack.core.ssh.NodeFreshnessState
 import com.raulshma.grack.core.ssh.OperationIntent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -102,6 +103,8 @@ data class OverviewUiState(
     val selectedDashboardId: String = "dash-main",
     val tiles: List<DashboardTile> = emptyList(),
     val servers: Map<String, ServerRuntimeState> = emptyMap(),
+    /** Shared, controller-derived freshness; never recomputed from composition time. */
+    val nodeFreshness: Map<String, NodeFreshnessState> = emptyMap(),
     val activeJobs: List<ActiveJob> = emptyList(),
     val auditEntries: List<AuditEntry> = emptyList(),
     val alerts: List<AppAlert> = emptyList(),
@@ -136,6 +139,7 @@ data class OverviewDashboardContent(
  */
 data class OverviewEnvironment(
     val servers: Map<String, ServerRuntimeState> = emptyMap(),
+    val nodeFreshness: Map<String, NodeFreshnessState> = emptyMap(),
     val activeJobs: List<ActiveJob> = emptyList(),
     val auditEntries: List<AuditEntry> = emptyList(),
     val alerts: List<AppAlert> = emptyList(),
@@ -204,6 +208,7 @@ fun assembleOverviewUiState(
     selectedDashboardId = content.selectedDashboardId,
     tiles = content.tiles,
     servers = environment.servers,
+    nodeFreshness = environment.nodeFreshness,
     activeJobs = environment.activeJobs,
     auditEntries = environment.auditEntries,
     alerts = environment.alerts,
@@ -392,17 +397,20 @@ class OverviewViewModel(
     private val environment: StateFlow<OverviewEnvironment> =
         combine(
             controller.runtimeStates,
+            controller.nodeFreshness,
             repository.activeJobs,
             repository.auditEntries,
             controller.activeAlerts,
             repository.preferences,
-        ) { servers, jobs, audits, alerts, prefs ->
+        ) { arr ->
+            @Suppress("UNCHECKED_CAST")
             OverviewEnvironment(
-                servers = servers,
-                activeJobs = jobs,
-                auditEntries = audits,
-                alerts = alerts,
-                preferences = prefs,
+                servers = arr[0] as Map<String, ServerRuntimeState>,
+                nodeFreshness = arr[1] as Map<String, NodeFreshnessState>,
+                activeJobs = arr[2] as List<ActiveJob>,
+                auditEntries = arr[3] as List<AuditEntry>,
+                alerts = arr[4] as List<AppAlert>,
+                preferences = arr[5] as UserPreferences,
             )
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), OverviewEnvironment())
 

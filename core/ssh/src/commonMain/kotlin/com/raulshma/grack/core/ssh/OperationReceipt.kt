@@ -86,6 +86,18 @@ data class OperationReceipt(
     }
 }
 
+/**
+ * The single audit entry written by one binary transfer. Feature-level receipts use this
+ * instead of measuring a second, approximate operation or querying the ledger by title.
+ */
+data class FileTransferAuditReceipt(
+    val bytesTransferred: Long,
+    val outcome: AuditOutcome,
+    val durationMs: Long,
+    val auditId: String?,
+    val error: String? = null,
+)
+
 /** A multi-command scan: its report plus the receipt of everything it dispatched. */
 data class NodeUpdateOperationResult(
     val report: com.raulshma.grack.core.model.NodeUpdateReport,

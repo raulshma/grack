@@ -8,6 +8,8 @@ import com.raulshma.grack.core.model.Snippet
 import com.raulshma.grack.core.model.TerminalAppearance
 import com.raulshma.grack.core.model.UserPreferences
 import com.raulshma.grack.core.ssh.HomelabController
+import com.raulshma.grack.core.ssh.extractRunbookVariables
+import com.raulshma.grack.core.ssh.substituteRunbookVariables
 import com.raulshma.grack.core.terminal.ExtraKeyCode
 import com.raulshma.grack.core.terminal.ManagedTerminalTab
 import com.raulshma.grack.core.terminal.TerminalConnectionState
@@ -346,11 +348,8 @@ class TerminalViewModel(
     fun setShowHistory(show: Boolean) { _showHistory.value = show }
 
     fun triggerSnippet(snippet: Snippet) {
-        val vars = Regex("""\{\{([a-zA-Z0-9_]+)\}\}""")
-            .findAll(snippet.commandTemplate)
-            .map { it.groupValues[1] }
-            .distinct()
-            .toList()
+        // One resolver for Terminal and Settings runbooks; identical prompts and substitution.
+        val vars = extractRunbookVariables(snippet.commandTemplate)
         _showSnippets.value = false
         if (vars.isEmpty()) {
             requestSnippetExecution(snippet, snippet.commandTemplate)
@@ -361,10 +360,7 @@ class TerminalViewModel(
 
     fun submitSnippetWithVars(values: Map<String, String>) {
         val (snippet, _) = _pendingVars.value ?: return
-        var cmd = snippet.commandTemplate
-        values.forEach { (k, v) ->
-            cmd = cmd.replace("{{$k}}", v)
-        }
+        val cmd = substituteRunbookVariables(snippet.commandTemplate, values)
         _pendingVars.value = null
         requestSnippetExecution(snippet, cmd)
     }

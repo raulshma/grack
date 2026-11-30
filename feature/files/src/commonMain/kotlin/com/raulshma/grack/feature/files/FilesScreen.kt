@@ -10,11 +10,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
@@ -26,7 +29,10 @@ import androidx.compose.material.icons.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -37,7 +43,9 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -57,9 +65,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.backhandler.BackHandler
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -99,6 +110,7 @@ fun FilesScreen(
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val fileStates by viewModel.fileStates.collectAsState()
+    val transferReceipts by viewModel.transferReceipts.collectAsState()
     val prefs = uiState.preferences
     val design = LocalGlassrackDesign.current
     val requestedId = selectedServerId ?: uiState.selectedServerId
@@ -126,7 +138,10 @@ fun FilesScreen(
     }
 
     var nodeMenuExpanded by remember { mutableStateOf(false) }
-    var pendingDownloadEntry by remember(server?.id) { mutableStateOf<com.raulshma.grack.core.model.RemoteFileEntry?>(null) }
+    var showTransferReceipts by remember { mutableStateOf(false) }
+    var transferOverwriteConfirmed by remember { mutableStateOf(false) }
+    var pendingDownloadEntry by remember { mutableStateOf<com.raulshma.grack.core.model.RemoteFileEntry?>(null) }
+    var pendingDownloadServerId by remember { mutableStateOf<String?>(null) }
     var fileSearch by remember(server?.id) { mutableStateOf("") }
     var fileSort by remember(server?.id) { mutableStateOf(RemoteFileSort.NAME) }
     var sortExpanded by remember { mutableStateOf(false) }
@@ -139,8 +154,6 @@ fun FilesScreen(
     var copyTargetId by remember(server?.id) { mutableStateOf<String?>(null) }
     var copyTargetDir by remember(server?.id) { mutableStateOf("/") }
     var copyTargetError by remember(server?.id) { mutableStateOf(false) }
-    var copyOverwriteConfirmed by remember(server?.id) { mutableStateOf(false) }
-    var copyLargeConfirmed by remember(server?.id) { mutableStateOf(false) }
     var showNewFolderDialog by remember(server?.id) { mutableStateOf(false) }
     var newFolderName by remember(server?.id) { mutableStateOf("") }
     var renameTargetPath by remember(server?.id) { mutableStateOf<String?>(null) }
@@ -152,6 +165,10 @@ fun FilesScreen(
         filterAndSortRemoteFiles(netFiles.files, fileSearch, fileSort)
     }
 
+    LaunchedEffect(netFiles.pendingTransferConfirmation) {
+        transferOverwriteConfirmed = false
+    }
+
     LaunchedEffect(server?.id, netFiles.currentPath) {
         pathInput = netFiles.currentPath
         pathError = false
@@ -159,8 +176,6 @@ fun FilesScreen(
         // navigating elsewhere must not carry them into a copy action.
         selectedPaths = emptySet()
         copyDialogOpen = false
-        copyOverwriteConfirmed = false
-        copyLargeConfirmed = false
         showNewFolderDialog = false
         renameTargetPath = null
         moveDialogOpen = false
@@ -171,9 +186,12 @@ fun FilesScreen(
         dialogSettings = FileKitDialogSettings.createDefault(),
     ) { destination ->
         val entry = pendingDownloadEntry
+        val sourceServerId = pendingDownloadServerId
         pendingDownloadEntry = null
-        if (destination != null && entry != null && server != null) {
-            viewModel.prepareFileDownload(server, entry, destination)
+        pendingDownloadServerId = null
+        val sourceServer = uiState.servers.firstOrNull { it.id == sourceServerId }
+        if (destination != null && entry != null && sourceServer != null) {
+            viewModel.prepareFileDownload(sourceServer, entry, destination)
         }
     }
     val pickerLauncher = rememberFilePickerLauncher(
@@ -183,6 +201,31 @@ fun FilesScreen(
         if (source != null && server != null) {
             viewModel.prepareFileUpload(server, source)
         }
+    }
+
+    if (showTransferReceipts) {
+        TransferReceiptsSheet(
+            receipts = transferReceipts,
+            onDismiss = { showTransferReceipts = false },
+            onRetryFailed = {
+                showTransferReceipts = false
+                viewModel.retryFailedTransfers()
+            },
+            onRetry = { receipt ->
+                showTransferReceipts = false
+                val payload = receipt.retry
+                if (payload is FileTransferRetryPayload.Download) {
+                    pendingDownloadServerId = payload.serverId
+                    pendingDownloadEntry = payload.entry
+                    saverLauncher.launch(
+                        suggestedName = payload.entry.name,
+                        extension = payload.entry.name.substringAfterLast('.', "").ifEmpty { null },
+                    )
+                } else {
+                    viewModel.retryTransfer(receipt.id)
+                }
+            },
+        )
     }
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -215,6 +258,20 @@ fun FilesScreen(
                         )
                     }
                 }
+            }
+            IconButton(
+                onClick = { showTransferReceipts = true },
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("transfer-receipts-button")
+                    .semantics {
+                        stateDescription = "${transferReceipts.size} retained transfer receipt(s)"
+                    },
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ReceiptLong,
+                    contentDescription = "Transfer receipts",
+                )
             }
         }
 
@@ -271,11 +328,7 @@ fun FilesScreen(
                         TextButton(onClick = { selectedPaths = emptySet() }) { Text("Clear") }
                         FilledTonalButton(
                             enabled = !prefs.safeReadOnlyMode,
-                            onClick = {
-                                copyOverwriteConfirmed = false
-                                copyLargeConfirmed = false
-                                copyDialogOpen = true
-                            },
+                            onClick = { copyDialogOpen = true },
                         ) { Text("Copy to node…") }
                     }
                     Row(
@@ -668,82 +721,39 @@ fun FilesScreen(
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 )
                                             }
-                                            Row(
-                                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                            ) {
-                                                if (!entry.isDirectory) {
-                                                    TransferPill(
-                                                        label = "Download",
-                                                        icon = Icons.Rounded.FileDownload,
-                                                        containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                        onClick = {
-                                                            pendingDownloadEntry = entry
-                                                            saverLauncher.launch(
-                                                                suggestedName = entry.name,
-                                                                extension = entry.name.substringAfterLast('.', "").ifEmpty { null },
-                                                            )
-                                                        },
+                                            val isSelected = entry.fullPath in selectedPaths
+                                            FileActionsOverflow(
+                                                entry = entry,
+                                                selected = isSelected,
+                                                readOnly = prefs.safeReadOnlyMode,
+                                                onDownload = {
+                                                    pendingDownloadServerId = server.id
+                                                    pendingDownloadEntry = entry
+                                                    saverLauncher.launch(
+                                                        suggestedName = entry.name,
+                                                        extension = entry.name.substringAfterLast('.', "").ifEmpty { null },
                                                     )
-                                                    TransferPill(
-                                                        label = "Edit",
-                                                        icon = null,
-                                                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                                                        onClick = { viewModel.openRemoteFile(server, entry.fullPath) },
-                                                    )
-                                                    val isSelected = entry.fullPath in selectedPaths
-                                                    TransferPill(
-                                                        enabled = !prefs.safeReadOnlyMode,
-                                                        label = if (isSelected) "Selected" else "Copy",
-                                                        icon = null,
-                                                        containerColor = if (isSelected) {
-                                                            MaterialTheme.colorScheme.tertiaryContainer
-                                                        } else {
-                                                            MaterialTheme.colorScheme.surfaceContainerHigh
-                                                        },
-                                                        contentColor = if (isSelected) {
-                                                            MaterialTheme.colorScheme.onTertiaryContainer
-                                                        } else {
-                                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                                        },
-                                                        onClick = {
-                                                            selectedPaths = if (isSelected) {
-                                                                selectedPaths - entry.fullPath
-                                                            } else {
-                                                                selectedPaths + entry.fullPath
-                                                            }
-                                                        },
-                                                    )
-                                                }
-                                                TransferPill(
-                                                    enabled = !prefs.safeReadOnlyMode,
-                                                    label = "Rename",
-                                                    icon = null,
-                                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    onClick = {
-                                                        renameTargetPath = entry.fullPath
-                                                        renameName = entry.name
-                                                    },
+                                                },
+                                                onEdit = { viewModel.openRemoteFile(server, entry.fullPath) },
+                                                onToggleSelect = {
+                                                    selectedPaths = if (isSelected) {
+                                                        selectedPaths - entry.fullPath
+                                                    } else {
+                                                        selectedPaths + entry.fullPath
+                                                    }
+                                                },
+                                                onRename = {
+                                                    renameTargetPath = entry.fullPath
+                                                    renameName = entry.name
+                                                },
+                                                onDelete = { viewModel.requestDelete(server, listOf(entry.fullPath)) },
+                                            )
+                                            if (entry.isDirectory) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.ChevronRight,
+                                                    contentDescription = "Open directory",
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 )
-                                                TransferPill(
-                                                    enabled = !prefs.safeReadOnlyMode,
-                                                    label = "Delete",
-                                                    icon = null,
-                                                    containerColor = MaterialTheme.colorScheme.errorContainer,
-                                                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                                                    onClick = { viewModel.requestDelete(server, listOf(entry.fullPath)) },
-                                                )
-                                                if (entry.isDirectory) {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.ChevronRight,
-                                                        contentDescription = "Open directory",
-                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    )
-                                                }
                                             }
                                         }
                                     }
@@ -848,43 +858,106 @@ fun FilesScreen(
             }
         }
 
-        // Size gate: anything above 100 MB needs an explicit confirmation.
+        // Size gate plus upload/node-copy conflict preflight. Downloads stay chooser-mediated:
+        // this dialog never claims to detect collisions in the system-selected local destination.
         netFiles.pendingTransferConfirmation?.let { pending ->
             val direction = pending.direction
+            val targetName = uiState.servers.firstOrNull { it.id == pending.targetServerId }?.name
+            val collisions = pending.collisionTargetPaths
+            val consent = if (transferOverwriteConfirmed) collisions else emptySet()
             AlertDialog(
                 onDismissRequest = { viewModel.dismissPendingTransfer(server.id) },
                 shape = RoundedCornerShape(28.dp),
                 title = {
                     Text(
-                        text = if (direction == FileTransferDirection.DOWNLOAD) "Download Large File?" else "Upload Large File?",
+                        text = when (direction) {
+                            FileTransferDirection.DOWNLOAD -> "Download Large File?"
+                            FileTransferDirection.UPLOAD -> "Confirm Upload"
+                            FileTransferDirection.NODE_TO_NODE -> "Confirm Node Copy"
+                        },
                         style = MaterialTheme.typography.headlineSmall,
                     )
                 },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(
+                        modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (direction != FileTransferDirection.NODE_TO_NODE) {
+                            Text(
+                                text = "${Formatters.formatBytes(pending.totalBytes, prefs.storageUnit)} — ${pending.localName}",
+                                style = MaterialTheme.typography.titleMedium.merge(design.monoNumericStyle),
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
                         Text(
-                            text = "${Formatters.formatBytes(pending.totalBytes, prefs.storageUnit)} — ${pending.localName}",
-                            style = MaterialTheme.typography.titleMedium.merge(LocalGlassrackDesign.current.monoNumericStyle),
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = if (direction == FileTransferDirection.DOWNLOAD) {
-                                "Streams ${pending.remotePath} from ${server.name} to the picked location on this device."
-                            } else {
-                                "Streams ${pending.localName} to ${pending.remotePath} on ${server.name}. " +
-                                    "Overwriting keeps the previous content at a .bak backup."
+                            text = when (direction) {
+                                FileTransferDirection.DOWNLOAD ->
+                                    "Streams ${pending.remotePath} from ${server.name}. The system saver chooses the local destination and handles any existing-file choice."
+                                FileTransferDirection.UPLOAD ->
+                                    "Streams ${pending.localName} to ${pending.remotePath} on ${server.name}."
+                                FileTransferDirection.NODE_TO_NODE ->
+                                    "${pending.targets.size} file(s) to ${targetName ?: "the selected node"}. " +
+                                        if (pending.requiresSizeConfirmation) {
+                                            "This confirms the selected files over 100 MB."
+                                        } else {
+                                            "Review destination conflicts before copying."
+                                        }
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        if (collisions.isNotEmpty()) {
+                            Text(
+                                text = "Existing destinations — skipped unless overwrite is approved:",
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                            collisions.forEach { path ->
+                                Text(
+                                    text = path,
+                                    style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(
+                                    checked = transferOverwriteConfirmed,
+                                    onCheckedChange = { transferOverwriteConfirmed = it },
+                                )
+                                Text("Overwrite only the destinations listed above")
+                            }
+                            Text(
+                                text = "Each approved overwrite keeps the previous content at <target>.bak.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        val newCount = pending.targets.count { it.disposition == TransferDisposition.NEW }
+                        if (direction == FileTransferDirection.NODE_TO_NODE && newCount > 0) {
+                            Text(
+                                text = "$newCount new destination(s) will be copied. " +
+                                    "Unapproved collisions are skipped without an operation audit.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 },
                 confirmButton = {
                     Button(
                         shape = RoundedCornerShape(999.dp),
-                        onClick = { viewModel.confirmPendingTransfer(server.id) },
+                        onClick = { viewModel.confirmPendingTransfer(server.id, consent) },
                     ) {
-                        Text(if (direction == FileTransferDirection.DOWNLOAD) "Download Anyway" else "Upload Anyway")
+                        Text(
+                            when {
+                                direction == FileTransferDirection.DOWNLOAD -> "Download Anyway"
+                                direction == FileTransferDirection.UPLOAD && collisions.isNotEmpty() && consent.isEmpty() ->
+                                    "Upload (skip existing)"
+                                direction == FileTransferDirection.NODE_TO_NODE && collisions.isNotEmpty() && consent.isEmpty() ->
+                                    "Copy (skip existing)"
+                                direction == FileTransferDirection.NODE_TO_NODE -> "Copy"
+                                else -> "Upload Anyway"
+                            },
+                        )
                     }
                 },
                 dismissButton = {
@@ -899,7 +972,6 @@ fun FilesScreen(
             val targets = uiState.servers.filter { it.id != server.id }
             val target = targets.firstOrNull { it.id == copyTargetId }
             val resolvedDir = normalizeRemotePath(copyTargetDir)
-            val needsLargeConfirm = requiresCopyConfirmation(netFiles.files, selectedPaths)
             AlertDialog(
                 onDismissRequest = { copyDialogOpen = false },
                 shape = RoundedCornerShape(28.dp),
@@ -953,28 +1025,17 @@ fun FilesScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(
-                                checked = copyOverwriteConfirmed,
-                                onCheckedChange = { copyOverwriteConfirmed = it },
-                            )
-                            Text("Overwrite existing targets (previous content kept as .bak)")
-                        }
-                        if (needsLargeConfirm) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Checkbox(
-                                    checked = copyLargeConfirmed,
-                                    onCheckedChange = { copyLargeConfirmed = it },
-                                )
-                                Text("A selected file is over 100 MB — copy anyway")
-                            }
-                        }
+                        Text(
+                            text = "Destination conflicts and the 100 MB size gate are checked next. " +
+                                "Existing targets are skipped unless you explicitly approve them.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 },
                 confirmButton = {
                     Button(
-                        enabled = target != null && selectedPaths.isNotEmpty() && copyOverwriteConfirmed &&
-                            (!needsLargeConfirm || copyLargeConfirmed),
+                        enabled = target != null && selectedPaths.isNotEmpty(),
                         shape = RoundedCornerShape(999.dp),
                         onClick = {
                             if (resolvedDir == null) {
@@ -982,19 +1043,13 @@ fun FilesScreen(
                             } else if (target != null) {
                                 viewModel.copyFilesToNode(server, selectedPaths.toList(), target, resolvedDir)
                                 selectedPaths = emptySet()
-                                copyOverwriteConfirmed = false
-                                copyLargeConfirmed = false
                                 copyDialogOpen = false
                             }
                         },
                     ) { Text("Copy") }
                 },
                 dismissButton = {
-                    TextButton(onClick = {
-                        copyOverwriteConfirmed = false
-                        copyLargeConfirmed = false
-                        copyDialogOpen = false
-                    }) { Text("Cancel") }
+                    TextButton(onClick = { copyDialogOpen = false }) { Text("Cancel") }
                 },
             )
         }
@@ -1185,7 +1240,10 @@ private fun ActiveTransferRow(
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().semantics {
+                stateDescription = "Transfer ${transfer.localFileName}: ${transfer.percent}% complete, " +
+                    if (isNodeCopy) "node copy" else if (isDownload) "download" else "upload"
+            },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -1253,37 +1311,259 @@ private fun ActiveTransferRow(
     }
 }
 
-/** Small clickable pill used for the per-file Download/Edit affordances. */
+/** A single 48dp overflow affordance; the sheet keeps file rows dense without hiding actions. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun TransferPill(
+internal fun FileActionsOverflow(
+    entry: com.raulshma.grack.core.model.RemoteFileEntry,
+    selected: Boolean,
+    readOnly: Boolean,
+    onDownload: () -> Unit,
+    onEdit: () -> Unit,
+    onToggleSelect: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var showActions by remember(entry.fullPath) { mutableStateOf(false) }
+    val actionState = buildString {
+        if (selected) append("Selected for node copy. ")
+        if (entry.isDirectory) append("Folder; download, edit and select are unavailable. ")
+        if (readOnly) append("Safe Read-Only Mode; node copy selection, rename and delete are unavailable.")
+        if (isEmpty()) append("File actions available.")
+    }
+    IconButton(
+        onClick = { showActions = true },
+        modifier = Modifier
+            .size(48.dp)
+            .semantics { stateDescription = actionState },
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.MoreVert,
+            contentDescription = "Actions for ${entry.name}",
+        )
+    }
+    if (showActions) {
+        ModalBottomSheet(onDismissRequest = { showActions = false }) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(entry.name, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = entry.fullPath,
+                    style = MaterialTheme.typography.labelSmall.merge(LocalGlassrackDesign.current.monoNumericStyle),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (!entry.isDirectory) {
+                    FileActionItem(
+                        label = "Download",
+                        icon = Icons.Rounded.FileDownload,
+                        stateDescription = "Opens the system saver for ${entry.name}",
+                        onClick = {
+                            showActions = false
+                            onDownload()
+                        },
+                    )
+                    FileActionItem(
+                        label = "Edit",
+                        icon = Icons.Rounded.Edit,
+                        stateDescription = "Opens ${entry.name} in the text editor",
+                        onClick = {
+                            showActions = false
+                            onEdit()
+                        },
+                    )
+                    FileActionItem(
+                        label = if (selected) "Deselect for node copy" else "Select for node copy",
+                        icon = Icons.Rounded.Sync,
+                        enabled = !readOnly,
+                        stateDescription = when {
+                            readOnly -> "Unavailable in Safe Read-Only Mode"
+                            selected -> "Selected for node copy"
+                            else -> "Not selected for node copy"
+                        },
+                        onClick = {
+                            showActions = false
+                            onToggleSelect()
+                        },
+                    )
+                }
+                FileActionItem(
+                    label = "Rename",
+                    icon = Icons.Rounded.DriveFileRenameOutline,
+                    enabled = !readOnly,
+                    stateDescription = if (readOnly) "Unavailable in Safe Read-Only Mode" else "Renames ${entry.name}",
+                    onClick = {
+                        showActions = false
+                        onRename()
+                    },
+                )
+                FileActionItem(
+                    label = "Delete",
+                    icon = Icons.Rounded.DeleteOutline,
+                    enabled = !readOnly,
+                    destructive = true,
+                    stateDescription = if (readOnly) "Unavailable in Safe Read-Only Mode" else "Deletes ${entry.name}",
+                    onClick = {
+                        showActions = false
+                        onDelete()
+                    },
+                )
+                Spacer(Modifier.height(12.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun FileActionItem(
     label: String,
-    icon: ImageVector?,
-    containerColor: Color,
-    contentColor: Color,
+    icon: ImageVector,
     enabled: Boolean = true,
+    destructive: Boolean = false,
+    stateDescription: String,
     onClick: () -> Unit,
 ) {
-    Surface(
+    DropdownMenuItem(
+        text = { Text(label) },
+        leadingIcon = {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (destructive) MaterialTheme.colorScheme.error else LocalContentColor.current,
+            )
+        },
         enabled = enabled,
         onClick = onClick,
-        shape = RoundedCornerShape(999.dp),
-        color = containerColor,
-        contentColor = contentColor,
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .semantics { this.stateDescription = stateDescription },
+    )
+}
+
+/** Session history is screen-level, not stored in any node's [FilesState]. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun TransferReceiptsSheet(
+    receipts: List<FileTransferReceipt>,
+    onDismiss: () -> Unit,
+    onRetryFailed: () -> Unit,
+    onRetry: (FileTransferReceipt) -> Unit,
+) {
+    val failedCount = receipts.count { it.retryable }
+    val newest = receipts.lastOrNull()
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (icon != null) {
-                Icon(icon, contentDescription = null, modifier = Modifier.size(14.dp))
+            Text("Transfer receipts", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            // One polite announcement per newly completed receipt; the text only changes when
+            // a terminal outcome is retained, so screen readers do not repeat the whole list.
+            newest?.let {
+                Text(
+                    text = "Latest: ${it.outcome.name} · ${it.localFileName}",
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
             }
             Text(
-                text = label,
+                text = "Session only · newest first · up to $MAX_RETAINED_TRANSFER_RECEIPTS attempts across all nodes",
                 style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (failedCount > 0) {
+                Button(
+                    onClick = onRetryFailed,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    enabled = true,
+                ) {
+                    Text("Retry failed ($failedCount) — rechecks destinations first")
+                }
+            }
+        }
+        if (receipts.isEmpty()) {
+            Text(
+                text = "No completed transfers yet.",
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 24.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 480.dp),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                items(receipts.asReversed(), key = { it.id }) { receipt ->
+                    TransferReceiptRow(receipt, onRetry)
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun TransferReceiptRow(
+    receipt: FileTransferReceipt,
+    onRetry: (FileTransferReceipt) -> Unit,
+) {
+    val outcomeColor = when (receipt.outcome) {
+        FileTransferOutcome.SUCCESS -> MaterialTheme.colorScheme.primary
+        FileTransferOutcome.SKIPPED -> MaterialTheme.colorScheme.onSurfaceVariant
+        else -> MaterialTheme.colorScheme.error
+    }
+    val direction = when (receipt.direction) {
+        FileTransferDirection.DOWNLOAD -> "Download"
+        FileTransferDirection.UPLOAD -> "Upload"
+        FileTransferDirection.NODE_TO_NODE -> "Node copy"
+    }
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Text(
+                text = "${receipt.outcome.name} · $direction",
+                style = MaterialTheme.typography.labelLarge,
+                color = outcomeColor,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(receipt.localFileName, style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = "${receipt.serverName}: ${receipt.remotePath}",
+                style = MaterialTheme.typography.labelSmall.merge(LocalGlassrackDesign.current.monoNumericStyle),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            receipt.targetPath?.let { path ->
+                Text(
+                    text = "→ ${receipt.targetServerName ?: receipt.targetServerId.orEmpty()}: $path",
+                    style = MaterialTheme.typography.labelSmall.merge(LocalGlassrackDesign.current.monoNumericStyle),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Text(
+                text = "Measured duration: ${receipt.durationMs} ms" +
+                    if (receipt.auditId != null) " · Audit ${receipt.auditId}" else " · No operation audit",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            receipt.error?.let { error ->
+                Text(error, style = MaterialTheme.typography.bodySmall, color = outcomeColor)
+            }
+            if (receipt.retryable) {
+                TextButton(onClick = { onRetry(receipt) }) {
+                    Text(
+                        if (receipt.direction == FileTransferDirection.DOWNLOAD) {
+                            "Retry ${receipt.localFileName} with system saver"
+                        } else {
+                            "Retry ${receipt.localFileName}"
+                        },
+                    )
+                }
+            }
         }
     }
 }

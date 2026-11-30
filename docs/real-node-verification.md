@@ -81,3 +81,20 @@ Hermetic coverage asserts the pure-black ramp, the dark-mode gate and the mode f
 - [ ] iOS device: preferred color scheme and status bar follow the in-app dark mode when Obsidian is selected
 
 Known feature deferrals (not verification items) live in the v0.0.2 release notes: SOCKS5 dynamic forwarding (JSch exposes no API) and the Podman update scan (a Podman node now reports every container as undetermined, with that reason, instead of a bare count).
+
+## QoL & value improvement plan (2026-11-30)
+
+All nine increments are implemented and pinned by host/Robolectric tests plus `./scripts/gate.sh`.
+Every fixture that scripts SSH, SFTP or terminal behaviour below is SYNTHETIC: it verifies state
+transitions and audit honesty only, never real-node behaviour. No physical node or Android device
+was available for this pass; the items below stay open.
+
+- [ ] Android device + two nodes: transfer preflight lists occupied destinations, collisions skip by default, explicit overwrite creates `<target>.bak`, partial batches keep going, and receipts/retry survive node changes (hermetic fixtures: `FilesViewModelTransferTest`, `FileTransferPolicyTest`)
+- [ ] Android device + node: freshness labels (Live/Cached/Stale/Offline/Paused), cold-start cache restoration, ticker advancement without navigation, and targeted Poll/Reconnect (`NodeFreshnessPolicyTest`, `HomelabControllerFreshnessTest` are SYNTHETIC)
+- [ ] Android device: node action launcher keeps context across Files/SSH/Updates/Audit navigation and restores the previous detail tab; missing nodes show the unavailable state (`NodeActionsSheetTest`)
+- [ ] Android device + nodes: runbook preview is immutable during execution, bounded concurrency works, Cancel remaining and Retry failures only behave honestly, and biometric/Safe Mode gating cannot be bypassed (`RunbookExecutionTest` uses a SYNTHETIC transport)
+- [ ] Android device: inventory endpoint search (fallback/jump), AND filters, saved views/pins across process death and backup round-trip, and per-node bulk receipts (`InventoryTriagePolicyTest`, `ServersViewModelPollAllTest`)
+- [ ] Android device + node: post-restore credential repair checklist, transient Test writes nothing, and readiness recomputes after Save/key import (`CredentialReadinessTest`)
+- [ ] Android device + node: post-update maintenance survives process death/partial scans, completes only on fresh health plus rescan, and persistence failures are visible (`PostUpdateMaintenanceTest`, `HomelabControllerFreshnessTest`)
+- [ ] Android device: tunnel duplicate-port preflight, active endpoint edit restriction, and global Active/Saved Tunnels start/stop/copy (`TunnelEditPolicyTest`)
+- [ ] Android device: TalkBack order, 200% font reflow, reduced motion and phone-width layouts across the new sheets (`NodeActionsSheetTest` covers large-font targets hermetically)
