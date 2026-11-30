@@ -1,5 +1,6 @@
 package com.raulshma.grack.feature.files
 
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,13 +18,18 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DriveFileMove
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
@@ -111,6 +117,9 @@ fun FilesScreen(
     val uiState by viewModel.uiState.collectAsState()
     val fileStates by viewModel.fileStates.collectAsState()
     val transferReceipts by viewModel.transferReceipts.collectAsState()
+    val staged by viewModel.stagedNodeCopy.collectAsState()
+    val folderSizes by viewModel.folderSizes.collectAsState()
+    val folderSizeGeneration by viewModel.folderSizeGeneration.collectAsState()
     val prefs = uiState.preferences
     val design = LocalGlassrackDesign.current
     val requestedId = selectedServerId ?: uiState.selectedServerId
@@ -120,10 +129,13 @@ fun FilesScreen(
     // App lock/background must not leave remote file plaintext in memory.
     ObserveAppBackground(onBackground = viewModel::clearSensitiveEditorDrafts)
 
-    // Leaving the screen never leaves a staged confirmation silently pending; the gate
-    // records the refusal (BLOCKED ledger entry) exactly as the Containers pane does.
+    // Leaving the screen never leaves a staged confirmation or a staged copy selection pending;
+    // the gate records the refusal (BLOCKED ledger entry) exactly as the Containers pane does.
     DisposableEffect(viewModel) {
-        onDispose { viewModel.cancelPendingActions() }
+        onDispose {
+            viewModel.cancelPendingActions()
+            viewModel.clearNodeCopySelection()
+        }
     }
 
     LaunchedEffect(requestedId) {
@@ -148,12 +160,18 @@ fun FilesScreen(
     var pathInput by remember(server?.id) { mutableStateOf(netFiles.currentPath) }
     var pathError by remember(server?.id) { mutableStateOf(false) }
     var showDiscardFile by remember(server?.id) { mutableStateOf(false) }
-    var selectedPaths by remember(server?.id) { mutableStateOf<Set<String>>(emptySet()) }
+    var showFullPath by remember(server?.id) { mutableStateOf(false) }
+    var actionsEntryPath by remember(server?.id) { mutableStateOf<String?>(null) }
     var copyDialogOpen by remember(server?.id) { mutableStateOf(false) }
     var targetMenuExpanded by remember { mutableStateOf(false) }
     var copyTargetId by remember(server?.id) { mutableStateOf<String?>(null) }
     var copyTargetDir by remember(server?.id) { mutableStateOf("/") }
     var copyTargetError by remember(server?.id) { mutableStateOf(false) }
+    var pickerPath by remember(server?.id) { mutableStateOf("/") }
+    var pickerFiles by remember(server?.id) {
+        mutableStateOf<List<com.raulshma.grack.core.model.RemoteFileEntry>>(emptyList())
+    }
+    var pickerError by remember(server?.id) { mutableStateOf<String?>(null) }
     var showNewFolderDialog by remember(server?.id) { mutableStateOf(false) }
     var newFolderName by remember(server?.id) { mutableStateOf("") }
     var renameTargetPath by remember(server?.id) { mutableStateOf<String?>(null) }
@@ -161,8 +179,15 @@ fun FilesScreen(
     var moveDialogOpen by remember(server?.id) { mutableStateOf(false) }
     var moveTargetDir by remember(server?.id) { mutableStateOf("/") }
     var moveTargetError by remember(server?.id) { mutableStateOf(false) }
-    val shownFiles = remember(netFiles.files, fileSearch, fileSort) {
-        filterAndSortRemoteFiles(netFiles.files, fileSearch, fileSort)
+    val stagedPaths = staged?.paths.orEmpty()
+    val stagedSourceId = staged?.sourceServerId
+    val stagedSourceName = uiState.servers.firstOrNull { it.id == stagedSourceId }?.name ?: "another node"
+    val isStagedOnCurrentNode = server != null && server.id == stagedSourceId
+    val nodeFolderSizes = folderSizes[server?.id].orEmpty()
+    val shownFiles = remember(netFiles.files, fileSearch, fileSort, nodeFolderSizes) {
+        filterAndSortRemoteFiles(netFiles.files, fileSearch, fileSort) { entry ->
+            nodeFolderSizes[entry.fullPath]?.bytes
+        }
     }
 
     LaunchedEffect(netFiles.pendingTransferConfirmation) {
@@ -172,9 +197,9 @@ fun FilesScreen(
     LaunchedEffect(server?.id, netFiles.currentPath) {
         pathInput = netFiles.currentPath
         pathError = false
-        // Selections are absolute paths in the directory that was visible when picked;
-        // navigating elsewhere must not carry them into a copy action.
-        selectedPaths = emptySet()
+        // Local UI state resets on navigation; staged copy selection deliberately survives.
+        showFullPath = false
+        actionsEntryPath = null
         copyDialogOpen = false
         showNewFolderDialog = false
         renameTargetPath = null
@@ -308,79 +333,111 @@ fun FilesScreen(
             return@Column
         }
 
-        if (selectedPaths.isNotEmpty()) {
+        if (stagedPaths.isNotEmpty()) {
+            val stagedSource = uiState.servers.firstOrNull { it.id == stagedSourceId }
+            // One dense row: explicit M3 roles keep text and icons readable on every theme.
             ExpressiveCard(
-                tonalContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                 shape = RoundedCornerShape(18.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                        text = if (isStagedOnCurrentNode) {
+                            "${stagedPaths.size} selected"
+                        } else {
+                            "${stagedPaths.size} from ${stagedSource?.name ?: stagedSourceName}"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(
+                        onClick = { viewModel.clearNodeCopySelection() },
+                        modifier = Modifier.size(40.dp),
                     ) {
-                        Text(
-                            text = "${selectedPaths.size} selected",
-                            style = MaterialTheme.typography.labelMedium,
-                            modifier = Modifier.weight(1f),
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = "Clear selection",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        TextButton(onClick = { selectedPaths = emptySet() }) { Text("Clear") }
-                        FilledTonalButton(
-                            enabled = !prefs.safeReadOnlyMode,
-                            onClick = { copyDialogOpen = true },
-                        ) { Text("Copy to node…") }
                     }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        // Rename is a single-target verb; the per-row pill covers it too.
-                        TextButton(
-                            enabled = !prefs.safeReadOnlyMode && selectedPaths.size == 1,
+                    if (isStagedOnCurrentNode) {
+                        IconButton(
+                            enabled = !prefs.safeReadOnlyMode && stagedPaths.size == 1,
                             onClick = {
-                                val only = selectedPaths.single()
+                                val only = stagedPaths.single()
                                 renameTargetPath = only
                                 renameName = only.substringAfterLast('/')
                             },
+                            modifier = Modifier.size(40.dp),
                         ) {
-                            Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Rename")
+                            Icon(
+                                Icons.Rounded.DriveFileRenameOutline,
+                                contentDescription = "Rename selected file",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
-                        TextButton(
+                        IconButton(
                             enabled = !prefs.safeReadOnlyMode,
                             onClick = {
-                                // Prefill with the parent directory: the one move that needs
-                                // no typing most often, and never a same-directory no-op.
                                 moveTargetDir = parentRemotePath(netFiles.currentPath)
                                 moveTargetError = false
                                 moveDialogOpen = true
                             },
+                            modifier = Modifier.size(40.dp),
                         ) {
-                            Icon(Icons.Rounded.DriveFileMove, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Move…")
+                            Icon(
+                                Icons.Rounded.DriveFileMove,
+                                contentDescription = "Move selected files",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
-                        TextButton(
+                        IconButton(
                             enabled = !prefs.safeReadOnlyMode,
                             onClick = {
-                                viewModel.requestDelete(server, selectedPaths.toList())
-                                selectedPaths = emptySet()
+                                viewModel.requestDelete(server, stagedPaths.toList())
+                                viewModel.clearNodeCopySelection()
                             },
+                            modifier = Modifier.size(40.dp),
                         ) {
                             Icon(
                                 Icons.Rounded.DeleteOutline,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
+                                contentDescription = "Delete selected files",
                                 tint = MaterialTheme.colorScheme.error,
                             )
-                            Spacer(Modifier.width(4.dp))
-                            Text("Delete", color = MaterialTheme.colorScheme.error)
                         }
+                    }
+                    Button(
+                        enabled = !prefs.safeReadOnlyMode && (isStagedOnCurrentNode || stagedSource != null),
+                        shape = RoundedCornerShape(999.dp),
+                        onClick = {
+                            if (isStagedOnCurrentNode) {
+                                copyDialogOpen = true
+                            } else if (stagedSource != null) {
+                                viewModel.copyStagedToHere(stagedSource, server, netFiles.currentPath)
+                            }
+                        },
+                    ) {
+                        Text(if (isStagedOnCurrentNode) "Copy to node…" else "Copy here")
+                    }
+                    if (!isStagedOnCurrentNode) {
+                        TextButton(
+                            enabled = !prefs.safeReadOnlyMode,
+                            onClick = { copyDialogOpen = true },
+                        ) { Text("Other node…", color = MaterialTheme.colorScheme.onSurface) }
                     }
                 }
             }
@@ -485,57 +542,96 @@ fun FilesScreen(
                         ExpressiveCard(
                             tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                             shape = RoundedCornerShape(18.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         ) {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    text = "Path",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
                                 Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    remotePathBreadcrumbs(netFiles.currentPath).forEach { crumb ->
-                                        TextButton(
-                                            enabled = crumb.path != netFiles.currentPath && !netFiles.filesLoad.isLoading,
-                                            onClick = { viewModel.loadFiles(server, crumb.path) },
-                                        ) { Text(crumb.label) }
+                                    Icon(
+                                        Icons.Rounded.Folder,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                    Text(
+                                        text = compactRemotePathLabel(netFiles.currentPath),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    IconButton(
+                                        enabled = netFiles.currentPath != "/" && !netFiles.filesLoad.isLoading,
+                                        onClick = {
+                                            viewModel.loadFiles(server, parentRemotePath(netFiles.currentPath))
+                                        },
+                                        modifier = Modifier.size(40.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.ArrowUpward,
+                                            contentDescription = "Parent directory",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
                                     }
+                                    IconButton(
+                                        onClick = { showFullPath = !showFullPath },
+                                        modifier = Modifier.size(40.dp).testTag("remote-path-reveal"),
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Info,
+                                            contentDescription = if (showFullPath) "Hide absolute path" else "Show absolute path",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                if (showFullPath) {
+                                    val enteredPath = normalizeRemotePath(pathInput)
+                                    Text(
+                                        text = "Absolute remote path",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    SelectionContainer {
+                                        Text(
+                                            text = netFiles.currentPath,
+                                            style = MaterialTheme.typography.bodySmall.merge(design.monoNumericStyle),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    OutlinedTextField(
+                                        value = pathInput,
+                                        onValueChange = {
+                                            pathInput = it
+                                            pathError = false
+                                        },
+                                        label = { Text("Absolute Remote Path") },
+                                        placeholder = { Text("/var/lib/docker") },
+                                        singleLine = true,
+                                        isError = pathError,
+                                        supportingText = if (pathError) {
+                                            { Text("Enter an absolute path beginning with /") }
+                                        } else null,
+                                        modifier = Modifier.fillMaxWidth().testTag("remote-path-input"),
+                                    )
+                                    FilledTonalButton(
+                                        enabled = enteredPath != null && !netFiles.filesLoad.isLoading,
+                                        onClick = {
+                                            if (enteredPath == null) pathError = true else viewModel.loadFiles(server, enteredPath)
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                    ) { Text("Go") }
                                 }
                             }
                         }
 
-                        val enteredPath = normalizeRemotePath(pathInput)
-                        OutlinedTextField(
-                            value = pathInput,
-                            onValueChange = {
-                                pathInput = it
-                                pathError = false
-                            },
-                            label = { Text("Absolute Remote Path") },
-                            placeholder = { Text("/var/lib/docker") },
-                            singleLine = true,
-                            isError = pathError,
-                            supportingText = if (pathError) {
-                                { Text("Enter an absolute path beginning with /") }
-                            } else null,
-                            modifier = Modifier.fillMaxWidth().testTag("remote-path-input"),
-                        )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                         ) {
-                            FilledTonalButton(
-                                enabled = enteredPath != null && !netFiles.filesLoad.isLoading,
-                                onClick = {
-                                    if (enteredPath == null) pathError = true else viewModel.loadFiles(server, enteredPath)
-                                },
-                                shape = RoundedCornerShape(999.dp),
-                            ) { Text("Go") }
                             FilledTonalButton(
                                 enabled = !prefs.safeReadOnlyMode,
                                 onClick = pickerLauncher::launch,
@@ -679,13 +775,16 @@ fun FilesScreen(
                                         index = index,
                                         count = shownFiles.size,
                                         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                                        onClick = {
-                                            if (entry.isDirectory) {
-                                                viewModel.loadFiles(server, entry.fullPath)
-                                            } else {
-                                                viewModel.openRemoteFile(server, entry.fullPath)
-                                            }
-                                        },
+                                        modifier = Modifier.combinedClickable(
+                                            onClick = {
+                                                if (entry.isDirectory) {
+                                                    viewModel.loadFiles(server, entry.fullPath)
+                                                } else {
+                                                    viewModel.openRemoteFile(server, entry.fullPath)
+                                                }
+                                            },
+                                            onLongClick = { actionsEntryPath = entry.fullPath },
+                                        ),
                                     ) {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
@@ -715,16 +814,37 @@ fun FilesScreen(
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis,
                                                 )
+                                                val sizeState = nodeFolderSizes[entry.fullPath]
+                                                val detail = if (!entry.isDirectory) {
+                                                    Formatters.formatBytes(entry.sizeBytes, prefs.storageUnit)
+                                                } else when {
+                                                    sizeState?.isLoading == true -> "measuring…"
+                                                    sizeState?.bytes != null -> {
+                                                        val count = sizeState.itemCount?.let { " · $it items" }.orEmpty()
+                                                        "${Formatters.formatBytes(sizeState.bytes, prefs.storageUnit)} on disk$count"
+                                                    }
+                                                    sizeState?.error != null -> "size unavailable"
+                                                    else -> "measuring…"
+                                                }
                                                 Text(
-                                                    text = "${entry.permissions} · ${Formatters.formatBytes(entry.sizeBytes, prefs.storageUnit)}",
+                                                    text = "${entry.permissions} · $detail",
                                                     style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
                                                 )
+                                                LaunchedEffect(server.id, entry.fullPath, folderSizeGeneration) {
+                                                    if (entry.isDirectory) viewModel.requestFolderSize(server, entry)
+                                                }
                                             }
-                                            val isSelected = entry.fullPath in selectedPaths
+                                            val isSelected = entry.fullPath in stagedPaths
                                             FileActionsOverflow(
                                                 entry = entry,
                                                 selected = isSelected,
+                                                sheetOpen = actionsEntryPath == entry.fullPath,
+                                                onSheetOpenChange = { open ->
+                                                    actionsEntryPath = if (open) entry.fullPath else null
+                                                },
                                                 readOnly = prefs.safeReadOnlyMode,
                                                 onDownload = {
                                                     pendingDownloadServerId = server.id
@@ -736,11 +856,7 @@ fun FilesScreen(
                                                 },
                                                 onEdit = { viewModel.openRemoteFile(server, entry.fullPath) },
                                                 onToggleSelect = {
-                                                    selectedPaths = if (isSelected) {
-                                                        selectedPaths - entry.fullPath
-                                                    } else {
-                                                        selectedPaths + entry.fullPath
-                                                    }
+                                                    viewModel.toggleNodeCopySelection(server, entry.fullPath)
                                                 },
                                                 onRename = {
                                                     renameTargetPath = entry.fullPath
@@ -969,16 +1085,33 @@ fun FilesScreen(
         }
 
         if (copyDialogOpen) {
-            val targets = uiState.servers.filter { it.id != server.id }
+            val source = uiState.servers.firstOrNull { it.id == stagedSourceId } ?: server
+            val targets = uiState.servers.filter { it.id != source.id }
             val target = targets.firstOrNull { it.id == copyTargetId }
             val resolvedDir = normalizeRemotePath(copyTargetDir)
+            LaunchedEffect(target?.id) {
+                pickerPath = "/"
+                copyTargetDir = "/"
+                pickerError = null
+                pickerFiles = emptyList()
+            }
+            LaunchedEffect(target?.id, pickerPath) {
+                val destination = target ?: return@LaunchedEffect
+                try {
+                    pickerFiles = viewModel.listRemoteDirectories(destination, pickerPath)
+                    pickerError = null
+                } catch (failed: Throwable) {
+                    pickerFiles = emptyList()
+                    pickerError = failed.message ?: "Destination folders could not be listed"
+                }
+            }
             AlertDialog(
                 onDismissRequest = { copyDialogOpen = false },
                 shape = RoundedCornerShape(28.dp),
                 title = { Text("Copy to another node", style = MaterialTheme.typography.headlineSmall) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("${selectedPaths.size} file(s) from ${server.name}")
+                        Text("${stagedPaths.size} file(s) from ${source.name}")
                         Box {
                             FilledTonalButton(onClick = { targetMenuExpanded = true }) {
                                 Text(target?.name ?: "Choose destination node")
@@ -998,6 +1131,69 @@ fun FilesScreen(
                                 }
                             }
                         }
+                        Text(
+                            text = "Browse destination folders",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Rounded.Folder,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = pickerPath,
+                                style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(
+                                enabled = pickerPath != "/" && target != null,
+                                onClick = { pickerPath = parentRemotePath(pickerPath) },
+                                modifier = Modifier.size(40.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.ArrowUpward,
+                                    contentDescription = "Parent folder",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(160.dp)
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            pickerFiles.forEach { folder ->
+                                TextButton(
+                                    onClick = {
+                                        pickerPath = folder.fullPath
+                                        copyTargetDir = folder.fullPath
+                                        copyTargetError = false
+                                    },
+                                ) { Text(folder.name) }
+                            }
+                            if (pickerFiles.isEmpty() && pickerError == null && target != null) {
+                                Text(
+                                    text = "No subfolders here.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            pickerError?.let { error ->
+                                Text(text = error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                        TextButton(onClick = { copyTargetDir = pickerPath }) { Text("Use this folder") }
                         OutlinedTextField(
                             value = copyTargetDir,
                             onValueChange = {
@@ -1008,7 +1204,7 @@ fun FilesScreen(
                             placeholder = { Text("/srv/backups") },
                             singleLine = true,
                             isError = copyTargetError,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().testTag("copy-target-dir-input"),
                         )
                         if (copyTargetError) {
                             Text(
@@ -1017,7 +1213,7 @@ fun FilesScreen(
                                 color = MaterialTheme.colorScheme.error,
                             )
                         }
-                        selectedPaths.forEach { path ->
+                        stagedPaths.forEach { path ->
                             Text(
                                 text = "$path → ${remotePathForUpload(copyTargetDir, path.substringAfterLast('/'))}",
                                 style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
@@ -1035,14 +1231,14 @@ fun FilesScreen(
                 },
                 confirmButton = {
                     Button(
-                        enabled = target != null && selectedPaths.isNotEmpty(),
+                        enabled = target != null && stagedPaths.isNotEmpty(),
                         shape = RoundedCornerShape(999.dp),
                         onClick = {
                             if (resolvedDir == null) {
                                 copyTargetError = true
                             } else if (target != null) {
-                                viewModel.copyFilesToNode(server, selectedPaths.toList(), target, resolvedDir)
-                                selectedPaths = emptySet()
+                                viewModel.copyFilesToNode(source, stagedPaths.toList(), target, resolvedDir)
+                                viewModel.clearNodeCopySelection()
                                 copyDialogOpen = false
                             }
                         },
@@ -1155,7 +1351,7 @@ fun FilesScreen(
                 title = { Text("Move", style = MaterialTheme.typography.headlineSmall) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("${selectedPaths.size} item(s) from ${server.name}")
+                        Text("${stagedPaths.size} item(s) from ${server.name}")
                         OutlinedTextField(
                             value = moveTargetDir,
                             onValueChange = {
@@ -1171,7 +1367,7 @@ fun FilesScreen(
                             } else null,
                             modifier = Modifier.fillMaxWidth().testTag("move-dir-input"),
                         )
-                        selectedPaths.forEach { path ->
+                        stagedPaths.forEach { path ->
                             Text(
                                 text = "$path → ${remotePathForUpload(moveTargetDir, path.substringAfterLast('/'))}",
                                 style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
@@ -1188,14 +1384,14 @@ fun FilesScreen(
                 },
                 confirmButton = {
                     Button(
-                        enabled = selectedPaths.isNotEmpty(),
+                        enabled = stagedPaths.isNotEmpty(),
                         shape = RoundedCornerShape(999.dp),
                         onClick = {
                             if (resolvedDir == null) {
                                 moveTargetError = true
                             } else {
-                                viewModel.requestMove(server, selectedPaths.toList(), resolvedDir)
-                                selectedPaths = emptySet()
+                                viewModel.requestMove(server, stagedPaths.toList(), resolvedDir)
+                                viewModel.clearNodeCopySelection()
                                 moveDialogOpen = false
                             }
                         },
@@ -1311,12 +1507,14 @@ private fun ActiveTransferRow(
     }
 }
 
-/** A single 48dp overflow affordance; the sheet keeps file rows dense without hiding actions. */
+/** A 48dp overflow affordance and a long-press trigger share one options sheet per row. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun FileActionsOverflow(
     entry: com.raulshma.grack.core.model.RemoteFileEntry,
     selected: Boolean,
+    sheetOpen: Boolean,
+    onSheetOpenChange: (Boolean) -> Unit,
     readOnly: Boolean,
     onDownload: () -> Unit,
     onEdit: () -> Unit,
@@ -1324,7 +1522,6 @@ internal fun FileActionsOverflow(
     onRename: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    var showActions by remember(entry.fullPath) { mutableStateOf(false) }
     val actionState = buildString {
         if (selected) append("Selected for node copy. ")
         if (entry.isDirectory) append("Folder; download, edit and select are unavailable. ")
@@ -1332,7 +1529,7 @@ internal fun FileActionsOverflow(
         if (isEmpty()) append("File actions available.")
     }
     IconButton(
-        onClick = { showActions = true },
+        onClick = { onSheetOpenChange(true) },
         modifier = Modifier
             .size(48.dp)
             .semantics { stateDescription = actionState },
@@ -1342,8 +1539,8 @@ internal fun FileActionsOverflow(
             contentDescription = "Actions for ${entry.name}",
         )
     }
-    if (showActions) {
-        ModalBottomSheet(onDismissRequest = { showActions = false }) {
+    if (sheetOpen) {
+        ModalBottomSheet(onDismissRequest = { onSheetOpenChange(false) }) {
             Column(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -1360,7 +1557,7 @@ internal fun FileActionsOverflow(
                         icon = Icons.Rounded.FileDownload,
                         stateDescription = "Opens the system saver for ${entry.name}",
                         onClick = {
-                            showActions = false
+                            onSheetOpenChange(false)
                             onDownload()
                         },
                     )
@@ -1369,7 +1566,7 @@ internal fun FileActionsOverflow(
                         icon = Icons.Rounded.Edit,
                         stateDescription = "Opens ${entry.name} in the text editor",
                         onClick = {
-                            showActions = false
+                            onSheetOpenChange(false)
                             onEdit()
                         },
                     )
@@ -1383,7 +1580,7 @@ internal fun FileActionsOverflow(
                             else -> "Not selected for node copy"
                         },
                         onClick = {
-                            showActions = false
+                            onSheetOpenChange(false)
                             onToggleSelect()
                         },
                     )
@@ -1394,7 +1591,7 @@ internal fun FileActionsOverflow(
                     enabled = !readOnly,
                     stateDescription = if (readOnly) "Unavailable in Safe Read-Only Mode" else "Renames ${entry.name}",
                     onClick = {
-                        showActions = false
+                        onSheetOpenChange(false)
                         onRename()
                     },
                 )
@@ -1405,7 +1602,7 @@ internal fun FileActionsOverflow(
                     destructive = true,
                     stateDescription = if (readOnly) "Unavailable in Safe Read-Only Mode" else "Deletes ${entry.name}",
                     onClick = {
-                        showActions = false
+                        onSheetOpenChange(false)
                         onDelete()
                     },
                 )

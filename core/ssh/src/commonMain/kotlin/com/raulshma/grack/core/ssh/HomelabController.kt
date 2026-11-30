@@ -1897,6 +1897,23 @@ class HomelabController(
         return sshClient.listFiles(server, latestServers, remotePath)
     }
 
+    /**
+     * Read-only recursive size probe for a Files row. One shell execution, no stdin and no
+     * audit entry: it never changes the node. A non-zero exit or unparseable output is thrown
+     * so the caller can show `—` instead of inventing a size.
+     */
+    suspend fun remoteFolderSize(server: Server, remotePath: String): RemoteFolderSize {
+        val result = sshClient.execute(
+            server = server,
+            allServers = latestServers,
+            command = remoteFolderSizeCommand(remotePath),
+            timeoutMs = FOLDER_SIZE_PROBE_TIMEOUT_MS,
+        )
+        if (result.exitCode != 0) throw SshCommandException(result)
+        return parseRemoteFolderSize(result.stdout)
+            ?: throw IllegalArgumentException("Folder size probe returned no usable size")
+    }
+
     suspend fun readFileText(server: Server, remotePath: String): String {
         return sshClient.readFileText(server, latestServers, remotePath)
     }

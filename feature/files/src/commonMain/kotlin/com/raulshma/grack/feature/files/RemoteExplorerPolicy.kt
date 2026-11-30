@@ -10,6 +10,10 @@ enum class RemoteFileSort(val label: String) {
 
 data class RemotePathBreadcrumb(val label: String, val path: String)
 
+/** The compact header shows only the directory the user is in; `/` renders as the root glyph. */
+fun compactRemotePathLabel(path: String): String =
+    normalizeRemotePath(path)?.substringAfterLast('/')?.takeIf { it.isNotEmpty() } ?: "/"
+
 /** Normalizes an absolute POSIX path without allowing `..` to escape the remote root. */
 fun normalizeRemotePath(raw: String): String? {
     val path = raw.trim()
@@ -60,6 +64,8 @@ fun filterAndSortRemoteFiles(
     files: List<RemoteFileEntry>,
     query: String,
     sort: RemoteFileSort,
+    /** Known recursive on-disk sizes for folders; a folder with no value sorts last by size. */
+    folderSizeBytes: (RemoteFileEntry) -> Long? = { null },
 ): List<RemoteFileEntry> {
     val needle = query.trim().lowercase()
     return files
@@ -68,8 +74,9 @@ fun filterAndSortRemoteFiles(
             compareBy<RemoteFileEntry> { if (it.isDirectory) 0 else 1 }.then(
                 when (sort) {
                     RemoteFileSort.NAME -> compareBy { it.name.lowercase() }
-                    RemoteFileSort.SIZE -> compareByDescending<RemoteFileEntry> { it.sizeBytes }
-                        .thenBy { it.name.lowercase() }
+                    RemoteFileSort.SIZE -> compareByDescending<RemoteFileEntry> {
+                        if (it.isDirectory) folderSizeBytes(it) ?: -1L else it.sizeBytes
+                    }.thenBy { it.name.lowercase() }
                     RemoteFileSort.MODIFIED -> compareByDescending<RemoteFileEntry> { it.modifiedEpochSec }
                         .thenBy { it.name.lowercase() }
                 },

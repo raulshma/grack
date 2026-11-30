@@ -32,6 +32,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.CoroutineContext
 
@@ -63,6 +65,20 @@ data class FilesState(
     val isAuthenticating: Boolean = false,
     internal val filesRequestId: Long = 0L,
     internal val openFileRequestId: Long = 0L,
+)
+
+/**
+ * Files staged for a node-to-node copy. Keyed by source node so a node switch or a directory
+ * change keeps the selection; persisted in preferences so process death does not lose it.
+ */
+data class StagedNodeCopy(val sourceServerId: String, val paths: Set<String>)
+
+/** One folder's recursive size probe; a failed probe keeps its last value marked by [error]. */
+data class FolderSizeState(
+    val bytes: Long? = null,
+    val itemCount: Int? = null,
+    val isLoading: Boolean = false,
+    val error: String? = null,
 )
 
 /** Screen-level state: node list, preferences and the requested node id (route-owned). */
@@ -232,6 +248,21 @@ class FilesViewModel(
     private val _transferReceipts = MutableStateFlow<List<FileTransferReceipt>>(emptyList())
     val transferReceipts: StateFlow<List<FileTransferReceipt>> = _transferReceipts.asStateFlow()
 
+    private val _stagedNodeCopy = MutableStateFlow<StagedNodeCopy?>(null)
+    val stagedNodeCopy: StateFlow<StagedNodeCopy?> = _stagedNodeCopy.asStateFlow()
+
+    /** node id → absolute folder path → probe state. */
+    private val _folderSizes = MutableStateFlow<Map<String, Map<String, FolderSizeState>>>(emptyMap())
+    val folderSizes: StateFlow<Map<String, Map<String, FolderSizeState>>> = _folderSizes.asStateFlow()
+
+    /** Bumped on invalidation so visible rows re-request a size instead of showing "measuring…". */
+    private val _folderSizeGeneration = MutableStateFlow(0)
+    val folderSizeGeneration: StateFlow<Int> = _folderSizeGeneration.asStateFlow()
+
+    private val folderSizeJobs = mutableMapOf<String, Job>()
+    /** Rows are composed eagerly inside one LazyColumn item, so bound simultaneous SSH probes. */
+    private val folderSizeSemaphore = Semaphore(4)
+
     fun filesState(serverId: String): FilesState =
         _fileStates.value[serverId] ?: FilesState(serverId = serverId)
 
@@ -294,7 +325,73 @@ class FilesViewModel(
             _selectedServerId.value = prefs.lastFilesServerId?.takeIf { id ->
                 repository.getServerById(id) != null
             }
+            val sourceId = prefs.pendingNodeCopySourceId
+            if (sourceId != null && prefs.pendingNodeCopyPaths.isNotEmpty() &&
+                repository.getServerById(sourceId) != null
+            ) {
+                _stagedNodeCopy.value = StagedNodeCopy(sourceId, prefs.pendingNodeCopyPaths.toSet())
+            }
         }
+        viewModelScope.launch {
+            repository.servers.collect { servers ->
+                // An empty emission is the loading state, not evidence that a node was deleted.
+                if (servers.isEmpty()) return@collect
+                val staged = _stagedNodeCopy.value ?: return@collect
+                if (servers.none { it.id == staged.sourceServerId }) {
+                    clearNodeCopySelection()
+                    setFilesMessage(
+                        _selectedServerId.value ?: staged.sourceServerId,
+                        "Copy source node is no longer available; selection cleared",
+                    )
+                }
+            }
+        }
+    }
+
+    /** Paths staged from [serverId], empty when the pending copy belongs to another node. */
+    fun stagedPathsFor(serverId: String): Set<String> =
+        _stagedNodeCopy.value?.takeIf { it.sourceServerId == serverId }?.paths.orEmpty()
+
+    fun toggleNodeCopySelection(server: Server, path: String) {
+        val current = _stagedNodeCopy.value
+        val paths = if (current?.sourceServerId == server.id) current.paths else emptySet()
+        val next = if (path in paths) paths - path else paths + path
+        if (next.isEmpty()) clearNodeCopySelection() else stageNodeCopySelection(server, next)
+    }
+
+    fun stageNodeCopySelection(server: Server, paths: Collection<String>) {
+        val unique = paths.filter { normalizeRemotePath(it) != null }.toSet()
+        if (unique.isEmpty()) {
+            clearNodeCopySelection()
+            return
+        }
+        _stagedNodeCopy.value = StagedNodeCopy(server.id, unique)
+        persistStagedNodeCopy(_stagedNodeCopy.value)
+    }
+
+    fun clearNodeCopySelection() {
+        if (_stagedNodeCopy.value == null) return
+        _stagedNodeCopy.value = null
+        persistStagedNodeCopy(null)
+    }
+
+    private fun persistStagedNodeCopy(staged: StagedNodeCopy?) {
+        viewModelScope.launch {
+            repository.updatePreferences { prefs ->
+                prefs.copy(
+                    pendingNodeCopySourceId = staged?.sourceServerId,
+                    pendingNodeCopyPaths = staged?.paths.orEmpty(),
+                )
+            }
+        }
+    }
+
+    /** Copies the staged selection to the directory currently browsed on [target]. */
+    fun copyStagedToHere(source: Server, target: Server, targetDirectory: String) {
+        val paths = stagedPathsFor(source.id)
+        if (paths.isEmpty()) return
+        copyFilesToNode(source, paths.toList(), target, targetDirectory)
+        clearNodeCopySelection()
     }
 
     /** Route-driven node selection; the choice and its last directory are durable preferences. */
@@ -332,6 +429,7 @@ class FilesViewModel(
         }
         val requestId = (filesRequestIds[server.id] ?: 0L) + 1L
         filesRequestIds[server.id] = requestId
+        invalidateFolderSizes(server.id)
         val changingDirectory = filesState(server.id).currentPath != normalized
         updateFiles(server.id) { current ->
             current.copy(
@@ -370,6 +468,63 @@ class FilesViewModel(
             }
         }
     }
+
+    private fun updateFolderSize(serverId: String, path: String, transform: (FolderSizeState) -> FolderSizeState) {
+        _folderSizes.update { current ->
+            val perNode = current[serverId].orEmpty()
+            current + (serverId to (perNode + (path to transform(perNode[path] ?: FolderSizeState()))))
+        }
+    }
+
+    private fun invalidateFolderSizes(serverId: String) {
+        // Snapshot first: cancelling a job runs its `finally`, which removes it from the same
+        // map, and mutating that map while iterating it throws CME under the test dispatcher.
+        folderSizeJobs.entries.toList().forEach { (key, job) ->
+            if (key.startsWith("$serverId|")) {
+                job.cancel()
+                folderSizeJobs.remove(key)
+            }
+        }
+        _folderSizes.update { current -> current + (serverId to emptyMap()) }
+        _folderSizeGeneration.update { it + 1 }
+    }
+
+    /**
+     * Probes one visible folder's recursive size. Already-known sizes are reused; an in-flight
+     * probe is not duplicated. Cancellation on navigation is deliberate — no stale result may
+     * overwrite a newer listing.
+     */
+    fun requestFolderSize(server: Server, entry: RemoteFileEntry) {
+        if (!entry.isDirectory) return
+        val key = "${server.id}|${entry.fullPath}"
+        if (folderSizeJobs.containsKey(key)) return
+        val known = _folderSizes.value[server.id]?.get(entry.fullPath)
+        if (known != null && !known.isLoading && known.error == null) return
+        updateFolderSize(server.id, entry.fullPath) { it.copy(isLoading = true, error = null) }
+        val job = viewModelScope.launch {
+            try {
+                val size = folderSizeSemaphore.withPermit {
+                    controller.remoteFolderSize(server, entry.fullPath)
+                }
+                updateFolderSize(server.id, entry.fullPath) {
+                    FolderSizeState(bytes = size.bytes, itemCount = size.itemCount)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failed: Throwable) {
+                updateFolderSize(server.id, entry.fullPath) { current ->
+                    current.copy(isLoading = false, error = failed.message ?: "Size unavailable")
+                }
+            } finally {
+                if (folderSizeJobs[key] === this@launch) folderSizeJobs.remove(key)
+            }
+        }
+        folderSizeJobs[key] = job
+    }
+
+    /** Directories at [path] for the destination folder browser; callers handle listing errors. */
+    suspend fun listRemoteDirectories(server: Server, path: String): List<RemoteFileEntry> =
+        controller.listFiles(server, path).filter { it.isDirectory }
 
     fun openRemoteFile(server: Server, path: String) {
         val requestId = (openFileRequestIds[server.id] ?: 0L) + 1L

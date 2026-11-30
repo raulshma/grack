@@ -44,6 +44,29 @@ class RemoteExplorerPolicyTest {
     }
 
     @Test
+    fun compactLabelShowsOnlyTheCurrentDirectory() {
+        assertEquals("/", compactRemotePathLabel("/"))
+        assertEquals("logs", compactRemotePathLabel("/srv/logs"))
+        assertEquals("logs", compactRemotePathLabel("/srv/logs/"))
+        assertEquals("logs", compactRemotePathLabel("/srv/logs/../logs"))
+    }
+
+    @Test
+    fun sizeSortUsesComputedFolderSizesAndPutsUnknownFoldersLast() {
+        val big = entry("big", directory = true, size = 4096L)
+        val small = entry("small", directory = true, size = 4096L)
+        val unknown = entry("unknown", directory = true, size = 4096L)
+        val file = entry("file.txt", size = 50L)
+        val known = mapOf(big.fullPath to 10_000L, small.fullPath to 1_000L)
+        assertEquals(
+            listOf("big", "small", "unknown", "file.txt"),
+            filterAndSortRemoteFiles(listOf(small, unknown, file, big), "", RemoteFileSort.SIZE) {
+                known[it.fullPath]
+            }.map { it.name },
+        )
+    }
+
+    @Test
     fun directoriesSortAboveFilesAndFilterMatchesPath() {
         val files = listOf(entry("z.txt", size = 100L), entry("a.bin", size = 10L), entry("config", directory = true))
         assertEquals(

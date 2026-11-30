@@ -178,18 +178,16 @@ class SharedCommonTest {
     }
 
     @Test
-    fun backClearsFilesNodeBeforeLeavingTheDestination() {
+    fun backExitsFilesInOnePressFromAnyNode() {
         val backStack = mutableListOf<NavKey>(GlassrackRoute.Overview)
         backStack.navigateTo(GlassrackRoute.Files())
         backStack.selectFilesNode("mint-repro")
 
         assertEquals(
-            listOf<NavKey>(GlassrackRoute.Overview, GlassrackRoute.Files(), GlassrackRoute.Files("mint-repro")),
+            listOf<NavKey>(GlassrackRoute.Overview, GlassrackRoute.Files("mint-repro")),
             backStack,
         )
 
-        assertTrue(backStack.popForBack())
-        assertEquals(listOf<NavKey>(GlassrackRoute.Overview, GlassrackRoute.Files()), backStack)
         assertTrue(backStack.popForBack())
         assertEquals(listOf<NavKey>(GlassrackRoute.Overview), backStack)
         assertFalse(backStack.popForBack())

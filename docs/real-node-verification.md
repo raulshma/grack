@@ -98,3 +98,17 @@ was available for this pass; the items below stay open.
 - [ ] Android device + node: post-update maintenance survives process death/partial scans, completes only on fresh health plus rescan, and persistence failures are visible (`PostUpdateMaintenanceTest`, `HomelabControllerFreshnessTest`)
 - [ ] Android device: tunnel duplicate-port preflight, active endpoint edit restriction, and global Active/Saved Tunnels start/stop/copy (`TunnelEditPolicyTest`)
 - [ ] Android device: TalkBack order, 200% font reflow, reduced motion and phone-width layouts across the new sheets (`NodeActionsSheetTest` covers large-font targets hermetically)
+
+## Files screen UX enhancements (2026-11-30)
+
+Hermetic coverage exists for the state transitions and policies; the items below need a real
+device and real nodes. The `du -sk` command and its output parsing are SYNTHETIC until a real
+node confirms them.
+
+- [ ] Android device: one-press Back leaves Files from a nested directory, and the editor's Back still asks to discard dirty text first
+- [ ] Android device + node: compact path header's reveal panel shows the full path, path field navigation still works, and the up arrow reaches the parent
+- [ ] Android device: long press on files and folders opens the options sheet; the overflow icon still works and TalkBack announces both triggers
+- [ ] Android device: staged selection survives rotation, process death and node switches; "Copy here" targets the displayed directory on the new node; Clear/leave/dropped-node reset it
+- [ ] Android device + node(s): `du -sk -- '<path>'` returns oneKiB figure on the user's distros (including paths with spaces/quotes), the item count parses, and folder rows show the expected on-disk size in a large tree; permission denials and missing `du` degrade to `—` without blocking browsing
+- [ ] Android device: fixed selection section remains readable at 200% font and in all three themes, with the primary CTA and destructive icon meeting contrast expectations
+- [ ] Android device + node: destination folder browser lists directories on a real node, "Use this folder" fills the typed path, and the typed path still works for manual entry

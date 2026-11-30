@@ -123,6 +123,9 @@ data class UserPreferences(
     val lastFilesServerId: String? = null,
     /** Last browsed remote directory per node; keyed by safe node id, never a credential. */
     val lastFilesPathsByServerId: Map<String, String> = emptyMap(),
+    /** Files staged for node copy; survives process death and is cleared when Files is left. */
+    val pendingNodeCopySourceId: String? = null,
+    val pendingNodeCopyPaths: Set<String> = emptySet(),
     /** Bounded named inventory views; included in encrypted backups via preferences. */
     val savedInventoryViews: List<SavedInventoryView> = emptyList(),
     /** Node ids pinned to the top of the inventory; bounded and validated on import. */

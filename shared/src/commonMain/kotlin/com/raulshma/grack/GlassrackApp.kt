@@ -265,15 +265,12 @@ internal fun MutableList<NavKey>.selectServer(serverId: String?) {
     }
 }
 
-/** Files owns its node selection; back clears the picker before leaving the destination. */
+/** Files owns its node selection; picking a node replaces the Files entry instead of stacking one. */
 internal fun MutableList<NavKey>.selectFilesNode(serverId: String?) {
-    val current = lastOrNull() as? GlassrackRoute
     val route = GlassrackRoute.Files(selectedServerId = serverId)
-    when {
-        current == route -> Unit
-        serverId == null && current is GlassrackRoute.Files &&
-            current.selectedServerId != null && size > 1 -> removeAt(lastIndex)
-        current is GlassrackRoute.Files && current.selectedServerId != null -> this[lastIndex] = route
+    when (val current = lastOrNull()) {
+        route -> Unit
+        is GlassrackRoute.Files -> this[lastIndex] = route
         else -> navigateTo(route)
     }
 }
@@ -285,8 +282,9 @@ internal fun MutableList<NavKey>.popForBack(): Boolean {
         selectServer(null)
         return true
     }
-    if (current is GlassrackRoute.Files && current.selectedServerId != null) {
-        selectFilesNode(null)
+    if (current is GlassrackRoute.Files && size > 1) {
+        // One Back leaves Files from any folder depth; node pickers no longer stack entries.
+        while (lastOrNull() is GlassrackRoute.Files) removeAt(lastIndex)
         return true
     }
     if (size <= 1) return false

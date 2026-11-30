@@ -22,6 +22,7 @@ import com.raulshma.grack.core.ssh.SshSessionClient
 import com.raulshma.grack.core.ssh.SshShellSession
 import com.raulshma.grack.core.ssh.TransferSink
 import com.raulshma.grack.core.ssh.TransferSource
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -79,6 +80,8 @@ class FilesViewModelManageTest {
         var deleteHandler: (remotePath: String) -> Unit = { }
         var moveHandler: (fromPath: String, toPath: String) -> Boolean = { _, _ -> false }
         var createHandler: (remotePath: String) -> Unit = { }
+        val executeCalls = mutableListOf<String>()
+        var executeHandler: suspend (command: String) -> SshExecResult = { SshExecResult(0, "ok", "", 1L) }
 
         override suspend fun createRemoteDirectory(
             server: Server,
@@ -118,7 +121,10 @@ class FilesViewModelManageTest {
             command: String,
             timeoutMs: Long,
             stdinText: String?,
-        ): SshExecResult = SshExecResult(0, "ok", "", 1L)
+        ): SshExecResult {
+            executeCalls += command
+            return executeHandler(command)
+        }
 
         override suspend fun executeStreaming(
             server: Server,
@@ -539,6 +545,129 @@ class FilesViewModelManageTest {
 
             assertTrue(h.fake.movedPaths.isEmpty(), h.fake.movedPaths.toString())
             assertTrue(h.status().contains("already in /media"), h.status())
+        }
+    }
+
+    // --- Staged node copy and folder size (Files UX pass) ----------------------------------------
+
+    @Test
+    fun stagedSelectionSurvivesDirectoryAndNodeChangesAndIsPersisted() = runTest {
+        withHarness(this) { h ->
+            val second = Server(id = "srv-2", name = "node-b", primaryHost = "10.0.0.6")
+            h.repository.upsertServer(second)
+            h.fake.listHandler = { listOf(dirEntry("/docs")) }
+            h.viewModel.loadFiles(server, "/")
+            h.drain()
+
+            h.viewModel.stageNodeCopySelection(server, listOf("/docs/a.txt"))
+            h.drain()
+            h.viewModel.loadFiles(server, "/docs")
+            h.drain()
+            assertEquals(setOf("/docs/a.txt"), h.viewModel.stagedPathsFor(server.id))
+
+            h.viewModel.selectServer(second.id)
+            h.drain()
+            assertEquals(setOf("/docs/a.txt"), h.viewModel.stagedPathsFor(server.id))
+            assertTrue(h.viewModel.stagedPathsFor(second.id).isEmpty())
+
+            val prefs = h.repository.preferences.first()
+            assertEquals(server.id, prefs.pendingNodeCopySourceId)
+            assertEquals(setOf("/docs/a.txt"), prefs.pendingNodeCopyPaths)
+
+            h.viewModel.toggleNodeCopySelection(server, "/docs/a.txt")
+            h.drain()
+            assertTrue(h.viewModel.stagedPathsFor(server.id).isEmpty())
+            assertNull(h.repository.preferences.first().pendingNodeCopySourceId)
+        }
+    }
+
+    @Test
+    fun droppingTheSourceNodeClearsTheStagedSelection() = runTest {
+        withHarness(this) { h ->
+            val second = Server(id = "srv-2", name = "node-b", primaryHost = "10.0.0.6")
+            h.repository.upsertServer(second)
+            h.fake.listHandler = { emptyList() }
+            h.viewModel.selectServer(second.id)
+            h.drain()
+
+            h.viewModel.stageNodeCopySelection(server, listOf("/a.txt"))
+            h.drain()
+            h.repository.deleteServer(server.id)
+            h.drain()
+
+            assertTrue(h.viewModel.stagedPathsFor(server.id).isEmpty())
+            assertTrue(h.status().contains("source node is no longer available"), h.status())
+        }
+    }
+
+    @Test
+    fun folderSizeIsCachedInvalidatedOnReloadAndNeverFabricated() = runTest {
+        withHarness(this) { h ->
+            h.fake.listHandler = { listOf(dirEntry("/big")) }
+            h.fake.executeHandler = { command ->
+                assertTrue(command.startsWith("du -sk -- '/big'"), command)
+                SshExecResult(0, "4096\t/big\n__GRACK_ITEM_COUNT__\n7\n", "", 1L)
+            }
+            h.viewModel.loadFiles(server, "/")
+            h.drain()
+
+            val folder = dirEntry("/big")
+            h.viewModel.requestFolderSize(server, folder)
+            h.drain()
+            val known = h.viewModel.folderSizes.value[server.id]?.get("/big")
+            assertEquals(4096L * 1024L, known?.bytes)
+            assertEquals(7, known?.itemCount)
+
+            val callsAfterFirst = h.fake.executeCalls.size
+            h.viewModel.requestFolderSize(server, folder)
+            h.drain()
+            assertEquals(callsAfterFirst, h.fake.executeCalls.size, "known size must be reused")
+
+            h.viewModel.loadFiles(server, "/")
+            h.drain()
+            assertTrue(h.viewModel.folderSizes.value[server.id].isNullOrEmpty())
+            h.viewModel.requestFolderSize(server, folder)
+            h.drain()
+            assertTrue(h.fake.executeCalls.size > callsAfterFirst, "reload must invalidate the cache")
+        }
+    }
+
+    @Test
+    fun failedAndCancelledSizeProbesNeverPublishAByteCount() = runTest {
+        withHarness(this) { h ->
+            h.fake.listHandler = { listOf(dirEntry("/big")) }
+            h.fake.executeHandler = { SshExecResult(1, "", "Permission denied", 1L) }
+            h.viewModel.loadFiles(server, "/")
+            h.drain()
+            h.viewModel.requestFolderSize(server, dirEntry("/big"))
+            h.drain()
+            val failed = h.viewModel.folderSizes.value[server.id]?.get("/big")
+            assertNull(failed?.bytes)
+            assertTrue(failed?.error?.contains("Permission denied") == true)
+
+            val gate = CompletableDeferred<Unit>()
+            h.fake.executeHandler = { command ->
+                gate.await()
+                SshExecResult(0, "4096\t/big\n__GRACK_ITEM_COUNT__\n7\n", "", 1L)
+            }
+            h.viewModel.requestFolderSize(server, dirEntry("/other"))
+            h.drain()
+            h.viewModel.loadFiles(server, "/") // cancels the in-flight probe
+            h.drain()
+            gate.complete(Unit)
+            h.drain()
+            assertTrue(h.viewModel.folderSizes.value[server.id].isNullOrEmpty())
+        }
+    }
+
+    @Test
+    fun destinationBrowserListsDirectoriesOnly() = runTest {
+        withHarness(this) { h ->
+            h.fake.listHandler = { path ->
+                if (path == "/") listOf(dirEntry("/backups"), fileEntry("/readme.txt")) else emptyList()
+            }
+            val directories = h.viewModel.listRemoteDirectories(server, "/")
+            assertEquals(listOf("/backups"), directories.map { it.fullPath })
         }
     }
 }

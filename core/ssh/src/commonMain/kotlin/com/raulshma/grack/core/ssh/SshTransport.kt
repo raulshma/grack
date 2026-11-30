@@ -33,6 +33,33 @@ fun deployPublicKeyCommand(publicKeyOpenSsh: String): String {
  */
 fun createRemoteDirectoryCommand(remotePath: String): String = "mkdir -p ${shellQuote(remotePath)}"
 
+/** Budget for a read-only folder-size probe; a huge tree must not pin a Files row forever. */
+const val FOLDER_SIZE_PROBE_TIMEOUT_MS: Long = 10_000L
+
+/** The recursive on-disk size of a folder, plus its descendant count when it can be read. */
+data class RemoteFolderSize(val bytes: Long, val itemCount: Int?)
+
+/**
+ * One read-only execution: `du -sk` for allocated KiB, then a line count for the descendant
+ * items. Both paths are shell-quoted, so spaces and quotes stay inside one argument each.
+ * The marker is unlikely to appear in a real path; if the count cannot be parsed the size is
+ * still usable. No audit entry belongs to this command — it changes nothing.
+ */
+fun remoteFolderSizeCommand(remotePath: String): String {
+    val quoted = shellQuote(remotePath)
+    return "du -sk -- $quoted; printf '\\n__GRACK_ITEM_COUNT__\\n'; find $quoted -mindepth 1 | wc -l"
+}
+
+/** Parses the output of [remoteFolderSizeCommand]; `null` means the probe was unusable. */
+fun parseRemoteFolderSize(stdout: String): RemoteFolderSize? {
+    val marker = "__GRACK_ITEM_COUNT__"
+    val sizeLine = stdout.substringBefore(marker).lineSequence().firstOrNull()?.trim().orEmpty()
+    val kilobytes = sizeLine.split(Regex("\\s+")).firstOrNull()?.toLongOrNull() ?: return null
+    if (kilobytes < 0L) return null
+    val count = stdout.substringAfter(marker, missingDelimiterValue = "").trim().toIntOrNull()
+    return RemoteFolderSize(kilobytes * 1024L, count)
+}
+
 data class SshExecResult(
     val exitCode: Int,
     val stdout: String,
