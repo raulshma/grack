@@ -287,7 +287,11 @@ class AuditViewModel(
     private val _pruning = MutableStateFlow(false)
     private val _inspected = MutableStateFlow<AuditEntry?>(null)
     private val _feedback = MutableStateFlow<AuditActionFeedback?>(null)
-    /** The clock reading behind the currently displayed slice; reused by view-scoped export. */
+    /**
+     * The clock reading captured when the filter set last changed. It is an explicit combine
+     * input, not a side effect of reduction, and the view-scoped export reuses it so the
+     * exported slice matches the one the operator saw.
+     */
     private val _displayEpochMs = MutableStateFlow(currentTimeEpochMs())
 
     val uiState: StateFlow<AuditUiState> = combine(
@@ -302,6 +306,7 @@ class AuditViewModel(
         _pruning,
         _inspected,
         _feedback,
+        _displayEpochMs,
     ) { arr ->
         @Suppress("UNCHECKED_CAST")
         val all = arr[0] as List<AuditEntry>
@@ -315,11 +320,8 @@ class AuditViewModel(
         val pruning = arr[8] as Boolean
         val inspected = arr[9] as AuditEntry?
         val fb = arr[10] as AuditActionFeedback?
+        val nowEpochMs = arr[11] as Long
 
-        // One clock reading per reduction: the visible slice and its export scope must use
-        // the same cutoff even if the menu is tapped across a range boundary.
-        val nowEpochMs = currentTimeEpochMs()
-        _displayEpochMs.value = nowEpochMs
         val visible = sortAuditEntries(
             filterAuditEntries(all, filter, query, range, outcome, nowEpochMs),
             sortOrder,
@@ -347,10 +349,12 @@ class AuditViewModel(
         viewModelScope.launch { verifyChainNow() }
     }
 
-    fun setSearch(q: String) { _search.value = q }
-    fun setFilter(f: AuditFilterChip) { _filter.value = f }
-    fun setRange(r: AuditDateRange) { _range.value = r }
-    fun setOutcome(f: AuditOutcomeFilter) { _outcome.value = f }
+    private fun pinDisplayClock() { _displayEpochMs.value = currentTimeEpochMs() }
+
+    fun setSearch(q: String) { _search.value = q; pinDisplayClock() }
+    fun setFilter(f: AuditFilterChip) { _filter.value = f; pinDisplayClock() }
+    fun setRange(r: AuditDateRange) { _range.value = r; pinDisplayClock() }
+    fun setOutcome(f: AuditOutcomeFilter) { _outcome.value = f; pinDisplayClock() }
 
     /** Applies all four dimensions together so no stale filter survives a preset change. */
     fun applyFilterPreset(preset: AuditFilterPreset) {
@@ -358,6 +362,7 @@ class AuditViewModel(
         _filter.value = preset.filter
         _range.value = preset.range
         _outcome.value = preset.outcome
+        pinDisplayClock()
     }
     fun setSortOrder(order: AuditSortOrder) { _sortOrder.value = order }
     fun inspectEntry(entry: AuditEntry?) { _inspected.value = entry }

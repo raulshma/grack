@@ -1076,6 +1076,7 @@ fun TerminalScreen(
 
     state.pendingSnippetVariables?.let { (snippet, vars) ->
         val values = remember(snippet.id) { mutableStateMapOf<String, String>() }
+        val snippetStatus = evaluateSnippetInputs(snippet.commandTemplate, values.toMap())
         AlertDialog(
             onDismissRequest = viewModel::dismissSnippetVars,
             shape = RoundedCornerShape(28.dp),
@@ -1096,12 +1097,19 @@ fun TerminalScreen(
                             shape = RoundedCornerShape(14.dp),
                         )
                     }
+                    Text(
+                        text = previewCommandForDisplay(snippetStatus),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             },
             confirmButton = {
                 Button(
                     onClick = { viewModel.submitSnippetWithVars(values.toMap()) },
-                    enabled = vars.all { !values[it].isNullOrBlank() },
+                    // The same policy gates the button and the submission: a typed
+                    // "{{placeholder}}" is not a filled parameter.
+                    enabled = snippetStatus.canRun,
                     shape = RoundedCornerShape(999.dp),
                 ) {
                     Text("Run")
