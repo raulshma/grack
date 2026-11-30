@@ -1041,7 +1041,7 @@ fun FilesScreen(
                                 FileTransferDirection.UPLOAD ->
                                     "Streams ${pending.localName} to ${pending.remotePath} on ${server.name}."
                                 FileTransferDirection.NODE_TO_NODE ->
-                                    "${pending.targets.size} file(s) to ${targetName ?: "the selected node"}. " +
+                                    "${transferBatchSummary(pending.targets)} to ${targetName ?: "the selected node"}. " +
                                         if (pending.requiresSizeConfirmation) {
                                             "This confirms the selected files over 100 MB."
                                         } else {
