@@ -39,6 +39,11 @@ class ContainerLogPolicyTest {
         assertEquals("c", appendLogChunk("a\nb", "\nc", 2))
         assertEquals("abcxyz", appendLogChunk("abc", "xyz", 6))
         assertEquals("xyz", appendLogChunk("abc", "xyz", 3))
+        // Many short lines: the running-length path must drop exactly the same rows as before.
+        assertEquals(
+            "line-8\nline-9",
+            appendLogChunk((1..8).joinToString("\n") { "line-$it" }, "\nline-9", 18),
+        )
         assertEquals("unchanged", appendLogChunk("unchanged", "", 100))
     }
 

@@ -51,15 +51,22 @@ enum class ServerEditorField {
 }
 
 /** Six colon- or hyphen-separated hex octets, or a plain 12-hex form (Wake-on-LAN). */
-internal fun isValidWolMac(raw: String): Boolean {
+internal fun isValidWolMac(raw: String): Boolean = normalizeWolMac(raw) != null
+
+/**
+ * One canonical form for storage: uppercase, colon-separated octets. Without this, the same
+ * NIC entered as `aa-bb-…`, `AABB…` or with mixed case stored three different values.
+ */
+internal fun normalizeWolMac(raw: String): String? {
     val value = raw.trim()
-    if (value.isEmpty()) return false
+    if (value.isEmpty()) return null
     val octets = when {
         value.contains(':') -> value.split(':')
         value.contains('-') -> value.split('-')
         else -> if (value.length == 12) value.chunked(2) else listOf(value)
     }
-    return octets.size == 6 && octets.all { it.length == 2 && hexGroupPattern.matches(it) }
+    if (octets.size != 6 || octets.any { it.length != 2 || !hexGroupPattern.matches(it) }) return null
+    return octets.joinToString(":") { it.uppercase() }
 }
 
 data class ServerEditorValidation(
@@ -191,7 +198,7 @@ fun buildValidatedServer(
         username = draft.username.trim(),
         authType = draft.authType,
         sshKeyId = if (draft.authType == AuthType.KEY) draft.selectedKeyId else null,
-        macAddress = draft.macAddress.trim(),
+        macAddress = normalizeWolMac(draft.macAddress) ?: draft.macAddress.trim(),
         jumpHostServerId = draft.jumpHostId,
         pollIntervalSec = draft.pollInterval.trim().toInt(),
         notes = draft.notes.trim(),

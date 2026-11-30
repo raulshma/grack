@@ -64,6 +64,12 @@ class TerminalPolicyTest {
     }
 
     @Test
+    fun duplicateConnectedTabsAreOneBroadcastTarget() {
+        val tabs = listOf(tab("a"), tab("a"), tab("b", TerminalConnectionState.DISCONNECTED))
+        assertEquals(listOf("a"), connectedBroadcastTargets(tabs).map { it.id })
+    }
+
+    @Test
     fun duplicateCapturedTargetsAreCountedOnce() {
         val pending = TerminalConfirmation(
             kind = TerminalConfirmationKind.BROADCAST_INPUT,

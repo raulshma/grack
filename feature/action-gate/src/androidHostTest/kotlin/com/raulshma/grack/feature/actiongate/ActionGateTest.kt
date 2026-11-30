@@ -300,6 +300,25 @@ class ActionGateTest {
     }
 
     @Test
+    fun aDispatchedIntentIsNotAuditedAsACompletedSuccess() {
+        assertEquals(
+            com.raulshma.grack.core.model.AuditOutcome.BLOCKED,
+            GateEffect.Blocked(request(), "safe mode").auditOutcome(),
+        )
+        assertEquals(
+            com.raulshma.grack.core.model.AuditOutcome.BLOCKED,
+            GateEffect.BusyRefusal(request(), "busy").auditOutcome(),
+        )
+        assertEquals(
+            com.raulshma.grack.core.model.AuditOutcome.CANCELLED,
+            GateEffect.Cancelled(request(), "dismissed").auditOutcome(),
+        )
+        assertEquals(null, GateEffect.Execute(request()).auditOutcome())
+        assertEquals(null, GateEffect.Stage(request()).auditOutcome())
+        assertEquals(null, GateEffect.Authenticating(true).auditOutcome())
+    }
+
+    @Test
     fun busyGateReasonNamesTheBlockingState() {
         assertEquals(null, busyGateReason(pending = false, authenticating = false))
         assertEquals(

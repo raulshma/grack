@@ -40,7 +40,11 @@ fun appendLogChunk(existing: String, chunk: String, maxChars: Int): String {
     val combined = existing + chunk
     if (combined.length <= maxChars) return combined
     val lines = combined.lines().toMutableList()
-    while (lines.size > 1 && lines.sumOf { it.length + 1 } - 1 > maxChars) {
+    // Track the joined length instead of re-summing every line on each removal: a long
+    // follow log used to do O(n^2) work on every chunk while keeping the exact same rows.
+    var joinedLength = lines.sumOf { it.length + 1 } - 1
+    while (lines.size > 1 && joinedLength > maxChars) {
+        joinedLength -= lines[0].length + 1
         lines.removeAt(0)
     }
     return lines.joinToString("\n").takeLast(maxChars)

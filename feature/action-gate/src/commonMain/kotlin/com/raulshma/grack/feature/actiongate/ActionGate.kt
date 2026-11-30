@@ -1,5 +1,6 @@
 package com.raulshma.grack.feature.actiongate
 
+import com.raulshma.grack.core.model.AuditOutcome
 import com.raulshma.grack.core.model.ConfirmationLevel
 import com.raulshma.grack.core.model.UserPreferences
 import com.raulshma.grack.core.model.requiresConfirmation
@@ -49,6 +50,17 @@ val GateEffect.clearsStagedConfirmation: Boolean
         is GateEffect.Blocked, is GateEffect.Cancelled -> true
         else -> false
     }
+
+/**
+ * The ledger outcome an adapter should record for a refusal. `Execute` is deliberately not
+ * SUCCESS: it only means the intent was dispatched, and the operation's real exit code is
+ * reported by the operation itself.
+ */
+fun GateEffect.auditOutcome(): AuditOutcome? = when (this) {
+    is GateEffect.Blocked, is GateEffect.BusyRefusal -> AuditOutcome.BLOCKED
+    is GateEffect.Cancelled -> AuditOutcome.CANCELLED
+    else -> null
+}
 
 /** The one decision rule for every destructive intent: safe mode, execute, dialog or biometrics. */
 enum class GateDecision { SAFE_MODE, EXECUTE, CONFIRM_DIALOG, BIOMETRIC }

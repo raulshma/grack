@@ -95,7 +95,11 @@ class ProcessDisplayPolicyTest {
     fun selectedProcessIsResolvedAgainstTheCurrentSnapshot() {
         val stale = proc(20, 5f, 30f, "/usr/bin/redis")
         val fresh = proc(20, 99f, 91f, "recycled: PID 20")
-        assertEquals(fresh, resolvedSelectedProcess(stale, processes - stale + fresh))
+        // The PID was reused by a different command: the tapped process is gone, so its
+        // detail sheet must close rather than show another process's metrics under its name.
+        assertEquals(null, resolvedSelectedProcess(stale, processes - stale + fresh))
+        val refreshed = stale.copy(cpuPct = 6f, memPct = 31f)
+        assertEquals(refreshed, resolvedSelectedProcess(stale, processes - stale + refreshed))
         assertEquals(null, resolvedSelectedProcess(proc(99, 1f, 1f, "gone"), processes))
         assertEquals(null, resolvedSelectedProcess(null, processes))
     }

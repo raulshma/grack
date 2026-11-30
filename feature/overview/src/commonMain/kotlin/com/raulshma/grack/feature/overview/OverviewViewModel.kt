@@ -51,6 +51,15 @@ import kotlin.math.roundToInt
 import kotlin.random.Random
 
 /** Last-good container data is deliberately separate from a failed/empty fetch. */
+/**
+ * Pinned snapshots are keyed by server + container. Testing the server id with a prefix
+ * would also match "srv-1" inside "srv-11"; splitting on the colon names exactly one owner.
+ */
+internal fun pinnedContainerKey(serverId: String, containerName: String): String = "$serverId:$containerName"
+
+internal fun isPinnedKeyForServer(key: String, serverId: String): Boolean =
+    ':' in key && key.substringBefore(':') == serverId
+
 data class PinnedContainerSnapshot(
     val container: ContainerInfo? = null,
     val refreshedAtEpochMs: Long? = null,
@@ -688,7 +697,7 @@ class OverviewViewModel(
     private fun markPinnedContainersStale(server: Server, error: String) {
         _pinnedContainers.update { snapshots ->
             snapshots.mapValues { (key, snapshot) ->
-                if (key.startsWith("${server.id}:")) {
+                if (isPinnedKeyForServer(key, server.id)) {
                     snapshot.copy(
                         isStale = snapshot.container != null,
                         error = error,
@@ -756,7 +765,7 @@ class OverviewViewModel(
                 .mapNotNull { it.containerName?.trim()?.takeIf(String::isNotEmpty) }
                 .distinct()
             if (targets.isEmpty()) {
-                _pinnedContainers.update { snapshots -> snapshots.filterKeys { !it.startsWith("${server.id}:") } }
+                _pinnedContainers.update { snapshots -> snapshots.filterKeys { !isPinnedKeyForServer(it, server.id) } }
                 return null
             }
             val previous = _pinnedContainers.value
@@ -768,10 +777,10 @@ class OverviewViewModel(
                     runtime?.lastError == null &&
                     runtime?.latestMetric?.totalContainers == fetched.size
                 val refreshedAt = currentTimeEpochMs()
-                val next = previous.filterKeys { !it.startsWith("${server.id}:") }.toMutableMap()
+                val next = previous.filterKeys { !isPinnedKeyForServer(it, server.id) }.toMutableMap()
                 var retainedMissing = false
                 targets.forEach { name ->
-                    val key = "${server.id}:$name"
+                    val key = pinnedContainerKey(server.id, name)
                     val fresh = byName[name]
                     val old = previous[key]
                     when {
@@ -794,15 +803,15 @@ class OverviewViewModel(
                 val reason = t.message ?: "Connection failed"
                 _pinnedContainers.update { snapshots ->
                     snapshots.mapValues { (key, snapshot) ->
-                        if (key.startsWith("${server.id}:")) {
+                        if (isPinnedKeyForServer(key, server.id)) {
                             snapshot.copy(isStale = snapshot.container != null, error = reason)
                         } else {
                             snapshot
                         }
                     } + targets.associate { name ->
-                        "${server.id}:$name" to (previous["${server.id}:$name"]
+                        pinnedContainerKey(server.id, name) to (previous[pinnedContainerKey(server.id, name)]
                             ?: PinnedContainerSnapshot()).copy(
-                                isStale = previous["${server.id}:$name"]?.container != null,
+                                isStale = previous[pinnedContainerKey(server.id, name)]?.container != null,
                                 error = reason,
                             )
                     }
@@ -1116,7 +1125,7 @@ class OverviewViewModel(
     }
 
     private fun pinnedContainer(server: Server, containerName: String): ContainerInfo =
-        _pinnedContainers.value["${server.id}:$containerName"]?.container
+        _pinnedContainers.value[pinnedContainerKey(server.id, containerName)]?.container
             ?: ContainerInfo(
                 id = containerName,
                 shortId = containerName,

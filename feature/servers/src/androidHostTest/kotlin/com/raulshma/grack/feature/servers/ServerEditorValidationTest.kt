@@ -44,6 +44,14 @@ class ServerEditorValidationTest {
     }
 
     @Test
+    fun equivalentMacInputsStoreOneCanonicalValue() {
+        assertEquals("AA:BB:CC:DD:EE:FF", normalizeWolMac("aa-bb-cc-dd-ee-ff"))
+        assertEquals("AA:BB:CC:DD:EE:FF", normalizeWolMac("aabbccddeeff"))
+        assertEquals("AA:BB:CC:DD:EE:FF", normalizeWolMac(" AA:BB:CC:DD:EE:FF "))
+        assertEquals(null, normalizeWolMac("00:11:22:33:44:ZZ"))
+    }
+
+    @Test
     fun malformedMacIsAnExplicitEditorError() {
         listOf("abc", "00:11:22:33:44:ZZ", "AA:BB:CC:DD:EE", "AA:BB:CC:DD:EE:FF:00", "AA BB CC DD EE FF")
             .forEach { mac ->

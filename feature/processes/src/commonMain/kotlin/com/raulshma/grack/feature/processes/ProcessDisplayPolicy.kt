@@ -39,7 +39,9 @@ internal fun formatPctOneDecimal(pct: Float): String {
  */
 fun resolvedSelectedProcess(selected: ProcessInfo?, current: List<ProcessInfo>): ProcessInfo? {
     if (selected == null) return null
-    return current.firstOrNull { it.pid == selected.pid }
+    // A recycled PID carrying a different command is a different process. Showing its
+    // metrics under the tapped row's title would be confidently wrong, so close the sheet.
+    return current.firstOrNull { it.pid == selected.pid && it.command == selected.command }
 }
 
 /**

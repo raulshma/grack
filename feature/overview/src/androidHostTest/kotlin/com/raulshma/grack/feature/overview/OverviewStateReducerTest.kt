@@ -110,6 +110,14 @@ class OverviewStateReducerTest {
     )
 
     @Test
+    fun pinnedKeysBelongToExactlyOneServer() {
+        assertEquals("srv-1:web", pinnedContainerKey("srv-1", "web"))
+        assertTrue(isPinnedKeyForServer(pinnedContainerKey("srv-1", "web"), "srv-1"))
+        assertFalse(isPinnedKeyForServer(pinnedContainerKey("srv-11", "web"), "srv-1"))
+        assertFalse(isPinnedKeyForServer("srv-1", "srv-1"))
+    }
+
+    @Test
     fun aRunningWaveAlreadyReportsItsFailuresAndLiveNodes() {
         val progress = ClusterPollProgress(
             total = 4,

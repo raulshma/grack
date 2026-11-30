@@ -8,6 +8,8 @@ data class BroadcastTarget(val id: String, val name: String)
 
 fun connectedBroadcastTargets(tabs: List<ManagedTerminalTab>): List<BroadcastTarget> =
     tabs.filter { it.state == TerminalConnectionState.CONNECTED }
+        // One tab is one target; a duplicate snapshot must not inflate the confirmation count.
+        .distinctBy { it.tabId }
         .map { BroadcastTarget(it.tabId, it.title) }
 
 /**

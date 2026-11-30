@@ -200,7 +200,10 @@ fun requiresCopyConfirmation(
 /** Uploads land in the directory currently browsed in the Remote File Explorer. */
 fun remotePathForUpload(currentPath: String, fileName: String): String {
     val dir = currentPath.trimEnd('/')
-    return if (dir.isEmpty()) "/$fileName" else "$dir/$fileName"
+    // Defense in depth: a name containing '/' or control characters would escape the browsed
+    // directory even though the picker normally sanitizes it first.
+    val safeName = safeTransferFileName(fileName)
+    return if (dir.isEmpty()) "/$safeName" else "$dir/$safeName"
 }
 
 /**

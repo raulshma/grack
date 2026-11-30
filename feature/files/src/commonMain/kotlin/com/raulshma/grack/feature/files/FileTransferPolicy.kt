@@ -4,7 +4,8 @@ package com.raulshma.grack.feature.files
 data class TransferTarget(
     val targetPath: String,
     val sourcePath: String? = null,
-    val localName: String = targetPath.substringAfterLast('/'),
+    /** A trailing slash names a directory, not a file; never present an empty filename. */
+    val localName: String = targetPath.substringAfterLast('/').ifBlank { "file" },
     val sizeBytes: Long = -1L,
 )
 

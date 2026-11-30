@@ -101,7 +101,7 @@ internal fun alertThresholdError(metric: AlertMetric, thresholdRaw: String): Str
 internal fun alertThresholdHint(metric: AlertMetric): String = when (metric) {
     AlertMetric.CPU_PCT, AlertMetric.RAM_PCT, AlertMetric.DISK_PCT -> "0–100%"
     AlertMetric.TEMP_C -> "-100–200°C"
-    AlertMetric.SERVER_OFFLINE -> "1–100; the current engine alerts after 3 failed polls"
+    AlertMetric.SERVER_OFFLINE -> "1–100 whole failed polls; the engine alerts after 3 failed polls"
 }
 
 class SettingsViewModel private constructor(

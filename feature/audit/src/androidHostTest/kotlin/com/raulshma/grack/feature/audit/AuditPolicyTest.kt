@@ -26,6 +26,21 @@ class AuditPolicyTest {
     }
 
     @Test
+    fun timelineTitleNamesEveryScopedRange() {
+        assertEquals("Timeline", auditTimelineTitle(AuditDateRange.ANY))
+        assertEquals("Timeline · Last hour", auditTimelineTitle(AuditDateRange.LAST_HOUR))
+        assertEquals("Timeline · Last 7 days", auditTimelineTitle(AuditDateRange.LAST_7_DAYS))
+        val verified = AuditVerificationState(
+            status = AuditVerificationStatus.VERIFIED,
+            result = com.raulshma.grack.core.model.AuditChainVerification(1, true),
+        )
+        assertEquals(
+            "Audit chain verified. 1 SHA-256 chained event is intact.",
+            verified.completionAnnouncement,
+        )
+    }
+
+    @Test
     fun dateCutoffIsPinnedAndInclusiveSoViewAndExportCannotDisagree() {
         val boundary = AuditEntry(
             id = "boundary",

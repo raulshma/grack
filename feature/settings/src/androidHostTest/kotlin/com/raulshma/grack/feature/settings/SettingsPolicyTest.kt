@@ -29,5 +29,9 @@ class SettingsPolicyTest {
         assertNotNull(alertThresholdError(AlertMetric.SERVER_OFFLINE, "3.5"))
         assertNotNull(alertThresholdError(AlertMetric.SERVER_OFFLINE, "0.5"))
         assertNull(alertThresholdError(AlertMetric.CPU_PCT, "42.5"))
+        assertEquals(
+            "1–100 whole failed polls; the engine alerts after 3 failed polls",
+            alertThresholdHint(AlertMetric.SERVER_OFFLINE),
+        )
     }
 }

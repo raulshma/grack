@@ -99,6 +99,8 @@ class FileTransferPolicyTest {
         assertEquals("/srv/app.iso", remotePathForUpload("/srv", "app.iso"))
         assertEquals("/srv/app.iso", remotePathForUpload("/srv/", "app.iso"))
         assertEquals("/srv/nested/app.iso", remotePathForUpload("/srv/nested", "app.iso"))
+        assertEquals("file", TransferTarget("/backup/dir/").localName)
+        assertEquals("app.iso", TransferTarget("/backup/app.iso").localName)
     }
 
     // --- Destination conflict preflight ---------------------------------------------------------
@@ -171,6 +173,10 @@ class FileTransferPolicyTest {
         assertEquals("file", safeTransferFileName("a\\b"))
         assertEquals("file", safeTransferFileName("line\nbreak"))
         assertEquals("/srv/notes.txt", remotePathForUpload("/srv", safeTransferFileName(" notes.txt ")))
+        // The path builder itself refuses to be escaped, even if a caller skips sanitizing.
+        assertEquals("/srv/file", remotePathForUpload("/srv", "../escaped"))
+        assertEquals("/srv/file", remotePathForUpload("/srv", "a/b"))
+        assertEquals("/srv/file", remotePathForUpload("/srv", "a\tb"))
     }
 
     @Test
