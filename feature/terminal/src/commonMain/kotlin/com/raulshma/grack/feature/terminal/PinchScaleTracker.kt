@@ -41,7 +41,7 @@ class PinchScaleTracker {
         if (allReleased) {
             val settled = accumulatedScale
             reset()
-            if (kotlin.math.abs(settled - 1f) >= 0.001f) return settled
+            if (TerminalFontSizePolicy.isMeaningfulPinch(settled)) return settled
         }
         return null
     }

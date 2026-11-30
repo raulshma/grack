@@ -76,8 +76,9 @@ class ContainerDisplayPolicyTest {
     fun stateSummaryDoesNotHideTransitionalOrUnknownStates() {
         assertEquals("No containers", containerStateSummary(emptyList()))
         assertEquals("1 running", containerStateSummary(listOf(container("a"))))
+        assertEquals(ContainerSortOption.entries.toList(), visibleContainerSortOptions())
         assertEquals(
-            "1 running · 1 stopped · 2 other",
+            "1 running · 3 not running",
             containerStateSummary(
                 listOf(
                     container("a", state = ContainerState.RUNNING),
@@ -99,6 +100,12 @@ class ContainerDisplayPolicyTest {
             sort = ContainerSortOption.NAME,
         ).map { it.id }
         assertEquals(listOf("c5"), ids)
+
+        // A pasted short container id is a legitimate search term, just like a pasted image id.
+        assertEquals(
+            listOf("c2"),
+            filterAndSortContainers(withProject, "c2", ContainerFilter.ALL).map { it.id },
+        )
 
         val stopped = filterAndSortContainers(
             containers = withProject,

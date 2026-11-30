@@ -64,6 +64,34 @@ class TerminalPolicyTest {
     }
 
     @Test
+    fun duplicateCapturedTargetsAreCountedOnce() {
+        val pending = TerminalConfirmation(
+            kind = TerminalConfirmationKind.BROADCAST_INPUT,
+            command = "echo hi",
+            targetTabIds = listOf("a", "a", "b", "b"),
+        )
+        val delivered = reconcileConfirmationTargets(pending, listOf(tab("a"), tab("b")))
+        assertEquals(listOf("a", "b"), delivered.targetTabIds)
+        assertTrue(delivered.skippedTabIds.isEmpty())
+
+        val skipped = reconcileConfirmationTargets(pending, listOf(tab("a")))
+        assertEquals(listOf("a"), skipped.targetTabIds)
+        assertEquals(listOf("b"), skipped.skippedTabIds)
+    }
+
+    @Test
+    fun previewDoesNotPromiseACommandItWillNotSend() {
+        val template = "systemctl {{action}} {{service}}"
+        val blank = evaluateSnippetInputs(template, mapOf("action" to "restart", "service" to "  "))
+        assertEquals("Fill service to preview the command", previewCommandForDisplay(blank))
+        val filled = evaluateSnippetInputs(template, mapOf("action" to "restart", "service" to "sshd"))
+        assertEquals("systemctl restart sshd", previewCommandForDisplay(filled))
+        assertFalse(TerminalFontSizePolicy.isMeaningfulPinch(1f))
+        assertFalse(TerminalFontSizePolicy.isMeaningfulPinch(1.0005f))
+        assertTrue(TerminalFontSizePolicy.isMeaningfulPinch(0.9f))
+    }
+
+    @Test
     fun confirmationRechecksCapturedTargetsAtDeliveryTime() {
         val pending = TerminalConfirmation(
             kind = TerminalConfirmationKind.BROADCAST_INPUT,

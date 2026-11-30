@@ -25,7 +25,10 @@ fun reconcileConfirmationTargets(
     tabs: List<ManagedTerminalTab>,
 ): ConfirmationDelivery {
     val byId = tabs.associateBy { it.tabId }
-    val deliverable = pending.targetTabIds.filter { id -> byId[id]?.state == TerminalConnectionState.CONNECTED }
-    val skipped = pending.targetTabIds.filterNot { it in deliverable }
+    // A duplicate in the captured list is one target, not two; otherwise delivery reports
+    // inflate the count and a skipped tab is listed twice.
+    val requested = pending.targetTabIds.distinct()
+    val deliverable = requested.filter { id -> byId[id]?.state == TerminalConnectionState.CONNECTED }
+    val skipped = requested.filterNot { it in deliverable }
     return ConfirmationDelivery(deliverable, skipped, complete = skipped.isEmpty())
 }

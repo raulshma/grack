@@ -83,7 +83,6 @@ import com.raulshma.grack.core.model.SystemdUnit
 import com.raulshma.grack.feature.actiongate.OperationFeedback
 import com.raulshma.grack.feature.actiongate.OperationOutcome
 import org.koin.compose.viewmodel.koinViewModel
-import kotlin.math.roundToInt
 
 private data class ConnectedPillAction(
     val label: String,
@@ -490,7 +489,7 @@ fun ServicesAndCronPane(
         }
 
         ExpressiveSegmentedPillGroup(
-            options = ServiceStateFilter.entries.toList(),
+            options = visibleServiceStateFilters(),
             selected = state.serviceFilter,
             onSelected = viewModel::setServiceFilter,
             label = { it.label },
@@ -1019,7 +1018,4 @@ private data class Quad<A, B, C, D>(
     val fourth: D,
 )
 
-private fun formatPctOneDecimal(pct: Float): String {
-    val rounded = (pct.coerceAtLeast(0f) * 10f).roundToInt() / 10f
-    return if (rounded % 1f == 0f) "${rounded.toInt()}%" else "$rounded%"
-}
+// formatPctOneDecimal lives in ProcessDisplayPolicy so the guard is shared and unit-tested.

@@ -242,13 +242,14 @@ internal fun filterAuditEntries(
     query: String,
     range: AuditDateRange,
     outcome: AuditOutcomeFilter = AuditOutcomeFilter.ALL,
+    nowEpochMs: Long = currentTimeEpochMs(),
 ): List<AuditEntry> {
     val scope = AuditExportFilter(
         searchQuery = query,
         category = filter.category,
         triggerSource = filter.triggerSource,
         outcome = outcome.outcome,
-        notBeforeEpochMs = range.durationMs?.let { currentTimeEpochMs() - it },
+        notBeforeEpochMs = range.durationMs?.let { nowEpochMs - it },
         rangeLabel = range.label,
     )
     return entries.filter { scope.matches(it) }
@@ -286,6 +287,8 @@ class AuditViewModel(
     private val _pruning = MutableStateFlow(false)
     private val _inspected = MutableStateFlow<AuditEntry?>(null)
     private val _feedback = MutableStateFlow<AuditActionFeedback?>(null)
+    /** The clock reading behind the currently displayed slice; reused by view-scoped export. */
+    private val _displayEpochMs = MutableStateFlow(currentTimeEpochMs())
 
     val uiState: StateFlow<AuditUiState> = combine(
         repository.auditEntries,
@@ -313,7 +316,14 @@ class AuditViewModel(
         val inspected = arr[9] as AuditEntry?
         val fb = arr[10] as AuditActionFeedback?
 
-        val visible = sortAuditEntries(filterAuditEntries(all, filter, query, range, outcome), sortOrder)
+        // One clock reading per reduction: the visible slice and its export scope must use
+        // the same cutoff even if the menu is tapped across a range boundary.
+        val nowEpochMs = currentTimeEpochMs()
+        _displayEpochMs.value = nowEpochMs
+        val visible = sortAuditEntries(
+            filterAuditEntries(all, filter, query, range, outcome, nowEpochMs),
+            sortOrder,
+        )
         val filtersActive = query.isNotBlank() || filter != AuditFilterChip.ALL ||
             range != AuditDateRange.ANY || outcome != AuditOutcomeFilter.ALL
         AuditUiState(
@@ -503,7 +513,7 @@ class AuditViewModel(
             }
             return AuditExportResult(content, inScopeEventCount = 0, scannedEventCount = 0)
         }
-        val filter = currentExportFilter()
+        val filter = currentExportFilter(_displayEpochMs.value)
         return when (normalized) {
             AuditExportFormat.JSON -> repository.exportAuditAsJson(filter)
             AuditExportFormat.CSV -> repository.exportAuditAsCsv(filter)
@@ -512,14 +522,14 @@ class AuditViewModel(
     }
 
     /** Mirrors [filterAuditEntries] so the exported scope matches the displayed timeline. */
-    private fun currentExportFilter(): AuditExportFilter {
+    private fun currentExportFilter(nowEpochMs: Long): AuditExportFilter {
         val range = _range.value
         return AuditExportFilter(
             searchQuery = _search.value,
             category = _filter.value.category,
             triggerSource = _filter.value.triggerSource,
             outcome = _outcome.value.outcome,
-            notBeforeEpochMs = range.durationMs?.let { currentTimeEpochMs() - it },
+            notBeforeEpochMs = range.durationMs?.let { nowEpochMs - it },
             rangeLabel = range.label,
         )
     }

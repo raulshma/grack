@@ -62,6 +62,34 @@ class OperationFeedbackTest {
     }
 
     @Test
+    fun longOutputKeepsTheFinalErrorInsteadOfOnlyItsHead() {
+        val head = "starting update".repeat(40)
+        val tail = "E: unable to lock apt database"
+        val detail = operationDetail("$head\n$tail")
+
+        assertTrue(detail.length <= 400)
+        assertTrue(detail.contains("…"))
+        assertTrue(detail.contains(tail))
+        assertTrue(detail.startsWith("starting update"))
+        // Small budgets still keep a usable head and the exact tail.
+        assertEquals("a b…y z", operationDetail("a\nb\nc\n\nx\ny\nz", maxChars = 7, headChars = 3))
+    }
+
+    @Test
+    fun aThrownZeroExitResultIsNeverReportedAsSuccess() {
+        val result = com.raulshma.grack.core.ssh.SshExecResult(
+            exitCode = 0,
+            stdout = "",
+            stderr = "",
+            durationMs = 0L,
+        )
+        val feedback = com.raulshma.grack.core.ssh.SshCommandException(result)
+            .toOperationFeedback("Restart nginx")
+        assertEquals(OperationOutcome.RETRYABLE_FAILURE, feedback.outcome)
+        assertFalse(feedback.message.startsWith("Completed"))
+    }
+
+    @Test
     fun operationDetailSanitizesAndCollapsesOutput() {
         assertEquals("docker stop web", operationDetail("  docker stop web \n"))
         assertEquals("", operationDetail(" \n\t "))

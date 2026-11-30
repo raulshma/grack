@@ -16,10 +16,16 @@ object TerminalFontSizePolicy {
 
     /**
      * Applies a pinch [scale] to [currentSp] within [TERMINAL_FONT_MIN_SP]..[TERMINAL_FONT_MAX_SP].
-     * A scale of 1 (or smaller) leaves the size unchanged.
+     * Shrinking pinches do shrink the font (down to the minimum); only drift below
+     * [PINCH_EPSILON] is ignored.
      */
     fun fontSizeFromScale(currentSp: Float, scale: Float): Float =
         (currentSp * scale).coerceIn(TERMINAL_FONT_MIN_SP, TERMINAL_FONT_MAX_SP)
+
+    /** Below this much scale change a gesture is jitter, not an intentional zoom. */
+    const val PINCH_EPSILON: Float = 0.001f
+
+    fun isMeaningfulPinch(scale: Float): Boolean = abs(scale - 1f) >= PINCH_EPSILON
 
     /**
      * A settled pinch commits to preferences only when it moved the size by at least

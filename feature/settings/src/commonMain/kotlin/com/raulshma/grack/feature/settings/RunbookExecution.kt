@@ -6,8 +6,15 @@ package com.raulshma.grack.feature.settings
  * no explanation beyond a stale "Missing variables" list.
  */
 object RunbookInputPolicy {
+    private val PLACEHOLDER = Regex("\\{\\{[^}]+\\}\\}")
+
     fun missingFor(preview: RunbookExecutionPreview, values: Map<String, String>): List<String> =
-        preview.variables.filter { values[it].isNullOrBlank() }
+        preview.variables.filter { name ->
+            val value = values[name]
+            value.isNullOrBlank() || PLACEHOLDER.containsMatchIn(value)
+            // A literally typed "{{token}}" is not a substitution: sending it would execute
+            // the placeholder text rather than the value the operator meant to supply.
+        }
 
     fun readyFor(preview: RunbookExecutionPreview, values: Map<String, String>): Boolean =
         missingFor(preview, values).isEmpty() && preview.targetIds.isNotEmpty()
@@ -17,6 +24,9 @@ object RunbookInputPolicy {
 fun RunbookExecutionState.withCancelledNodes(reason: String): RunbookExecutionState = copy(
     isRunning = false,
     pendingConfirmation = false,
+    // A biometric prompt can still be in flight when cancel lands; leaving this flag set
+    // kept the spinner on after the sheet had already been cancelled.
+    isAuthenticating = false,
     rows = rows.map { row ->
         if (row.status == RunbookRowStatus.QUEUED || row.status == RunbookRowStatus.RUNNING) {
             row.copy(status = RunbookRowStatus.CANCELLED, error = reason)

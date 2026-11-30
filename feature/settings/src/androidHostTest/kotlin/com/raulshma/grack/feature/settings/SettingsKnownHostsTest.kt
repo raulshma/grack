@@ -405,6 +405,8 @@ class SettingsKnownHostsTest {
                 AlertMetric.TEMP_C to "not-a-number",
                 AlertMetric.SERVER_OFFLINE to "0",
                 AlertMetric.SERVER_OFFLINE to "101",
+                // The engine counts failed polls as integers; 3.5 would never fire.
+                AlertMetric.SERVER_OFFLINE to "3.5",
             )
             invalid.forEach { (metric, raw) ->
                 h.viewModel.addAlertRule("invalid", metric, raw)

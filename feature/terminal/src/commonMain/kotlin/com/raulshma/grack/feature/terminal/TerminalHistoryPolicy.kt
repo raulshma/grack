@@ -13,6 +13,8 @@ fun historyResultSummary(visible: Int, total: Int): String = if (visible == tota
  */
 fun filterCommandHistory(history: List<String>, query: String): List<String> {
     val needle = query.trim().lowercase()
-    val recentFirst = history.asReversed()
+    // asReversed() is a live view over the caller's list; snapshots keep the drawer stable
+    // while a new command is appended during a session.
+    val recentFirst = history.asReversed().toList()
     return if (needle.isEmpty()) recentFirst else recentFirst.filter { it.lowercase().contains(needle) }
 }

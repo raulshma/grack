@@ -110,6 +110,33 @@ class OverviewStateReducerTest {
     )
 
     @Test
+    fun aRunningWaveAlreadyReportsItsFailuresAndLiveNodes() {
+        val progress = ClusterPollProgress(
+            total = 4,
+            completed = 2,
+            nodes = mapOf(
+                "a" to NodePollProgress("a", "a", PollStage.FAILED),
+                "b" to NodePollProgress("b", "b", PollStage.SUCCEEDED),
+            ),
+        )
+        assertTrue(progress.isRunning)
+        assertEquals("2/4 nodes refreshed · 1 failed so far", pollResultSummary(progress))
+
+        val summary = summarizeClusterFreshness(
+            mapOf(
+                "a" to ServerRuntimeState(server = Server(id = "a", name = "a", primaryHost = "10.0.0.1")),
+                "b" to ServerRuntimeState(server = Server(id = "b", name = "b", primaryHost = "10.0.0.2")),
+            ),
+            mapOf(
+                "a" to NodeFreshnessState(NodeFreshness.LIVE),
+                "b" to NodeFreshnessState(NodeFreshness.STALE),
+            ),
+        )
+        assertEquals(1, summary.liveCount)
+        assertEquals("1 live · 1 stale", summary.summaryText(2))
+    }
+
+    @Test
     fun activeJobsSummarySeparatesLiveWorkFromOutcomes() {
         assertEquals("No active jobs", activeJobsSummary(emptyList()))
         assertEquals("2 in progress", activeJobsSummary(jobs + jobs.map { it.copy(id = "job-2", phase = JobPhase.QUEUED) }))
@@ -353,7 +380,7 @@ class OverviewStateReducerTest {
         assertEquals(1, summary.offlineCount)
         assertEquals(1, summary.unknownCount)
         assertEquals(1, summary.needsAttentionCount)
-        assertEquals("1 cached · 1 paused · 1 offline · 1 unknown", summary.summaryText(5))
+        assertEquals("1 live · 1 cached · 1 paused · 1 offline · 1 unknown", summary.summaryText(5))
         assertEquals("All nodes current", ClusterFreshnessSummary(0, 0, 0, 0, 0).summaryText(5))
         assertEquals("No nodes to report on", summarizeClusterFreshness(emptyMap(), emptyMap()).summaryText(0))
     }

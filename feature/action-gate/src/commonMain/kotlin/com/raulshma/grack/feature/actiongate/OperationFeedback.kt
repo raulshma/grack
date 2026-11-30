@@ -27,12 +27,21 @@ data class OperationFeedback(
     val refreshFailed: Boolean = false,
 )
 
-fun operationDetail(raw: String): String = CommandSanitizer.sanitize(raw)
-    .lineSequence()
-    .map(String::trim)
-    .filter(String::isNotEmpty)
-    .joinToString(" ")
-    .take(400)
+/**
+ * Sanitized, single-line detail for a failure message. Long SSH/apt output usually puts the
+ * actionable error in its *last* lines, so overflow keeps both the head and the tail with an
+ * explicit ellipsis instead of silently truncating to the head.
+ */
+fun operationDetail(raw: String, maxChars: Int = 400, headChars: Int = 200): String {
+    val normalized = CommandSanitizer.sanitize(raw)
+        .lineSequence()
+        .map(String::trim)
+        .filter(String::isNotEmpty)
+        .joinToString(" ")
+    if (normalized.length <= maxChars) return normalized
+    val tailChars = (maxChars - headChars - 1).coerceAtLeast(0)
+    return normalized.take(headChars) + "…" + normalized.takeLast(tailChars)
+}
 
 fun SshExecResult.toOperationFeedback(
     successMessage: String,
@@ -80,10 +89,21 @@ fun Throwable.toOperationFeedback(
         OperationOutcome.CANCELLED,
         "Cancelled: $actionDescription was stopped. Check the node's current state before trying again.",
     )
-    is SshCommandException -> result.toOperationFeedback(
-        successMessage = "Completed: $actionDescription.",
-        actionDescription = actionDescription,
-    ).copy(onRetry = onRetry)
+    // A thrown exception is a failure even if the captured result carries exit code 0;
+    // rendering it as SUCCESS would hide the transport error behind a green checkmark.
+    is SshCommandException -> if (result.exitCode == 0) {
+        OperationFeedback(
+            OperationOutcome.RETRYABLE_FAILURE,
+            "Connection failure: $actionDescription could not be completed because SSH transport " +
+                "reported no exit status. Check the node connection before trying again.",
+            onRetry,
+        )
+    } else {
+        result.toOperationFeedback(
+            successMessage = "Completed: $actionDescription.",
+            actionDescription = actionDescription,
+        ).copy(onRetry = onRetry)
+    }
     is UnsupportedSshOperationException -> OperationFeedback(
         OperationOutcome.TERMINAL_FAILURE,
         // The capability gap is platform-wide (iOS has no live SSH), never node-specific.

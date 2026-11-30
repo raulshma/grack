@@ -304,8 +304,10 @@ internal fun formatMetricValue(
         } else {
             "Unknown"
         }
-        MetricKind.DISK_PCT -> metric.disks.firstOrNull()?.let {
-            "${it.usedPercent}%"
+        MetricKind.DISK_PCT -> metric.disks.firstOrNull()?.let { disk ->
+            // Disk percent is an integer from the probe; route it through the same formatter
+            // as CPU/RAM so every percentage tile rounds and renders identically.
+            Formatters.formatPercent(disk.usedPercent.toFloat())
         } ?: "Unknown"
         MetricKind.TEMP_C -> metric.tempC?.let {
             Formatters.formatTemperature(it, preferences.temperatureUnit)
@@ -338,6 +340,8 @@ data class ClusterFreshnessSummary(
     val pausedCount: Int,
     val offlineCount: Int,
     val unknownCount: Int,
+    /** Added last with a default so older positional constructors keep compiling. */
+    val liveCount: Int = 0,
 ) {
     val needsAttentionCount: Int get() = staleCount + offlineCount
 
@@ -345,6 +349,7 @@ data class ClusterFreshnessSummary(
     fun summaryText(nodeCount: Int): String {
         if (nodeCount == 0) return "No nodes to report on"
         val parts = buildList {
+            if (liveCount > 0) add("$liveCount live")
             if (staleCount > 0) add("$staleCount stale")
             if (cachedCount > 0) add("$cachedCount cached")
             if (pausedCount > 0) add("$pausedCount paused")
@@ -360,13 +365,14 @@ fun summarizeClusterFreshness(
     freshness: Map<String, NodeFreshnessState>,
 ): ClusterFreshnessSummary {
     var stale = 0
+    var live = 0
     var cached = 0
     var paused = 0
     var offline = 0
     var unknown = 0
     servers.keys.forEach { id ->
         when (freshness[id]?.status ?: NodeFreshness.UNKNOWN) {
-            NodeFreshness.LIVE -> Unit
+            NodeFreshness.LIVE -> live++
             NodeFreshness.CACHED -> cached++
             NodeFreshness.STALE -> stale++
             NodeFreshness.PAUSED -> paused++
@@ -374,12 +380,24 @@ fun summarizeClusterFreshness(
             NodeFreshness.UNKNOWN -> unknown++
         }
     }
-    return ClusterFreshnessSummary(stale, cached, paused, offline, unknown)
+    return ClusterFreshnessSummary(
+        staleCount = stale,
+        liveCount = live,
+        cachedCount = cached,
+        pausedCount = paused,
+        offlineCount = offline,
+        unknownCount = unknown,
+    )
 }
 
 internal fun pollResultSummary(progress: ClusterPollProgress): String = when {
     progress.total == 0 -> "No nodes to poll"
-    progress.isRunning -> "${progress.completed}/${progress.total} nodes refreshed"
+    progress.isRunning -> buildString {
+        append("${progress.completed}/${progress.total} nodes refreshed")
+        // A wave already failing must not read as plain progress until it finishes.
+        if (progress.failedCount > 0) append(" · ${progress.failedCount} failed so far")
+        if (progress.partialCount > 0) append(" · ${progress.partialCount} partial so far")
+    }
     progress.failedCount == progress.total -> "All ${progress.total} nodes failed to refresh"
     progress.failedCount > 0 || progress.partialCount > 0 ->
         "${progress.succeededCount}/${progress.total} nodes refreshed · ${progress.failedCount} failed · ${progress.partialCount} partial"

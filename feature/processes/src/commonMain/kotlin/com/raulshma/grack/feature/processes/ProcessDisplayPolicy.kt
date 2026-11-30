@@ -4,6 +4,7 @@ import com.raulshma.grack.core.model.CronEntry
 import com.raulshma.grack.core.model.ProcessInfo
 import com.raulshma.grack.core.model.SystemdActiveState
 import com.raulshma.grack.core.model.SystemdUnit
+import kotlin.math.roundToInt
 
 /** Which way the active process sort runs; ties always keep a stable PID name order. */
 enum class ProcessSortDirection(val label: String) {
@@ -21,6 +22,16 @@ enum class ServiceStateFilter(val label: String) {
 
 /** Every sort the comparator below implements must be reachable from the pill group. */
 fun visibleProcessSortOptions(): List<ProcessSort> = ProcessSort.entries.toList()
+
+/** Every implemented service-state filter is reachable from the pill group. */
+fun visibleServiceStateFilters(): List<ServiceStateFilter> = ServiceStateFilter.entries.toList()
+
+/** Non-finite telemetry is unknown, never a real 0% idle process. */
+internal fun formatPctOneDecimal(pct: Float): String {
+    if (!pct.isFinite()) return "—"
+    val rounded = (pct.coerceAtLeast(0f) * 10f).roundToInt() / 10f
+    return if (rounded % 1f == 0f) "${rounded.toInt()}%" else "$rounded%"
+}
 
 /**
  * A detail sheet keeps a PID, not the snapshot tapped: a refresh replaces every [ProcessInfo],
@@ -142,11 +153,16 @@ data class JournalTarget(val serverId: String, val unitName: String)
 
 fun journalKey(serverId: String, unit: SystemdUnit): JournalTarget = JournalTarget(serverId, unit.name)
 
+/** The placeholder the ViewModel shows while a follow starts; one spelling shared by both sides. */
+const val JOURNAL_LOADING_PREFIX = "Loading journalctl for "
+
+fun isJournalLoadingPlaceholder(logs: String): Boolean = logs.startsWith(JOURNAL_LOADING_PREFIX)
+
 fun shouldReuseJournalLogs(
     cacheKey: JournalTarget?,
     next: JournalTarget,
     logs: String,
-): Boolean = cacheKey == next && logs.isNotBlank() && !logs.startsWith("Loading journalctl for ")
+): Boolean = cacheKey == next && logs.isNotBlank() && !isJournalLoadingPlaceholder(logs)
 
 fun filterCronEntries(crons: List<CronEntry>, query: String): List<CronEntry> {
     val needle = query.trim().lowercase()

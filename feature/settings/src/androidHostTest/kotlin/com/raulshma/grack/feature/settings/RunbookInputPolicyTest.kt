@@ -33,6 +33,40 @@ class RunbookInputPolicyTest {
     }
 
     @Test
+    fun aLiterallyTypedPlaceholderIsNotAFilledValue() {
+        assertEquals(
+            listOf("service"),
+            RunbookInputPolicy.missingFor(
+                preview,
+                mapOf("service" to "{{service}}", "delay" to "0"),
+            ),
+        )
+        assertFalse(
+            RunbookInputPolicy.readyFor(
+                preview,
+                mapOf("service" to "{{service}}", "delay" to "0"),
+            ),
+        )
+        assertTrue(
+            RunbookInputPolicy.readyFor(preview, mapOf("service" to "sshd", "delay" to "0")),
+        )
+    }
+
+    @Test
+    fun cancellingAnInFlightBiometricPromptStopsTheSpinnerToo() {
+        val state = RunbookExecutionState(
+            preview = preview,
+            isRunning = true,
+            pendingConfirmation = true,
+            isAuthenticating = true,
+        )
+        val cancelled = state.withCancelledNodes("Cancelled during biometrics")
+        assertFalse(cancelled.isAuthenticating)
+        assertFalse(cancelled.isRunning)
+        assertFalse(cancelled.pendingConfirmation)
+    }
+
+    @Test
     fun cancellingSettlesRunningAndQueuedRowsAndClearsTheSpinner() {
         val state = RunbookExecutionState(
             preview = preview,

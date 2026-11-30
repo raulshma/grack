@@ -139,6 +139,17 @@ class ProcessDisplayPolicyTest {
     }
 
     @Test
+    fun journalPlaceholderHasOneSharedSpelling() {
+        assertTrue(isJournalLoadingPlaceholder("${JOURNAL_LOADING_PREFIX}web.service..."))
+        assertFalse(isJournalLoadingPlaceholder("real journal line"))
+        assertEquals(ServiceStateFilter.entries.toList(), visibleServiceStateFilters())
+        assertEquals("—", formatPctOneDecimal(Float.NaN))
+        assertEquals("—", formatPctOneDecimal(Float.POSITIVE_INFINITY))
+        assertEquals("12.3%", formatPctOneDecimal(12.34f))
+        assertEquals("0%", formatPctOneDecimal(-4f))
+    }
+
+    @Test
     fun journalLogsAreReusedOnlyForTheSameNodeAndUnit() {
         val unit = SystemdUnit("web.service", "loaded", SystemdActiveState.ACTIVE, "running", "Web")
         val key = journalKey("srv-1", unit)

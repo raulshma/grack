@@ -23,3 +23,13 @@ fun evaluateSnippetInputs(commandTemplate: String, values: Map<String, String>):
         canRun = missing.isEmpty(),
     )
 }
+
+/**
+ * The dialog never previews a command it will refuse to send: unresolved placeholders are
+ * replaced by a prompt to fill them rather than shown as if they would be substituted.
+ */
+fun previewCommandForDisplay(status: SnippetInputStatus): String = if (status.canRun) {
+    status.resolvedCommand
+} else {
+    "Fill ${status.missing.joinToString(", ")} to preview the command"
+}

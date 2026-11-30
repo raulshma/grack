@@ -8,22 +8,22 @@ import com.raulshma.grack.core.model.ContainerState
 fun visibleContainerFilters(): List<ContainerFilter> = ContainerFilter.entries.toList()
 
 /**
- * A one-line state breakdown for the pane header. "Other" keeps transitional, paused and
- * unknown states visible instead of folding them into a misleading stopped count.
+ * One-line header breakdown using the very same states as the STOPPED pill: "not running"
+ * covers exited, dead and transitional/unknown states alike, so the count and the filter
+ * can never appear to disagree.
  */
 fun containerStateSummary(containers: List<ContainerInfo>): String {
     if (containers.isEmpty()) return "No containers"
     val running = containers.count { it.state == ContainerState.RUNNING }
-    val stopped = containers.count {
-        it.state == ContainerState.EXITED || it.state == ContainerState.DEAD
-    }
-    val other = containers.size - running - stopped
+    val notRunning = containers.size - running
     return buildList {
         if (running > 0) add("$running running")
-        if (stopped > 0) add("$stopped stopped")
-        if (other > 0) add("$other other")
+        if (notRunning > 0) add("$notRunning not running")
     }.joinToString(" · ")
 }
+
+/** Every implemented sort is offered in the pane's pill group. */
+fun visibleContainerSortOptions(): List<ContainerSortOption> = ContainerSortOption.entries.toList()
 
 /** Images follow the same search field as containers, matched across every identifier. */
 fun filterImages(images: List<ContainerImageInfo>, query: String): List<ContainerImageInfo> {
@@ -76,6 +76,8 @@ fun filterAndSortContainers(
         val textMatch = needle.isEmpty() ||
             container.name.lowercase().contains(needle) ||
             container.image.lowercase().contains(needle) ||
+            container.id.lowercase().contains(needle) ||
+            container.shortId.lowercase().contains(needle) ||
             container.composeProject?.lowercase()?.contains(needle) == true
         val stateMatch = when (filter) {
             ContainerFilter.ALL, ContainerFilter.STACKS_ONLY -> true

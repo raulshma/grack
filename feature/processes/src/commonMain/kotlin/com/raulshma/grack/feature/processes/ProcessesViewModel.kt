@@ -343,7 +343,7 @@ class ProcessesViewModel private constructor(
                 journalLogs = if (shouldReuseJournalLogs(state.journalTarget, target, state.journalLogs)) {
                     state.journalLogs
                 } else {
-                    "Loading journalctl for ${unit.name}..."
+                    "${JOURNAL_LOADING_PREFIX}${unit.name}..."
                 },
                 isJournalLoading = true,
                 journalFeedback = null,
@@ -365,7 +365,7 @@ class ProcessesViewModel private constructor(
                 _uiState.update { state ->
                     if (state.journalTarget != target) state else state.copy(
                         journalLogs = state.journalLogs.takeUnless {
-                            it.isBlank() || it.startsWith("Loading journalctl for ")
+                            it.isBlank() || isJournalLoadingPlaceholder(it)
                         } ?: "(journal unavailable)",
                         journalFeedback = error.toOperationFeedback(
                             "load the journal for ${unit.name}",

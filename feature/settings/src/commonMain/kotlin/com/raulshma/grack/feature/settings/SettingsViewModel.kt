@@ -74,6 +74,10 @@ data class SettingsUiState(
     val runbookExecution: RunbookExecutionState = RunbookExecutionState(),
 )
 
+/** Display/persist clamp for the scrollback preference; termlib caps at 1000 lines. */
+internal fun clampedScrollback(lines: Int): Int =
+    lines.coerceIn(SettingsViewModel.MIN_SCROLLBACK_LINES, SettingsViewModel.MAX_SCROLLBACK_LINES)
+
 /** Shared by the editor and ViewModel; invalid text never falls back to a default threshold. */
 internal fun alertThresholdError(metric: AlertMetric, thresholdRaw: String): String? {
     val threshold = thresholdRaw.trim().toFloatOrNull()
@@ -84,9 +88,13 @@ internal fun alertThresholdError(metric: AlertMetric, thresholdRaw: String): Str
             if (threshold in 0f..100f) null else "Percentage thresholds must be between 0% and 100%."
         AlertMetric.TEMP_C ->
             if (threshold in -100f..200f) null else "Temperature thresholds must be between -100°C and 200°C."
-        AlertMetric.SERVER_OFFLINE ->
-            if (threshold in 1f..100f) null
-            else "Offline thresholds must be a positive count no greater than 100."
+        AlertMetric.SERVER_OFFLINE -> when {
+            // The engine compares an integer failed-poll count; a fractional threshold would
+            // be accepted here but never fire at the value the operator typed.
+            threshold % 1f != 0f -> "Offline thresholds must be a whole number of polls."
+            threshold in 1f..100f -> null
+            else -> "Offline thresholds must be a positive count no greater than 100."
+        }
     }
 }
 

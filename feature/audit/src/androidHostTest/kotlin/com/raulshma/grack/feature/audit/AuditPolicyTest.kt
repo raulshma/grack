@@ -26,6 +26,38 @@ class AuditPolicyTest {
     }
 
     @Test
+    fun dateCutoffIsPinnedAndInclusiveSoViewAndExportCannotDisagree() {
+        val boundary = AuditEntry(
+            id = "boundary",
+            timestampEpochMs = 10_000L,
+            serverId = "srv-1",
+            serverNameSnapshot = "node",
+            category = com.raulshma.grack.core.model.AuditCategory.SYSTEM,
+            actionTitle = "on the cutoff",
+            commandSanitized = "true",
+            triggerSource = TriggerSource.UI,
+            outcome = AuditOutcome.SUCCESS,
+        )
+        val older = boundary.copy(id = "older", timestampEpochMs = 9_999L)
+        val entries = listOf(older, boundary)
+
+        // Last hour means "now - 1h"; at a pinned now the exact cutoff row is still visible.
+        val now = 10_000L + (60L * 60 * 1000)
+        assertEquals(
+            listOf("boundary"),
+            filterAuditEntries(entries, AuditFilterChip.ALL, "", AuditDateRange.LAST_HOUR, nowEpochMs = now)
+                .map { it.id },
+        )
+        // A different pinned reading shifts the cutoff deterministically — the export uses
+        // the very same reading as the visible slice, so they cannot disagree at this edge.
+        assertEquals(
+            listOf("older", "boundary"),
+            filterAuditEntries(entries, AuditFilterChip.ALL, "", AuditDateRange.LAST_HOUR, nowEpochMs = now - 1L)
+                .map { it.id },
+        )
+    }
+
+    @Test
     fun theHeaderCountAlwaysStatesWhetherItIsAFilteredSlice() {
         assertEquals("0 entries", auditResultSummary(0, 0, filtersActive = false))
         assertEquals("1 entry", auditResultSummary(1, 1, filtersActive = false))

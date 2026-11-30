@@ -26,6 +26,19 @@ class RemoteExplorerPolicyTest {
         assertNull(normalizeRemotePath("srv/app"))
         assertNull(normalizeRemotePath("/srv/app\nchild"))
         assertNull(normalizeRemotePath("/srv/app\u0000"))
+        // Tabs, ESC and DEL must not survive into a remote path or an audit line.
+        assertNull(normalizeRemotePath("/srv/app\tchild"))
+        assertNull(normalizeRemotePath("/srv/app\u001b[31m"))
+        assertNull(normalizeRemotePath("/srv/app\u007f"))
+        assertEquals(RemoteFileSort.entries.toList(), visibleRemoteFileSortOptions())
+    }
+
+    @Test
+    fun entryNamesRejectEveryControlCharacter() {
+        assertEquals("A name cannot contain control characters", remoteEntryNameError("a\tb"))
+        assertEquals("A name cannot contain control characters", remoteEntryNameError("a\u001b[0m"))
+        assertEquals("A name cannot contain control characters", remoteEntryNameError("a\u007f"))
+        assertEquals(null, remoteEntryNameError("a normal name.txt"))
     }
 
     @Test

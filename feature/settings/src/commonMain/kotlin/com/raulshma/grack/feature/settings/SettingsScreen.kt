@@ -157,10 +157,6 @@ private enum class ThemeModeOption {
     DARK,
 }
 
-/** Display/persist clamp for the scrollback preference; termlib caps at 1000 lines. */
-private fun clampedScrollback(lines: Int): Int =
-    lines.coerceIn(SettingsViewModel.MIN_SCROLLBACK_LINES, SettingsViewModel.MAX_SCROLLBACK_LINES)
-
 /** "N matching nodes" for a runbook row; untagged runbooks target the whole cluster. */
 private fun runbookTargetLabel(targetTags: List<String>, servers: List<Server>): String {
     val count = snippetTargetServers(servers, targetTags).size

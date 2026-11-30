@@ -16,16 +16,40 @@ const val TUNNELS_ARE_DEFINITIONS_ONLY =
 fun formatSocketEndpoint(host: String, port: Int): String =
     if (':' in host && !host.startsWith('[')) "[$host]:$port" else "$host:$port"
 
-/** Turns transport/JSch bind failures into a recovery instruction instead of a raw exception. */
-fun tunnelFailureExplanation(error: Throwable, tunnel: PortForwardTunnel): String {
+enum class TunnelFailureKind { PORT_IN_USE, PERMISSION_DENIED, CONNECTION_REFUSED, TIMEOUT, UNKNOWN }
+
+/** Nested JSch causes carry the real reason; the cap keeps a cause cycle from hanging the UI. */
+internal const val TUNNEL_CAUSE_DEPTH = 8
+
+/** One shared traversal: nested JSch causes carry the actual reason, bounded at 8 levels. */
+private fun tunnelFailureDetail(error: Throwable): String {
     val messages = mutableListOf<String>()
     var current: Throwable? = error
-    repeat(8) {
+    repeat(TUNNEL_CAUSE_DEPTH) {
         val item = current ?: return@repeat
         messages += item.message.orEmpty()
-        current = item.cause
+        current = if (item.cause === item) null else item.cause
     }
-    val detail = messages.filter { it.isNotBlank() }.joinToString(": ").lowercase()
+    return messages.filter { it.isNotBlank() }.joinToString(": ").lowercase()
+}
+
+/** Pure classification shared by the explanation, feedback telemetry and tests. */
+fun tunnelFailureKind(error: Throwable): TunnelFailureKind {
+    val detail = tunnelFailureDetail(error)
+    return when {
+        "address already in use" in detail || "cannot bind" in detail || "bind failed" in detail ->
+            TunnelFailureKind.PORT_IN_USE
+        "permission denied" in detail || "access is denied" in detail || "eacces" in detail ->
+            TunnelFailureKind.PERMISSION_DENIED
+        "connection refused" in detail -> TunnelFailureKind.CONNECTION_REFUSED
+        "timeout" in detail || "timed out" in detail -> TunnelFailureKind.TIMEOUT
+        else -> TunnelFailureKind.UNKNOWN
+    }
+}
+
+/** Turns transport/JSch bind failures into a recovery instruction instead of a raw exception. */
+fun tunnelFailureExplanation(error: Throwable, tunnel: PortForwardTunnel): String {
+    val detail = tunnelFailureDetail(error)
     return when {
         "address already in use" in detail || "cannot bind" in detail || "bind failed" in detail ||
             "port ${tunnel.localPort} in use" in detail -> {

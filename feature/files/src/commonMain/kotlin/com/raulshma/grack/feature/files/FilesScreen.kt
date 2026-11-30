@@ -730,7 +730,7 @@ fun FilesScreen(
                                         expanded = sortExpanded,
                                         onDismissRequest = { sortExpanded = false },
                                     ) {
-                                        RemoteFileSort.entries.forEach { option ->
+                                        visibleRemoteFileSortOptions().forEach { option ->
                                             DropdownMenuItem(
                                                 text = { Text("Sort: ${option.label}") },
                                                 onClick = {

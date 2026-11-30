@@ -8,6 +8,9 @@ enum class RemoteFileSort(val label: String) {
     MODIFIED("Modified"),
 }
 
+/** Every implemented sort is reachable from the explorer's pill group. */
+fun visibleRemoteFileSortOptions(): List<RemoteFileSort> = RemoteFileSort.entries.toList()
+
 data class RemotePathBreadcrumb(val label: String, val path: String)
 
 /** The compact header shows only the directory the user is in; `/` renders as the root glyph. */
@@ -17,7 +20,9 @@ fun compactRemotePathLabel(path: String): String =
 /** Normalizes an absolute POSIX path without allowing `..` to escape the remote root. */
 fun normalizeRemotePath(raw: String): String? {
     val path = raw.trim()
-    if (path.isEmpty() || !path.startsWith('/') || path.any { it == '\u0000' || it == '\n' || it == '\r' }) return null
+    // Match safeTransferFileName: tabs, ESC and DEL are just as able to corrupt a remote
+    // path or an audit line as NUL and newlines are.
+    if (path.isEmpty() || !path.startsWith('/') || path.any { it.isISOControl() }) return null
     val segments = mutableListOf<String>()
     path.split('/').forEach { segment ->
         when (segment) {
@@ -44,7 +49,7 @@ fun remoteEntryNameError(name: String): String? = when {
     name.isBlank() -> "Enter a name"
     name == "." || name == ".." -> "\"$name\" is not a usable name"
     name.contains('/') -> "A name cannot contain \"/\""
-    name.any { it == '\u0000' || it == '\n' || it == '\r' } -> "A name cannot contain line breaks"
+    name.any { it.isISOControl() } -> "A name cannot contain control characters"
     else -> null
 }
 

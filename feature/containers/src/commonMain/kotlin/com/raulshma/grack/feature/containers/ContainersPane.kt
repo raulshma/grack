@@ -200,7 +200,7 @@ fun ContainersPane(
                         expanded = sortExpanded,
                         onDismissRequest = { sortExpanded = false },
                     ) {
-                        ContainerSortOption.entries.forEach { option ->
+                        visibleContainerSortOptions().forEach { option ->
                             DropdownMenuItem(
                                 text = { Text("Sort: ${option.label}") },
                                 onClick = {
