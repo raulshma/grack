@@ -106,6 +106,7 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -127,6 +128,7 @@ import com.patrykandpatrick.vico.compose.cartesian.layer.rememberLineCartesianLa
 import com.patrykandpatrick.vico.compose.cartesian.rememberCartesianChart
 import com.patrykandpatrick.vico.compose.common.Fill
 import com.patrykandpatrick.vico.compose.common.component.rememberLineComponent
+import com.patrykandpatrick.vico.compose.common.component.rememberTextComponent
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -1071,6 +1073,8 @@ fun VicoSparkline(
 fun VicoTelemetryChart(
     seriesList: List<Pair<List<Float>, Color>>,
     modifier: Modifier = Modifier,
+    /** Optional style for the axis numerals (e.g. [GlassrackDesignTokens.monoNumericStyle]). */
+    axisLabelStyle: TextStyle? = null,
 ) {
     val producer = remember { CartesianChartModelProducer() }
     val normalized = seriesList.map { (vals, color) ->
@@ -1096,8 +1100,16 @@ fun VicoTelemetryChart(
             rememberLineCartesianLayer(
                 lineProvider = LineCartesianLayer.LineProvider.series(lines),
             ),
-            startAxis = VerticalAxis.rememberStart(),
-            bottomAxis = HorizontalAxis.rememberBottom(),
+            startAxis = if (axisLabelStyle != null) {
+                VerticalAxis.rememberStart(label = rememberTextComponent(axisLabelStyle))
+            } else {
+                VerticalAxis.rememberStart()
+            },
+            bottomAxis = if (axisLabelStyle != null) {
+                HorizontalAxis.rememberBottom(label = rememberTextComponent(axisLabelStyle))
+            } else {
+                HorizontalAxis.rememberBottom()
+            },
         ),
         modelProducer = producer,
         modifier = modifier,

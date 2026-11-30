@@ -117,6 +117,8 @@ import com.raulshma.grack.core.model.DensityMode
 import com.raulshma.grack.core.model.Formatters
 import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.model.Snippet
+import com.raulshma.grack.core.model.TERMINAL_FONT_MAX_SP
+import com.raulshma.grack.core.model.TERMINAL_FONT_MIN_SP
 import com.raulshma.grack.core.model.SshKeyAlgorithm
 import com.raulshma.grack.core.model.SshKeyRecord
 import com.raulshma.grack.core.model.StorageUnit
@@ -992,7 +994,7 @@ fun SettingsScreen(
                                         it.copy(terminalAppearance = it.terminalAppearance.copy(fontSizeSp = sz))
                                     }
                                 },
-                                valueRange = 10f..20f,
+                                valueRange = TERMINAL_FONT_MIN_SP..TERMINAL_FONT_MAX_SP,
                             )
                         }
                     }

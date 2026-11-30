@@ -179,7 +179,9 @@ actual fun TerminalSurface(
         modifier = modifier.fillMaxSize(),
         typeface = Typeface.MONOSPACE,
         initialFontSize = appearance.fontSizeSp.sp,
-        minFontSize = 9.sp,
+        // Match the persisted font bounds (TERMINAL_FONT_MIN_SP/MAX_SP): the emulator view
+        // applies initialFontSize from the recomposed appearance, including pinch updates.
+        minFontSize = 8.sp,
         maxFontSize = 24.sp,
         backgroundColor = Color(appearance.themePreset.backgroundArgb),
         foregroundColor = Color(appearance.themePreset.foregroundArgb),

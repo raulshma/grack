@@ -62,6 +62,15 @@ enum class TerminalCursorShape(val oscShapeCode: Int) {
     UNDERLINE(2),
 }
 
+/**
+ * Persisted bounds for the terminal font size in sp, shared by every writer of
+ * `terminalAppearance.fontSizeSp`: the Settings slider, pinch-to-zoom in the terminal
+ * screen, and the backup-import validation ([com.raulshma.grack.core.database.GlassrackRepository]),
+ * so no writer can persist a value another part of the app would reject or render.
+ */
+const val TERMINAL_FONT_MIN_SP: Float = 8f
+const val TERMINAL_FONT_MAX_SP: Float = 24f
+
 @Immutable
 @Serializable
 data class TerminalAppearance(

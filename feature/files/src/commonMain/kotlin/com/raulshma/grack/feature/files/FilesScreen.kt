@@ -18,8 +18,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
+import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DriveFileMove
+import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Folder
@@ -40,7 +44,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -57,6 +63,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.raulshma.grack.core.designsystem.ActionSafetyDialog
 import com.raulshma.grack.core.designsystem.ExpressiveCard
 import com.raulshma.grack.core.designsystem.ExpressiveGroupedCard
 import com.raulshma.grack.core.designsystem.ExpressiveGroupedItem
@@ -74,6 +81,8 @@ import io.github.vinceglb.filekit.dialogs.FileKitType
 import io.github.vinceglb.filekit.dialogs.compose.rememberFilePickerLauncher
 import io.github.vinceglb.filekit.dialogs.compose.rememberFileSaverLauncher
 import org.koin.compose.koinInject
+
+internal const val FilesPullToRefreshTag = "files-pull-to-refresh"
 
 /**
  * Standalone Files destination: pick a node, browse its remote directories, edit text files
@@ -98,6 +107,12 @@ fun FilesScreen(
 
     // App lock/background must not leave remote file plaintext in memory.
     ObserveAppBackground(onBackground = viewModel::clearSensitiveEditorDrafts)
+
+    // Leaving the screen never leaves a staged confirmation silently pending; the gate
+    // records the refusal (BLOCKED ledger entry) exactly as the Containers pane does.
+    DisposableEffect(viewModel) {
+        onDispose { viewModel.cancelPendingActions() }
+    }
 
     LaunchedEffect(requestedId) {
         if (requestedId != null && requestedId != uiState.selectedServerId) {
@@ -126,6 +141,13 @@ fun FilesScreen(
     var copyTargetError by remember(server?.id) { mutableStateOf(false) }
     var copyOverwriteConfirmed by remember(server?.id) { mutableStateOf(false) }
     var copyLargeConfirmed by remember(server?.id) { mutableStateOf(false) }
+    var showNewFolderDialog by remember(server?.id) { mutableStateOf(false) }
+    var newFolderName by remember(server?.id) { mutableStateOf("") }
+    var renameTargetPath by remember(server?.id) { mutableStateOf<String?>(null) }
+    var renameName by remember(server?.id) { mutableStateOf("") }
+    var moveDialogOpen by remember(server?.id) { mutableStateOf(false) }
+    var moveTargetDir by remember(server?.id) { mutableStateOf("/") }
+    var moveTargetError by remember(server?.id) { mutableStateOf(false) }
     val shownFiles = remember(netFiles.files, fileSearch, fileSort) {
         filterAndSortRemoteFiles(netFiles.files, fileSearch, fileSort)
     }
@@ -139,6 +161,10 @@ fun FilesScreen(
         copyDialogOpen = false
         copyOverwriteConfirmed = false
         copyLargeConfirmed = false
+        showNewFolderDialog = false
+        renameTargetPath = null
+        moveDialogOpen = false
+        moveTargetError = false
     }
 
     val saverLauncher = rememberFileSaverLauncher(
@@ -231,385 +257,493 @@ fun FilesScreen(
                 shape = RoundedCornerShape(18.dp),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "${selectedPaths.size} selected",
-                        style = MaterialTheme.typography.labelMedium,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = { selectedPaths = emptySet() }) { Text("Clear") }
-                    FilledTonalButton(
-                        enabled = !prefs.safeReadOnlyMode,
-                        onClick = {
-                            copyOverwriteConfirmed = false
-                            copyLargeConfirmed = false
-                            copyDialogOpen = true
-                        },
-                    ) { Text("Copy to node…") }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "${selectedPaths.size} selected",
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { selectedPaths = emptySet() }) { Text("Clear") }
+                        FilledTonalButton(
+                            enabled = !prefs.safeReadOnlyMode,
+                            onClick = {
+                                copyOverwriteConfirmed = false
+                                copyLargeConfirmed = false
+                                copyDialogOpen = true
+                            },
+                        ) { Text("Copy to node…") }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        // Rename is a single-target verb; the per-row pill covers it too.
+                        TextButton(
+                            enabled = !prefs.safeReadOnlyMode && selectedPaths.size == 1,
+                            onClick = {
+                                val only = selectedPaths.single()
+                                renameTargetPath = only
+                                renameName = only.substringAfterLast('/')
+                            },
+                        ) {
+                            Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Rename")
+                        }
+                        TextButton(
+                            enabled = !prefs.safeReadOnlyMode,
+                            onClick = {
+                                // Prefill with the parent directory: the one move that needs
+                                // no typing most often, and never a same-directory no-op.
+                                moveTargetDir = parentRemotePath(netFiles.currentPath)
+                                moveTargetError = false
+                                moveDialogOpen = true
+                            },
+                        ) {
+                            Icon(Icons.Rounded.DriveFileMove, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Move…")
+                        }
+                        TextButton(
+                            enabled = !prefs.safeReadOnlyMode,
+                            onClick = {
+                                viewModel.requestDelete(server, selectedPaths.toList())
+                                selectedPaths = emptySet()
+                            },
+                        ) {
+                            Icon(
+                                Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Delete", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
                 }
             }
         }
 
-        LazyColumn(
-            modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+        // Pull-to-refresh re-lists the current directory — the same call as the Refresh
+        // button above; the spinner rides the existing filesLoad busy state, so it ends
+        // exactly when the listing completes or fails.
+        PullToRefreshBox(
+            isRefreshing = netFiles.filesLoad.isLoading,
+            onRefresh = { viewModel.loadFiles(server, netFiles.currentPath) },
+            modifier = Modifier
+                .weight(1f)
+                .testTag(FilesPullToRefreshTag),
         ) {
-            netFiles.statusMessage?.let { msg ->
-                item {
-                    ExpressiveCard(
-                        tonalContainerColor = MaterialTheme.colorScheme.secondaryContainer,
-                        shape = RoundedCornerShape(18.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                netFiles.statusMessage?.let { msg ->
+                    item {
+                        ExpressiveCard(
+                            tonalContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = RoundedCornerShape(18.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                         ) {
-                            Text(
-                                text = msg,
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(onClick = { viewModel.clearMessage(server.id) }) {
-                                Text("OK")
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (netFiles.activeTransfers.isNotEmpty()) {
-                item(key = "active-file-transfers") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ExpressiveSectionHeader(
-                            title = "File Transfers",
-                            count = netFiles.activeTransfers.size,
-                        )
-                        ExpressiveGroupedCard {
-                            netFiles.activeTransfers.forEachIndexed { index, transfer ->
-                                ActiveTransferRow(
-                                    transfer = transfer,
-                                    storageUnit = prefs.storageUnit,
-                                    count = netFiles.activeTransfers.size,
-                                    index = index,
-                                    onCancel = { viewModel.cancelFileTransfer(server.id, transfer.id) },
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Remote File Explorer
-            item(key = "remote-file-explorer") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ExpressiveSectionHeader(
-                        title = "Remote File Explorer",
-                        count = netFiles.files.size,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(
-                            enabled = netFiles.currentPath != "/" && !netFiles.filesLoad.isLoading,
-                            onClick = { viewModel.loadFiles(server, parentRemotePath(netFiles.currentPath)) },
-                        ) { Text("Parent Dir") }
-                        TextButton(
-                            enabled = !netFiles.filesLoad.isLoading,
-                            onClick = { viewModel.loadFiles(server, netFiles.currentPath) },
-                        ) { Text("Refresh") }
-                    }
-
-                    ExpressiveCard(
-                        tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        shape = RoundedCornerShape(18.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = "Path",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                remotePathBreadcrumbs(netFiles.currentPath).forEach { crumb ->
-                                    TextButton(
-                                        enabled = crumb.path != netFiles.currentPath && !netFiles.filesLoad.isLoading,
-                                        onClick = { viewModel.loadFiles(server, crumb.path) },
-                                    ) { Text(crumb.label) }
+                                Text(
+                                    text = msg,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = { viewModel.clearMessage(server.id) }) {
+                                    Text("OK")
                                 }
                             }
                         }
                     }
+                }
 
-                    val enteredPath = normalizeRemotePath(pathInput)
-                    OutlinedTextField(
-                        value = pathInput,
-                        onValueChange = {
-                            pathInput = it
-                            pathError = false
-                        },
-                        label = { Text("Absolute Remote Path") },
-                        placeholder = { Text("/var/lib/docker") },
-                        singleLine = true,
-                        isError = pathError,
-                        supportingText = if (pathError) {
-                            { Text("Enter an absolute path beginning with /") }
-                        } else null,
-                        modifier = Modifier.fillMaxWidth().testTag("remote-path-input"),
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                    ) {
-                        FilledTonalButton(
-                            enabled = enteredPath != null && !netFiles.filesLoad.isLoading,
-                            onClick = {
-                                if (enteredPath == null) pathError = true else viewModel.loadFiles(server, enteredPath)
-                            },
-                            shape = RoundedCornerShape(999.dp),
-                        ) { Text("Go") }
-                        FilledTonalButton(
-                            enabled = !prefs.safeReadOnlyMode,
-                            onClick = pickerLauncher::launch,
-                            shape = RoundedCornerShape(999.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                        ) {
-                            Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Upload File Here")
-                        }
-                    }
-                    if (prefs.safeReadOnlyMode) {
-                        Text(
-                            text = "Uploads, editor saves and node copies are blocked by Safe Read-Only Mode.",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-
-                    if (netFiles.openedFileLoading) {
-                        LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        Text(
-                            text = "Opening remote file…",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-
-                    if (netFiles.filesLoad.isLoading) {
-                        LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        Text(
-                            text = if (netFiles.filesLoad.hasLoaded) "Refreshing ${netFiles.currentPath}…" else "Loading ${netFiles.currentPath}…",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    netFiles.filesLoad.error?.let { error ->
-                        val permissionDenied = isRemoteFilePermissionError(error)
-                        ExpressiveCard(
-                            tonalContainerColor = if (permissionDenied) {
-                                MaterialTheme.colorScheme.errorContainer
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainerLow
-                            },
-                        ) {
-                            Text(
-                                text = if (permissionDenied) {
-                                    "Permission denied while listing ${netFiles.currentPath}. Check ${server.username}'s " +
-                                        "access or sudo credentials in Edit Node; directory reads are not silently elevated."
-                                } else {
-                                    "Could not list ${netFiles.currentPath}: $error"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (permissionDenied) {
-                                    MaterialTheme.colorScheme.onErrorContainer
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
+                if (netFiles.activeTransfers.isNotEmpty()) {
+                    item(key = "active-file-transfers") {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ExpressiveSectionHeader(
+                                title = "File Transfers",
+                                count = netFiles.activeTransfers.size,
                             )
-                            Spacer(Modifier.height(8.dp))
-                            TextButton(onClick = { viewModel.loadFiles(server, netFiles.currentPath) }) {
-                                Text("Retry files")
+                            ExpressiveGroupedCard {
+                                netFiles.activeTransfers.forEachIndexed { index, transfer ->
+                                    ActiveTransferRow(
+                                        transfer = transfer,
+                                        storageUnit = prefs.storageUnit,
+                                        count = netFiles.activeTransfers.size,
+                                        index = index,
+                                        onCancel = { viewModel.cancelFileTransfer(server.id, transfer.id) },
+                                    )
+                                }
                             }
                         }
                     }
+                }
 
-                    if (!netFiles.filesLoad.isLoading && netFiles.filesLoad.error == null && netFiles.files.isNotEmpty()) {
+                // Remote File Explorer
+                item(key = "remote-file-explorer") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ExpressiveSectionHeader(
+                            title = "Remote File Explorer",
+                            count = netFiles.files.size,
+                        )
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            ExpressiveSearchField(
-                                query = fileSearch,
-                                onQueryChange = { fileSearch = it },
-                                placeholder = "Search this folder",
-                                modifier = Modifier.weight(1f),
-                            )
-                            Box {
-                                FilledTonalButton(
-                                    onClick = { sortExpanded = true },
-                                    shape = RoundedCornerShape(999.dp),
-                                ) { Text(fileSort.label) }
-                                DropdownMenu(
-                                    expanded = sortExpanded,
-                                    onDismissRequest = { sortExpanded = false },
+                            TextButton(
+                                enabled = netFiles.currentPath != "/" && !netFiles.filesLoad.isLoading,
+                                onClick = { viewModel.loadFiles(server, parentRemotePath(netFiles.currentPath)) },
+                            ) { Text("Parent Dir") }
+                            TextButton(
+                                enabled = !netFiles.filesLoad.isLoading,
+                                onClick = { viewModel.loadFiles(server, netFiles.currentPath) },
+                            ) { Text("Refresh") }
+                            FilledTonalButton(
+                                enabled = !prefs.safeReadOnlyMode && !netFiles.filesLoad.isLoading,
+                                onClick = {
+                                    newFolderName = ""
+                                    showNewFolderDialog = true
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            ) {
+                                Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("New Folder")
+                            }
+                        }
+
+                        ExpressiveCard(
+                            tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = RoundedCornerShape(18.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = "Path",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
-                                    RemoteFileSort.entries.forEach { option ->
-                                        DropdownMenuItem(
-                                            text = { Text("Sort: ${option.label}") },
-                                            onClick = {
-                                                fileSort = option
-                                                sortExpanded = false
-                                            },
-                                        )
+                                    remotePathBreadcrumbs(netFiles.currentPath).forEach { crumb ->
+                                        TextButton(
+                                            enabled = crumb.path != netFiles.currentPath && !netFiles.filesLoad.isLoading,
+                                            onClick = { viewModel.loadFiles(server, crumb.path) },
+                                        ) { Text(crumb.label) }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    when {
-                        !netFiles.filesLoad.hasLoaded && !netFiles.filesLoad.isLoading && netFiles.filesLoad.error == null -> {
-                            ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-                                Text(
-                                    text = "Choose a remote directory to browse.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                        val enteredPath = normalizeRemotePath(pathInput)
+                        OutlinedTextField(
+                            value = pathInput,
+                            onValueChange = {
+                                pathInput = it
+                                pathError = false
+                            },
+                            label = { Text("Absolute Remote Path") },
+                            placeholder = { Text("/var/lib/docker") },
+                            singleLine = true,
+                            isError = pathError,
+                            supportingText = if (pathError) {
+                                { Text("Enter an absolute path beginning with /") }
+                            } else null,
+                            modifier = Modifier.fillMaxWidth().testTag("remote-path-input"),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        ) {
+                            FilledTonalButton(
+                                enabled = enteredPath != null && !netFiles.filesLoad.isLoading,
+                                onClick = {
+                                    if (enteredPath == null) pathError = true else viewModel.loadFiles(server, enteredPath)
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                            ) { Text("Go") }
+                            FilledTonalButton(
+                                enabled = !prefs.safeReadOnlyMode,
+                                onClick = pickerLauncher::launch,
+                                shape = RoundedCornerShape(999.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            ) {
+                                Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Upload File Here")
                             }
                         }
-                        netFiles.filesLoad.hasLoaded && !netFiles.filesLoad.isLoading &&
-                            netFiles.filesLoad.error == null && netFiles.files.isEmpty() -> {
-                            ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-                                Text(
-                                    text = "This folder is empty.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                        if (prefs.safeReadOnlyMode) {
+                            Text(
+                                text = "Uploads, editor saves, folder management and node copies are blocked by Safe Read-Only Mode.",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.error,
+                            )
                         }
-                        netFiles.files.isNotEmpty() && shownFiles.isEmpty() -> {
-                            ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-                                Text(
-                                    text = "No files match your search.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                TextButton(onClick = { fileSearch = "" }) { Text("Clear search") }
-                            }
+
+                        if (netFiles.openedFileLoading) {
+                            LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            Text(
+                                text = "Opening remote file…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
-                        shownFiles.isNotEmpty() -> ExpressiveGroupedCard {
-                            shownFiles.forEachIndexed { index, entry ->
-                                ExpressiveGroupedItem(
-                                    index = index,
-                                    count = shownFiles.size,
-                                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                                    onClick = {
-                                        if (entry.isDirectory) {
-                                            viewModel.loadFiles(server, entry.fullPath)
-                                        } else {
-                                            viewModel.openRemoteFile(server, entry.fullPath)
-                                        }
+
+                        if (netFiles.filesLoad.isLoading) {
+                            LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            Text(
+                                text = if (netFiles.filesLoad.hasLoaded) "Refreshing ${netFiles.currentPath}…" else "Loading ${netFiles.currentPath}…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        netFiles.filesLoad.error?.let { error ->
+                            val permissionDenied = isRemoteFilePermissionError(error)
+                            ExpressiveCard(
+                                tonalContainerColor = if (permissionDenied) {
+                                    MaterialTheme.colorScheme.errorContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerLow
+                                },
+                            ) {
+                                Text(
+                                    text = if (permissionDenied) {
+                                        "Permission denied while listing ${netFiles.currentPath}. Check ${server.username}'s " +
+                                            "access or sudo credentials in Edit Node; directory reads are not silently elevated."
+                                    } else {
+                                        "Could not list ${netFiles.currentPath}: $error"
                                     },
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (permissionDenied) {
+                                        MaterialTheme.colorScheme.onErrorContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                TextButton(onClick = { viewModel.loadFiles(server, netFiles.currentPath) }) {
+                                    Text("Retry files")
+                                }
+                            }
+                        }
+
+                        if (!netFiles.filesLoad.isLoading && netFiles.filesLoad.error == null && netFiles.files.isNotEmpty()) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                ExpressiveSearchField(
+                                    query = fileSearch,
+                                    onQueryChange = { fileSearch = it },
+                                    placeholder = "Search this folder",
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Box {
+                                    FilledTonalButton(
+                                        onClick = { sortExpanded = true },
+                                        shape = RoundedCornerShape(999.dp),
+                                    ) { Text(fileSort.label) }
+                                    DropdownMenu(
+                                        expanded = sortExpanded,
+                                        onDismissRequest = { sortExpanded = false },
                                     ) {
-                                        ExpressiveIconTile(
-                                            icon = if (entry.isDirectory) Icons.Rounded.Folder else Icons.AutoMirrored.Rounded.InsertDriveFile,
-                                            containerColor = if (entry.isDirectory) {
-                                                MaterialTheme.colorScheme.primaryContainer
-                                            } else {
-                                                MaterialTheme.colorScheme.surfaceContainerHigh
-                                            },
-                                            contentColor = if (entry.isDirectory) {
-                                                MaterialTheme.colorScheme.onPrimaryContainer
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurfaceVariant
-                                            },
-                                            size = 38.dp,
-                                            iconSize = 19.dp,
-                                        )
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = entry.name,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            Text(
-                                                text = "${entry.permissions} · ${Formatters.formatBytes(entry.sizeBytes, prefs.storageUnit)}",
-                                                style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        RemoteFileSort.entries.forEach { option ->
+                                            DropdownMenuItem(
+                                                text = { Text("Sort: ${option.label}") },
+                                                onClick = {
+                                                    fileSort = option
+                                                    sortExpanded = false
+                                                },
                                             )
                                         }
-                                        if (entry.isDirectory) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.ChevronRight,
-                                                contentDescription = "Open directory",
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    }
+                                }
+                            }
+                        }
+
+                        when {
+                            !netFiles.filesLoad.hasLoaded && !netFiles.filesLoad.isLoading && netFiles.filesLoad.error == null -> {
+                                ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+                                    Text(
+                                        text = "Choose a remote directory to browse.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            netFiles.filesLoad.hasLoaded && !netFiles.filesLoad.isLoading &&
+                                netFiles.filesLoad.error == null && netFiles.files.isEmpty() -> {
+                                ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+                                    Text(
+                                        text = "This folder is empty.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    if (!prefs.safeReadOnlyMode) {
+                                        Spacer(Modifier.height(4.dp))
+                                        TextButton(onClick = {
+                                            newFolderName = ""
+                                            showNewFolderDialog = true
+                                        }) { Text("New folder") }
+                                    }
+                                }
+                            }
+                            netFiles.files.isNotEmpty() && shownFiles.isEmpty() -> {
+                                ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+                                    Text(
+                                        text = "No files match your search.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    TextButton(onClick = { fileSearch = "" }) { Text("Clear search") }
+                                }
+                            }
+                            shownFiles.isNotEmpty() -> ExpressiveGroupedCard {
+                                shownFiles.forEachIndexed { index, entry ->
+                                    ExpressiveGroupedItem(
+                                        index = index,
+                                        count = shownFiles.size,
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        onClick = {
+                                            if (entry.isDirectory) {
+                                                viewModel.loadFiles(server, entry.fullPath)
+                                            } else {
+                                                viewModel.openRemoteFile(server, entry.fullPath)
+                                            }
+                                        },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            ExpressiveIconTile(
+                                                icon = if (entry.isDirectory) Icons.Rounded.Folder else Icons.AutoMirrored.Rounded.InsertDriveFile,
+                                                containerColor = if (entry.isDirectory) {
+                                                    MaterialTheme.colorScheme.primaryContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                                },
+                                                contentColor = if (entry.isDirectory) {
+                                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                                size = 38.dp,
+                                                iconSize = 19.dp,
                                             )
-                                        } else {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = entry.name,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Text(
+                                                    text = "${entry.permissions} · ${Formatters.formatBytes(entry.sizeBytes, prefs.storageUnit)}",
+                                                    style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
                                             Row(
+                                                modifier = Modifier.horizontalScroll(rememberScrollState()),
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                             ) {
-                                                TransferPill(
-                                                    label = "Download",
-                                                    icon = Icons.Rounded.FileDownload,
-                                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                    onClick = {
-                                                        pendingDownloadEntry = entry
-                                                        saverLauncher.launch(
-                                                            suggestedName = entry.name,
-                                                            extension = entry.name.substringAfterLast('.', "").ifEmpty { null },
-                                                        )
-                                                    },
-                                                )
-                                                TransferPill(
-                                                    label = "Edit",
-                                                    icon = null,
-                                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                                                    onClick = { viewModel.openRemoteFile(server, entry.fullPath) },
-                                                )
-                                                val isSelected = entry.fullPath in selectedPaths
+                                                if (!entry.isDirectory) {
+                                                    TransferPill(
+                                                        label = "Download",
+                                                        icon = Icons.Rounded.FileDownload,
+                                                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                        onClick = {
+                                                            pendingDownloadEntry = entry
+                                                            saverLauncher.launch(
+                                                                suggestedName = entry.name,
+                                                                extension = entry.name.substringAfterLast('.', "").ifEmpty { null },
+                                                            )
+                                                        },
+                                                    )
+                                                    TransferPill(
+                                                        label = "Edit",
+                                                        icon = null,
+                                                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                        onClick = { viewModel.openRemoteFile(server, entry.fullPath) },
+                                                    )
+                                                    val isSelected = entry.fullPath in selectedPaths
+                                                    TransferPill(
+                                                        enabled = !prefs.safeReadOnlyMode,
+                                                        label = if (isSelected) "Selected" else "Copy",
+                                                        icon = null,
+                                                        containerColor = if (isSelected) {
+                                                            MaterialTheme.colorScheme.tertiaryContainer
+                                                        } else {
+                                                            MaterialTheme.colorScheme.surfaceContainerHigh
+                                                        },
+                                                        contentColor = if (isSelected) {
+                                                            MaterialTheme.colorScheme.onTertiaryContainer
+                                                        } else {
+                                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                                        },
+                                                        onClick = {
+                                                            selectedPaths = if (isSelected) {
+                                                                selectedPaths - entry.fullPath
+                                                            } else {
+                                                                selectedPaths + entry.fullPath
+                                                            }
+                                                        },
+                                                    )
+                                                }
                                                 TransferPill(
                                                     enabled = !prefs.safeReadOnlyMode,
-                                                    label = if (isSelected) "Selected" else "Copy",
+                                                    label = "Rename",
                                                     icon = null,
-                                                    containerColor = if (isSelected) {
-                                                        MaterialTheme.colorScheme.tertiaryContainer
-                                                    } else {
-                                                        MaterialTheme.colorScheme.surfaceContainerHigh
-                                                    },
-                                                    contentColor = if (isSelected) {
-                                                        MaterialTheme.colorScheme.onTertiaryContainer
-                                                    } else {
-                                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                                    },
+                                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     onClick = {
-                                                        selectedPaths = if (isSelected) {
-                                                            selectedPaths - entry.fullPath
-                                                        } else {
-                                                            selectedPaths + entry.fullPath
-                                                        }
+                                                        renameTargetPath = entry.fullPath
+                                                        renameName = entry.name
                                                     },
                                                 )
+                                                TransferPill(
+                                                    enabled = !prefs.safeReadOnlyMode,
+                                                    label = "Delete",
+                                                    icon = null,
+                                                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                                                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                                    onClick = { viewModel.requestDelete(server, listOf(entry.fullPath)) },
+                                                )
+                                                if (entry.isDirectory) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.ChevronRight,
+                                                        contentDescription = "Open directory",
+                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -862,6 +996,171 @@ fun FilesScreen(
                         copyDialogOpen = false
                     }) { Text("Cancel") }
                 },
+            )
+        }
+
+        if (showNewFolderDialog) {
+            val candidate = newFolderName.trim()
+            val nameError = remoteEntryNameError(candidate)
+            AlertDialog(
+                onDismissRequest = { showNewFolderDialog = false },
+                shape = RoundedCornerShape(28.dp),
+                title = { Text("New folder", style = MaterialTheme.typography.headlineSmall) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "Creates the folder in ${netFiles.currentPath} on ${server.name}. " +
+                                "Missing parents are created on the way.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        OutlinedTextField(
+                            value = newFolderName,
+                            onValueChange = { newFolderName = it },
+                            label = { Text("Folder name") },
+                            placeholder = { Text("backups") },
+                            singleLine = true,
+                            isError = nameError != null,
+                            supportingText = nameError?.let { error -> { Text(error) } },
+                            modifier = Modifier.fillMaxWidth().testTag("new-folder-name-input"),
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = nameError == null,
+                        shape = RoundedCornerShape(999.dp),
+                        onClick = {
+                            viewModel.createDirectory(server, candidate)
+                            newFolderName = ""
+                            showNewFolderDialog = false
+                        },
+                    ) { Text("Create") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showNewFolderDialog = false }) { Text("Cancel") }
+                },
+            )
+        }
+
+        renameTargetPath?.let { targetPath ->
+            val candidate = renameName.trim()
+            val nameError = remoteEntryNameError(candidate)
+            val currentName = targetPath.substringAfterLast('/')
+            AlertDialog(
+                onDismissRequest = { renameTargetPath = null },
+                shape = RoundedCornerShape(28.dp),
+                title = { Text("Rename", style = MaterialTheme.typography.headlineSmall) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "Renames '$targetPath' on ${server.name}. " +
+                                "If that name is taken, the previous target stays at <name>.bak.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        OutlinedTextField(
+                            value = renameName,
+                            onValueChange = { renameName = it },
+                            label = { Text("New name") },
+                            singleLine = true,
+                            isError = nameError != null,
+                            supportingText = nameError?.let { error -> { Text(error) } },
+                            modifier = Modifier.fillMaxWidth().testTag("rename-name-input"),
+                        )
+                        Text(
+                            text = "$targetPath → ${remotePathForUpload(parentRemotePath(targetPath), candidate)}",
+                            style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = nameError == null && candidate != currentName,
+                        shape = RoundedCornerShape(999.dp),
+                        onClick = {
+                            viewModel.requestRename(server, targetPath, candidate)
+                            renameTargetPath = null
+                        },
+                    ) { Text("Rename") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { renameTargetPath = null }) { Text("Cancel") }
+                },
+            )
+        }
+
+        if (moveDialogOpen) {
+            val resolvedDir = normalizeRemotePath(moveTargetDir)
+            AlertDialog(
+                onDismissRequest = { moveDialogOpen = false },
+                shape = RoundedCornerShape(28.dp),
+                title = { Text("Move", style = MaterialTheme.typography.headlineSmall) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("${selectedPaths.size} item(s) from ${server.name}")
+                        OutlinedTextField(
+                            value = moveTargetDir,
+                            onValueChange = {
+                                moveTargetDir = it
+                                moveTargetError = false
+                            },
+                            label = { Text("Destination directory") },
+                            placeholder = { Text("/srv/archive") },
+                            singleLine = true,
+                            isError = moveTargetError,
+                            supportingText = if (moveTargetError) {
+                                { Text("Enter an absolute path beginning with /") }
+                            } else null,
+                            modifier = Modifier.fillMaxWidth().testTag("move-dir-input"),
+                        )
+                        selectedPaths.forEach { path ->
+                            Text(
+                                text = "$path → ${remotePathForUpload(moveTargetDir, path.substringAfterLast('/'))}",
+                                style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            text = "An existing target is kept at <target>.bak. Moving a folder into itself is refused.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = selectedPaths.isNotEmpty(),
+                        shape = RoundedCornerShape(999.dp),
+                        onClick = {
+                            if (resolvedDir == null) {
+                                moveTargetError = true
+                            } else {
+                                viewModel.requestMove(server, selectedPaths.toList(), resolvedDir)
+                                selectedPaths = emptySet()
+                                moveDialogOpen = false
+                            }
+                        },
+                    ) { Text("Move") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { moveDialogOpen = false }) { Text("Cancel") }
+                },
+            )
+        }
+
+        // Destructive file management (delete / rename / move) crosses the gate: the
+        // Confirmation level preference renders this dialog, hold-to-confirm or biometrics.
+        netFiles.pendingConfirmation?.let { pending ->
+            ActionSafetyDialog(
+                title = pending.dialogTitle,
+                description = pending.dialogDescription,
+                confirmationLevel = prefs.destructiveConfirmation,
+                onConfirm = viewModel::confirmPendingAction,
+                onDismiss = viewModel::dismissPendingAction,
             )
         }
     }

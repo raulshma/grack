@@ -8,6 +8,8 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -135,13 +137,18 @@ class AuditScreenTest {
     @Test
     fun exportMenuLabelsEveryFormatAsTheFullLedger() {
         var selectedFormat: String? = null
+        var selectedScope: AuditExportScope? = null
         val expanded = mutableStateOf(true)
         composeTestRule.setContent {
             GlassrackTheme(UserPreferences()) {
                 AuditExportMenu(
                     expanded = expanded.value,
+                    currentViewEventCount = 2,
                     onExpandedChange = { expanded.value = it },
-                    onExportFormat = { selectedFormat = it },
+                    onExportFormat = { format, scope ->
+                        selectedFormat = format
+                        selectedScope = scope
+                    },
                 )
             }
         }
@@ -154,9 +161,80 @@ class AuditScreenTest {
         composeTestRule.onNodeWithText("Export full ledger as JSON").performClick()
 
         assertEquals("json", selectedFormat)
+        assertEquals(AuditExportScope.FULL_LEDGER, selectedScope)
         assertEquals("grack-audit-full-ledger", AuditExportContract.FILE_NAME)
         assertFalse(AuditExportContract.menuLabel("csv").contains("filtered", ignoreCase = true))
         assertTrue(AuditExportContract.successMessage("json").contains("full audit ledger"))
+    }
+
+    @Test
+    fun currentViewExportSectionStatesItsScopeAndDisablesWhenEmpty() {
+        var selectedScope: AuditExportScope? = null
+        val expanded = mutableStateOf(true)
+        val currentViewEventCount = mutableStateOf(3)
+        composeTestRule.setContent {
+            GlassrackTheme(UserPreferences()) {
+                AuditExportMenu(
+                    expanded = expanded.value,
+                    currentViewEventCount = currentViewEventCount.value,
+                    onExpandedChange = { expanded.value = it },
+                    onExportFormat = { _, scope -> selectedScope = scope },
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithText("CURRENT VIEW").assertIsDisplayed()
+        composeTestRule.onNodeWithText(
+            "Applies the active search, category, and date range. 3 events in scope.",
+        ).assertIsDisplayed()
+        composeTestRule.onNodeWithText("Export current view as CSV")
+            .assertIsDisplayed()
+            .performClick()
+        assertEquals(AuditExportScope.CURRENT_VIEW, selectedScope)
+        assertTrue(AuditExportContract.FILTERED_FILE_NAME.contains("-filtered"))
+        assertTrue(AuditExportContract.filteredSuccessMessage("md", 2).contains("2 filtered audit events"))
+
+        // An empty current view must not offer a misleading empty export.
+        expanded.value = true
+        currentViewEventCount.value = 0
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText(
+            "Applies the active search, category, and date range. " +
+                "Nothing to export: no events match.",
+        ).assertExists()
+        composeTestRule.onNodeWithText("Export current view as CSV").assertIsNotEnabled()
+        composeTestRule.onNodeWithText("Export full ledger as CSV").assertIsEnabled()
+    }
+
+    @Test
+    fun dateRangePillRowSelectsARangeAndTheTimelineHeaderNamesIt() {
+        val selected = mutableStateOf(AuditDateRange.ANY)
+        composeTestRule.setContent {
+            GlassrackTheme(UserPreferences()) {
+                AuditPillRow(
+                    options = AuditDateRange.entries,
+                    label = { it.label },
+                    selectedOption = selected.value,
+                    onSelect = { selected.value = it },
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        AuditDateRange.entries.forEach { range ->
+            composeTestRule.onNodeWithText(range.label).assertIsDisplayed()
+        }
+        composeTestRule.onNodeWithText("Any time").assertIsSelected()
+        composeTestRule.onNodeWithText("Last 24 hours").assertIsNotSelected()
+        composeTestRule.onNodeWithText("Last 24 hours").performClick()
+        composeTestRule.waitForIdle()
+
+        assertEquals(AuditDateRange.LAST_24_HOURS, selected.value)
+        composeTestRule.onNodeWithText("Last 24 hours").assertIsSelected()
+        composeTestRule.onNodeWithText("Any time").assertIsNotSelected()
+        assertEquals("Timeline", auditTimelineTitle(AuditDateRange.ANY))
+        assertEquals("Timeline · Last 24 hours", auditTimelineTitle(AuditDateRange.LAST_24_HOURS))
     }
 
     @Test

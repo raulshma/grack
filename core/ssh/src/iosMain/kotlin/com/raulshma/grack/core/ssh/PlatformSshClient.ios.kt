@@ -121,6 +121,20 @@ actual class PlatformSshClient actual constructor(
         timeoutMs: Long,
     ): Unit = unsupported("Remote delete")
 
+    override suspend fun deleteRemoteTree(
+        server: Server,
+        allServers: List<Server>,
+        remotePath: String,
+        timeoutMs: Long,
+    ): Unit = unsupported("Remote tree delete")
+
+    override suspend fun createRemoteDirectory(
+        server: Server,
+        allServers: List<Server>,
+        remotePath: String,
+        timeoutMs: Long,
+    ): Unit = unsupported("Remote directory creation")
+
     override suspend fun deployPublicKey(server: Server, allServers: List<Server>, publicKeyOpenSsh: String): SshExecResult =
         execute(server, allServers, "")
 

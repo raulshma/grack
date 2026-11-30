@@ -8,6 +8,7 @@ import com.raulshma.grack.core.database.createPreferencesDataStore
 import com.raulshma.grack.core.ssh.HomelabController
 import com.raulshma.grack.core.ssh.PlatformSshClient
 import com.raulshma.grack.core.ssh.SshSessionClient
+import com.raulshma.grack.core.security.BiometricGate
 import com.raulshma.grack.feature.audit.AuditViewModel
 import com.raulshma.grack.feature.containers.ContainersViewModel
 import com.raulshma.grack.feature.files.FilesViewModel
@@ -59,7 +60,7 @@ val glassrackCommonModule = module {
     // The Files owner is app-scoped: a node-to-node copy must survive navigation away from
     // Files. TransferStreams is Android-only, so getOrNull keeps this module KMP-clean and
     // transfers report as unsupported where the seam is absent.
-    single { FilesViewModel(get(), get(), get(), getOrNull()) }
+    single { FilesViewModel(get(), get(), get(), get<BiometricGate>(), getOrNull()) }
     // ContainerStateCache (file-backed) is Android-only; the widget-pending action cannot
     // resolve its target where missing.
     viewModel { ServersViewModel(get(), get(), get(), get(), containerStateCache = getOrNull()) }

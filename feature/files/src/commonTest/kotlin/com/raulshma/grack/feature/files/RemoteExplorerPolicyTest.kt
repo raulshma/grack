@@ -65,4 +65,17 @@ class RemoteExplorerPolicyTest {
         assertFalse(isRemoteFilePermissionError("No such file"))
         assertFalse(isRemoteFilePermissionError(null))
     }
+
+    @Test
+    fun entryNamesRejectSlashesDotEntriesAndBlanks() {
+        assertNull(remoteEntryNameError("backups"))
+        assertNull(remoteEntryNameError("my folder"))
+        // Blank, dot entries and path separators can never be a single usable segment.
+        assertTrue(remoteEntryNameError("") != null)
+        assertTrue(remoteEntryNameError("  ") != null)
+        assertTrue(remoteEntryNameError(".") != null)
+        assertTrue(remoteEntryNameError("..") != null)
+        assertTrue(remoteEntryNameError("a/b") != null)
+        assertTrue(remoteEntryNameError("line\nbreak") != null)
+    }
 }

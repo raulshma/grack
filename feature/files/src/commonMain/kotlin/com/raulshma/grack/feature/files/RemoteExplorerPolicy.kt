@@ -31,6 +31,19 @@ fun parentRemotePath(path: String): String {
     return normalized.substringBeforeLast('/').ifEmpty { "/" }
 }
 
+/**
+ * Validation for a new folder name or a rename target: one usable path segment — no `/`
+ * (that would escape into another directory), no `.` / `..` entries, no empty or
+ * control/newline names. Returns the user-facing reason, or null when the name is fine.
+ */
+fun remoteEntryNameError(name: String): String? = when {
+    name.isBlank() -> "Enter a name"
+    name == "." || name == ".." -> "\"$name\" is not a usable name"
+    name.contains('/') -> "A name cannot contain \"/\""
+    name.any { it == '\u0000' || it == '\n' || it == '\r' } -> "A name cannot contain line breaks"
+    else -> null
+}
+
 fun remotePathBreadcrumbs(path: String): List<RemotePathBreadcrumb> {
     val normalized = normalizeRemotePath(path) ?: "/"
     val result = mutableListOf(RemotePathBreadcrumb("/", "/"))

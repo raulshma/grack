@@ -99,6 +99,22 @@ interface MetricSampleDao {
     @Query("SELECT * FROM metric_samples WHERE serverId = :serverId ORDER BY timestampEpochMs DESC LIMIT :limit")
     suspend fun getRecentForServer(serverId: String, limit: Int = 60): List<MetricSampleEntity>
 
+    /**
+     * History window for the node detail charts: the newest [:limit] in-range samples for one
+     * Node, returned ascending so series can be plotted as-is. The inner DESC+LIMIT keeps the
+     * hard cap on the newest rows (never the oldest, which the chart would lose first) while
+     * the outer ORDER BY restores chronological order. Re-emits whenever `metric_samples`
+     * changes, so a live poll extends the chart.
+     */
+    @Query(
+        "SELECT * FROM (" +
+            "SELECT * FROM metric_samples " +
+            "WHERE serverId = :serverId AND timestampEpochMs >= :sinceEpochMs " +
+            "ORDER BY timestampEpochMs DESC LIMIT :limit" +
+            ") ORDER BY timestampEpochMs ASC",
+    )
+    fun observeHistoryForServer(serverId: String, sinceEpochMs: Long, limit: Int): Flow<List<MetricSampleEntity>>
+
     @Query("SELECT * FROM metric_samples ORDER BY timestampEpochMs DESC LIMIT 300")
     fun observeRecentSamples(): Flow<List<MetricSampleEntity>>
 

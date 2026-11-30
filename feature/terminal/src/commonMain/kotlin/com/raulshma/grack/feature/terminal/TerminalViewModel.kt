@@ -5,12 +5,15 @@ import androidx.lifecycle.viewModelScope
 import com.raulshma.grack.core.database.GlassrackRepository
 import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.model.Snippet
+import com.raulshma.grack.core.model.TerminalAppearance
 import com.raulshma.grack.core.model.UserPreferences
 import com.raulshma.grack.core.ssh.HomelabController
 import com.raulshma.grack.core.terminal.ExtraKeyCode
 import com.raulshma.grack.core.terminal.ManagedTerminalTab
 import com.raulshma.grack.core.terminal.TerminalConnectionState
 import com.raulshma.grack.core.terminal.TerminalSessionManager
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -37,6 +40,17 @@ data class TerminalUiState(
     /** Immutable preview captured before a snippet/broadcast execution is confirmed. */
     val pendingConfirmation: TerminalConfirmation? = null,
     val errorMessage: String? = null,
+    /**
+     * Font size the terminal surface renders right now: a pinch in flight/recently settled
+     * overrides the persisted value until the debounced preference write lands.
+     */
+    val terminalFontSizeSp: Float = 13f,
+    /** Active tab's session log capture switch (runtime-only; never persisted). */
+    val captureEnabled: Boolean = false,
+    /** A session log exists for the active tab, so "Export session log" is offered. */
+    val hasSessionLog: Boolean = false,
+    /** Capture/export feedback (export written, refused, or failed); dismissible card. */
+    val captureNotice: String? = null,
 )
 
 enum class TerminalConfirmationKind { SNIPPET, BROADCAST_INPUT, BROADCAST_KEY }
@@ -73,6 +87,15 @@ class TerminalViewModel(
     private val _pendingConfirmation = MutableStateFlow<TerminalConfirmation?>(null)
     private val _error = MutableStateFlow<String?>(null)
 
+    /** Live pinch font size; null renders the persisted [UserPreferences] value. */
+    private val _fontSizeOverrideSp = MutableStateFlow<Float?>(null)
+    private val _captureNotice = MutableStateFlow<String?>(null)
+    private var fontSizeWriteJob: Job? = null
+
+    /** Latest persisted font size, so a settled pinch can scale from the current value. */
+    @kotlin.concurrent.Volatile
+    private var persistedFontSizeSp: Float = TerminalAppearance().fontSizeSp
+
     init {
         // The manager surfaces shell-open failures; re-home them into the view's error card.
         viewModelScope.launch {
@@ -82,6 +105,9 @@ class TerminalViewModel(
                     sessionManager.clearError()
                 }
             }
+        }
+        viewModelScope.launch {
+            repository.preferences.collect { persistedFontSizeSp = it.terminalAppearance.fontSizeSp }
         }
     }
 
@@ -100,6 +126,8 @@ class TerminalViewModel(
         _pendingVars,
         _pendingConfirmation,
         _error,
+        _fontSizeOverrideSp,
+        _captureNotice,
     ) { arr ->
         @Suppress("UNCHECKED_CAST")
         val tabs = arr[0] as List<ManagedTerminalTab>
@@ -121,6 +149,9 @@ class TerminalViewModel(
         val pendingVars = arr[11] as Pair<Snippet, List<String>>?
         val pendingConfirmation = arr[12] as TerminalConfirmation?
         val err = arr[13] as String?
+        val fontSizeOverride = arr[14] as Float?
+        val captureNotice = arr[15] as String?
+        val activeTab = tabs.firstOrNull { it.tabId == activeId }
         TerminalUiState(
             tabs = tabs,
             activeTabId = activeId,
@@ -139,6 +170,10 @@ class TerminalViewModel(
             pendingSnippetVariables = pendingVars,
             pendingConfirmation = pendingConfirmation,
             errorMessage = err,
+            terminalFontSizeSp = fontSizeOverride ?: prefs.terminalAppearance.fontSizeSp,
+            captureEnabled = activeTab?.captureEnabled ?: false,
+            hasSessionLog = activeTab?.hasSessionLog ?: false,
+            captureNotice = captureNotice,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TerminalUiState())
 
@@ -232,6 +267,75 @@ class TerminalViewModel(
 
     fun resizeTerminal(cols: Int, rows: Int) {
         stateActiveTabId()?.let { sessionManager.resizePty(it, cols, rows) }
+    }
+
+    /**
+     * A pinch gesture settled on the terminal surface: [scale] is the gesture's accumulated
+     * zoom (1 == no change). The rendering updates immediately through the override while
+     * the final value is written to preferences after a quiet period, so Settings stays in
+     * sync without a DataStore write per gesture.
+     */
+    fun onTerminalPinchZoom(scale: Float) {
+        val current = _fontSizeOverrideSp.value ?: persistedFontSizeSp
+        val next = TerminalFontSizePolicy.fontSizeFromScale(current, scale)
+        if (next == current) return
+        _fontSizeOverrideSp.value = next
+        fontSizeWriteJob?.cancel()
+        fontSizeWriteJob = viewModelScope.launch {
+            delay(TerminalFontSizePolicy.PREFERENCES_WRITE_DEBOUNCE_MS)
+            val value = _fontSizeOverrideSp.value ?: return@launch
+            if (TerminalFontSizePolicy.shouldCommit(value, persistedFontSizeSp)) {
+                // Cache the committed value here, not just via the preferences flow:
+                // a back-to-back pinch must scale from the just-written base even if the
+                // DataStore emission is still in flight.
+                persistedFontSizeSp = value
+                repository.updatePreferences { prefs ->
+                    prefs.copy(terminalAppearance = prefs.terminalAppearance.copy(fontSizeSp = value))
+                }
+            }
+            // Either way the pinch is over: rendering falls back to the persisted value,
+            // which now matches it — except for sub-epsilon jitter, which snaps back
+            // rather than churning a DataStore write.
+            _fontSizeOverrideSp.value = null
+        }
+    }
+
+    /** Opt-in per-session log capture on the active tab; runtime-only, never persisted. */
+    fun setSessionLogCapture(enabled: Boolean) {
+        val tabId = stateActiveTabId() ?: return
+        sessionManager.setSessionCapture(tabId, enabled)
+        if (!enabled) return
+        // Fresh capture: the retained transcript of a previous capture is replaced.
+        _captureNotice.value = "Recording this session's output — export it from the terminal."
+    }
+
+    /** Dismisses the capture/export feedback card. */
+    fun clearCaptureNotice() {
+        _captureNotice.value = null
+    }
+
+    /**
+     * Builds the session log payload for the export saver. Returns null when there is
+     * nothing to export (capture never enabled, or an empty transcript), which the caller
+     * reports as a refused export — no file is written.
+     */
+    suspend fun buildSessionLogExport(): String? {
+        val tabId = stateActiveTabId() ?: return null
+        val transcript = sessionManager.sessionLogTranscript(tabId).orEmpty()
+        if (transcript.isBlank()) return null
+        return transcript
+    }
+
+    fun reportSessionLogExportSuccess(sizeChars: Int) {
+        _captureNotice.value = "Session log exported ($sizeChars characters)."
+    }
+
+    fun reportEmptySessionLogExport() {
+        _captureNotice.value = "Nothing to export: the session log has no captured content yet."
+    }
+
+    fun reportSessionLogExportFailure() {
+        _captureNotice.value = "Could not export the session log. Check that the destination is writable, then try again."
     }
 
     fun setShowSnippets(show: Boolean) {

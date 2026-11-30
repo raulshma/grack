@@ -8,10 +8,13 @@ import com.raulshma.grack.core.model.AuditChainVerification
 import com.raulshma.grack.core.model.AuditEntry
 import com.raulshma.grack.core.model.AuditOutcome
 import com.raulshma.grack.core.model.AuthType
+import com.raulshma.grack.core.model.TERMINAL_FONT_MAX_SP
+import com.raulshma.grack.core.model.TERMINAL_FONT_MIN_SP
 import com.raulshma.grack.core.model.CustomProbeDefinition
 import com.raulshma.grack.core.model.DashboardProfile
 import com.raulshma.grack.core.model.DashboardTile
 import com.raulshma.grack.core.model.EncryptedBackupBundle
+import com.raulshma.grack.core.model.Formatters
 import com.raulshma.grack.core.model.GlassrackBackupPayload
 import com.raulshma.grack.core.model.JobPhase
 import com.raulshma.grack.core.model.MetricKind
@@ -96,6 +99,86 @@ data class BackupRestorePreview(
 
 /** A package was readable but unsafe to apply. No database or preference writes have occurred. */
 class BackupValidationException(message: String, cause: Throwable? = null) : IllegalArgumentException(message, cause)
+
+/**
+ * Structured description of the on-screen audit view, used for scope-limited ledger exports
+ * and (via [matches]) for the live timeline itself, so what is displayed and what is exported
+ * can never diverge. Every present criterion combines with AND: text search across action
+ * title, node name, sanitized command, category and trigger source; a category match; a
+ * trigger-source match; and a cutoff ([notBeforeEpochMs], entries at or after it). The audit
+ * screen's chip row sets exactly one of category/triggerSource today, but the filter itself
+ * is fully compositional — neither criterion is dropped when both are present.
+ * [rangeLabel] is purely descriptive for [describe].
+ */
+data class AuditExportFilter(
+    val searchQuery: String = "",
+    val category: AuditCategory? = null,
+    val triggerSource: TriggerSource? = null,
+    val notBeforeEpochMs: Long? = null,
+    val rangeLabel: String? = null,
+) {
+    fun matches(entry: AuditEntry): Boolean {
+        val q = searchQuery.trim().lowercase()
+        val categoryMatch = category == null || entry.category == category
+        val sourceMatch = triggerSource == null || entry.triggerSource == triggerSource
+        val textMatch = q.isEmpty() ||
+            entry.actionTitle.lowercase().contains(q) ||
+            entry.serverNameSnapshot.lowercase().contains(q) ||
+            entry.commandSanitized.lowercase().contains(q) ||
+            entry.category.name.lowercase().contains(q) ||
+            entry.triggerSource.name.lowercase().contains(q)
+        val timeMatch = notBeforeEpochMs == null || entry.timestampEpochMs >= notBeforeEpochMs
+        return categoryMatch && sourceMatch && textMatch && timeMatch
+    }
+
+    /** Plain-language scope for export headers; states exactly what was applied. */
+    fun describe(): String = buildList {
+        if (searchQuery.isNotBlank()) add("search \"${searchQuery.trim()}\"")
+        if (category != null) add("category ${category.name}")
+        if (triggerSource != null) add("source ${triggerSource.name}")
+        if (notBeforeEpochMs != null) {
+            val since = Formatters.formatTimestamp(notBeforeEpochMs)
+            add(
+                if (rangeLabel.isNullOrBlank()) "events since $since" else "${rangeLabel.trim()} (since $since)",
+            )
+        }
+    }.takeIf { it.isNotEmpty() }?.joinToString("; ") ?: "entire ledger (no filters)"
+}
+
+/** Result of applying an [AuditExportFilter] to the ledger. */
+private data class AuditExportSelection(
+    val inScope: List<AuditEntry>,
+    val scanned: Int,
+)
+
+/**
+ * Thrown by the scope-limited exporters when no ledger entry matches the requested scope.
+ * An empty export would read as "nothing happened" during incident review, so it is never
+ * written; callers surface the refusal to the admin instead.
+ */
+class EmptyAuditExportException(message: String) : IllegalStateException(message)
+
+/**
+ * What a scope-limited audit export wrote, together with the exact counts its headers state —
+ * so export feedback can report what the file actually holds instead of a UI snapshot that
+ * may have drifted by the time the write completes.
+ */
+data class AuditExportResult(
+    val content: String,
+    /** Ledger entries inside the filter scope: the payload's event count. */
+    val inScopeEventCount: Int,
+    /** Ledger entries the scope was applied to ("N of M events in scope"). */
+    val scannedEventCount: Int,
+)
+
+/**
+ * Hard row cap for one Node-metric-history query ([GlassrackRepository.metricsHistoryByServer]):
+ * when more in-range samples exist, the newest ones win (the chart's left edge is the first to
+ * slide off, never the live right edge). Covers the full 24 h `metric_samples` retention window
+ * at poll cadences of ~35 s or slower; faster cadences keep the newest slice. Callers further
+ * downsample before rendering.
+ */
+const val MetricHistoryQueryCap = 2500
 
 class GlassrackRepository(
     private val db: GlassrackDatabase,
@@ -301,6 +384,32 @@ class GlassrackRepository(
             .sortedBy { it.timestampEpochMs }
     }
 
+    /**
+     * Live metric history for one Node: in-range samples ascending by timestamp, re-emitted
+     * whenever a new sample lands, capped at [MetricHistoryQueryCap] newest rows. Maps straight
+     * from the entity columns instead of decoding `payloadJson` — the pretty-printed payloads
+     * are a few KB each, and this flow re-emits on every poll (5 s by default), so chart
+     * refreshes stay cheap and allocation-light.
+     */
+    fun metricsHistoryByServer(serverId: String, sinceEpochMs: Long): Flow<List<MetricSnapshot>> =
+        db.metricSampleDao().observeHistoryForServer(serverId, sinceEpochMs, MetricHistoryQueryCap)
+            .map { entities -> entities.map { it.toMetricSnapshot() } }
+
+    /** Column-derived reconstruction used when the pretty-printed payload is absent/corrupt. */
+    private fun MetricSampleEntity.toMetricSnapshot(): MetricSnapshot = MetricSnapshot(
+        serverId = serverId,
+        timestampEpochMs = timestampEpochMs,
+        cpuPct = cpuPct,
+        memUsedBytes = memUsedBytes,
+        memTotalBytes = memTotalBytes,
+        netRxBps = netRxBps,
+        netTxBps = netTxBps,
+        tempC = tempC,
+        load1m = load1m,
+        runningContainers = runningContainers,
+        totalContainers = totalContainers,
+    )
+
     suspend fun recordAudit(
         timestampEpochMs: Long,
         serverId: String?,
@@ -371,29 +480,52 @@ class GlassrackRepository(
         return json.encodeToString(entries)
     }
 
+    /**
+     * Scope-limited JSON export. Same entry-array shape as the full-ledger export; the applied
+     * scope is carried by the filename marker chosen by the caller ("…-filtered"). Refuses to
+     * produce an empty file by throwing [EmptyAuditExportException].
+     */
+    suspend fun exportAuditAsJson(filter: AuditExportFilter): AuditExportResult {
+        val selection = selectForExport(filter)
+        return AuditExportResult(
+            content = json.encodeToString(selection.inScope),
+            inScopeEventCount = selection.inScope.size,
+            scannedEventCount = selection.scanned,
+        )
+    }
+
     suspend fun exportAuditAsCsv(): String {
         val entries = db.auditDao().getAllChronological().map { it.toDomain() }
         return buildString {
             appendLine("id,timestampEpochMs,server,category,action,command,source,outcome,exitCode,durationMs,entryHash")
             entries.forEach { e ->
-                fun csv(s: String): String = "\"${s.replace("\"", "\"\"")}\""
-                appendLine(
-                    listOf(
-                        csv(e.id),
-                        e.timestampEpochMs.toString(),
-                        csv(e.serverNameSnapshot),
-                        e.category.name,
-                        csv(e.actionTitle),
-                        csv(e.commandSanitized),
-                        e.triggerSource.name,
-                        e.outcome.name,
-                        e.exitCode?.toString().orEmpty(),
-                        e.durationMs.toString(),
-                        csv(e.entryHash),
-                    ).joinToString(","),
-                )
+                appendLine(csvRow(e))
             }
         }
+    }
+
+    /**
+     * Scope-limited CSV export: states the applied filter scope in a leading comment line so an
+     * incident reviewer can tell a partial export from the full ledger. Refuses to produce an
+     * empty file by throwing [EmptyAuditExportException].
+     */
+    suspend fun exportAuditAsCsv(filter: AuditExportFilter): AuditExportResult {
+        val selection = selectForExport(filter)
+        val content = buildString {
+            appendLine(
+                "# GRack audit ledger (filtered): ${filter.describe()}; " +
+                    "${selection.inScope.size} of ${selection.scanned} events in scope.",
+            )
+            appendLine("id,timestampEpochMs,server,category,action,command,source,outcome,exitCode,durationMs,entryHash")
+            selection.inScope.forEach { e ->
+                appendLine(csvRow(e))
+            }
+        }
+        return AuditExportResult(
+            content = content,
+            inScopeEventCount = selection.inScope.size,
+            scannedEventCount = selection.scanned,
+        )
     }
 
     suspend fun exportAuditAsMarkdown(): String {
@@ -402,12 +534,71 @@ class GlassrackRepository(
             appendLine("# GRack Audit Ledger")
             appendLine()
             entries.forEach { e ->
-                appendLine("- **${e.actionTitle}** (`${e.outcome.name}`) on `${e.serverNameSnapshot}` via `${e.triggerSource.name}`")
-                appendLine("  - Command: `${e.commandSanitized}` | Exit: `${e.exitCode ?: "—"}` | Duration: `${e.durationMs}ms`")
-                if (e.outputSnippet.isNotBlank()) {
-                    appendLine("  - Output: `${e.outputSnippet.replace("\n", " ")}`")
-                }
+                appendMarkdownEntry(e)
             }
+        }
+    }
+
+    /**
+     * Scope-limited Markdown export: states the applied filter scope in the document header so
+     * a partial export can never be mistaken for the full ledger. Refuses to produce an empty
+     * file by throwing [EmptyAuditExportException].
+     */
+    suspend fun exportAuditAsMarkdown(filter: AuditExportFilter): AuditExportResult {
+        val selection = selectForExport(filter)
+        val content = buildString {
+            appendLine("# GRack Audit Ledger — Filtered View")
+            appendLine()
+            appendLine(
+                "> Scope: ${filter.describe()}; ${selection.inScope.size} of ${selection.scanned} events in scope.",
+            )
+            appendLine()
+            // Newest first, matching the full-ledger Markdown export.
+            selection.inScope.asReversed().forEach { e ->
+                appendMarkdownEntry(e)
+            }
+        }
+        return AuditExportResult(
+            content = content,
+            inScopeEventCount = selection.inScope.size,
+            scannedEventCount = selection.scanned,
+        )
+    }
+
+    /** Applies the scope to the whole chronologically-ordered ledger; refuses an empty result. */
+    private suspend fun selectForExport(filter: AuditExportFilter): AuditExportSelection {
+        val all = db.auditDao().getAllChronological().map { it.toDomain() }
+        val inScope = all.filter { filter.matches(it) }
+        if (inScope.isEmpty()) {
+            throw EmptyAuditExportException(
+                "The filtered audit view is empty (${filter.describe()}); refusing to export an empty ledger.",
+            )
+        }
+        return AuditExportSelection(inScope = inScope, scanned = all.size)
+    }
+
+    private fun csvRow(e: AuditEntry): String {
+        fun csv(s: String): String = "\"${s.replace("\"", "\"\"")}\""
+        return listOf(
+            csv(e.id),
+            e.timestampEpochMs.toString(),
+            csv(e.serverNameSnapshot),
+            e.category.name,
+            csv(e.actionTitle),
+            csv(e.commandSanitized),
+            e.triggerSource.name,
+            e.outcome.name,
+            e.exitCode?.toString().orEmpty(),
+            e.durationMs.toString(),
+            csv(e.entryHash),
+        ).joinToString(",")
+    }
+
+    private fun StringBuilder.appendMarkdownEntry(e: AuditEntry) {
+        appendLine("- **${e.actionTitle}** (`${e.outcome.name}`) on `${e.serverNameSnapshot}` via `${e.triggerSource.name}`")
+        appendLine("  - Command: `${e.commandSanitized}` | Exit: `${e.exitCode ?: "—"}` | Duration: `${e.durationMs}ms`")
+        if (e.outputSnippet.isNotBlank()) {
+            appendLine("  - Output: `${e.outputSnippet.replace("\n", " ")}`")
         }
     }
 
@@ -714,7 +905,8 @@ class GlassrackRepository(
         }
         val prefs = payload.preferences
         if (prefs.globalPollIntervalSec !in 1..86_400 || prefs.auditRetentionDays < 1 ||
-            !prefs.terminalAppearance.fontSizeSp.isFinite() || prefs.terminalAppearance.fontSizeSp !in 10f..20f ||
+            !prefs.terminalAppearance.fontSizeSp.isFinite() ||
+            prefs.terminalAppearance.fontSizeSp !in TERMINAL_FONT_MIN_SP..TERMINAL_FONT_MAX_SP ||
             prefs.terminalAppearance.scrollbackLines !in 200..1000
         ) {
             throw BackupValidationException("Backup preferences contain out-of-range values.")

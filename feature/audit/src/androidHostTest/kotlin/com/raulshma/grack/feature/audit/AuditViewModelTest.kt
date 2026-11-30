@@ -9,6 +9,7 @@ import androidx.room3.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.raulshma.grack.core.database.AuditChainHasher
+import com.raulshma.grack.core.database.EmptyAuditExportException
 import com.raulshma.grack.core.database.GlassrackDatabase
 import com.raulshma.grack.core.database.GlassrackRepository
 import com.raulshma.grack.core.database.PreferencesStore
@@ -39,6 +40,8 @@ import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -105,8 +108,9 @@ class AuditViewModelTest {
         source: TriggerSource,
         category: AuditCategory = AuditCategory.SSH,
         ageDays: Long = 0,
+        ageMs: Long = 0,
     ) = recordAudit(
-        timestampEpochMs = currentTimeEpochMs() - ageDays * 86_400_000L,
+        timestampEpochMs = currentTimeEpochMs() - ageDays * 86_400_000L - ageMs,
         serverId = "srv-1",
         serverNameSnapshot = "node-a",
         category = category,
@@ -184,6 +188,164 @@ class AuditViewModelTest {
             assertEquals("grack-audit-full-ledger", AuditExportContract.FILE_NAME)
             assertEquals("Export full ledger as JSON", AuditExportContract.menuLabel("json"))
             assertTrue(AuditExportContract.successMessage("csv").contains("filters were not applied"))
+        }
+    }
+
+    @Test
+    fun dateRangeFilterNarrowsEntriesByAge() = runTest {
+        withHarness { h ->
+            val fresh = h.repository.record("Two minute old event", TriggerSource.UI, ageMs = 2 * 60_000L)
+            val hours = h.repository.record("Five hour old event", TriggerSource.SCHEDULED, ageMs = 5 * 3_600_000L)
+            val days = h.repository.record("Three day old event", TriggerSource.UI, ageDays = 3)
+            val weeks = h.repository.record("Twenty day old event", TriggerSource.UI, ageDays = 20)
+            val ancient = h.repository.record("Forty day old event", TriggerSource.UI, ageDays = 40)
+            val allIds = setOf(fresh.id, hours.id, days.id, weeks.id, ancient.id)
+
+            data class RangeCase(val range: AuditDateRange, val expectedIds: Set<String>)
+            listOf(
+                RangeCase(AuditDateRange.ANY, allIds),
+                RangeCase(AuditDateRange.LAST_HOUR, setOf(fresh.id)),
+                RangeCase(AuditDateRange.LAST_24_HOURS, setOf(fresh.id, hours.id)),
+                RangeCase(AuditDateRange.LAST_7_DAYS, setOf(fresh.id, hours.id, days.id)),
+                RangeCase(AuditDateRange.LAST_30_DAYS, setOf(fresh.id, hours.id, days.id, weeks.id)),
+            ).forEach { case ->
+                h.viewModel.setRange(case.range)
+                val scoped = h.viewModel.uiState.first {
+                    it.selectedRange == case.range && it.totalEntryCount == 5
+                }
+                assertEquals(
+                    case.expectedIds,
+                    scoped.entries.map { it.id }.toSet(),
+                    "Range ${case.range} must keep only entries within its cutoff",
+                )
+            }
+        }
+    }
+
+    @Test
+    fun searchCategoryAndRangeCombineWithAndSemantics() = runTest {
+        withHarness { h ->
+            val freshSsh = h.repository.record(
+                "Fresh nginx reload",
+                TriggerSource.UI,
+                AuditCategory.SSH,
+                ageMs = 2 * 60_000L,
+            )
+            h.repository.record(
+                "Fresh nginx restart",
+                TriggerSource.UI,
+                AuditCategory.SERVICE,
+                ageMs = 30 * 60_000L,
+            )
+            val oldSsh = h.repository.record("Old nginx reload", TriggerSource.UI, AuditCategory.SSH, ageDays = 10)
+
+            h.viewModel.setSearch("nginx")
+            h.viewModel.setFilter(AuditFilterChip.SSH)
+            h.viewModel.setRange(AuditDateRange.LAST_24_HOURS)
+            val combined = h.viewModel.uiState.first {
+                it.searchQuery == "nginx" &&
+                    it.selectedFilter == AuditFilterChip.SSH &&
+                    it.selectedRange == AuditDateRange.LAST_24_HOURS
+            }
+            // The fresh SERVICE event fails the category chip; the old SSH event fails the range.
+            assertEquals(listOf(freshSsh.id), combined.entries.map { it.id })
+
+            // Widening only the range brings the old SSH entry back into scope.
+            h.viewModel.setRange(AuditDateRange.LAST_30_DAYS)
+            val widened = h.viewModel.uiState.first { it.selectedRange == AuditDateRange.LAST_30_DAYS }
+            assertEquals(setOf(freshSsh.id, oldSsh.id), widened.entries.map { it.id }.toSet())
+
+            h.viewModel.setSearch("old")
+            val narrowed = h.viewModel.uiState.first { it.searchQuery == "old" }
+            assertEquals(listOf(oldSsh.id), narrowed.entries.map { it.id })
+        }
+    }
+
+    @Test
+    fun currentViewExportContainsOnlyInScopeEntriesAndStatesItsScope() = runTest {
+        withHarness { h ->
+            val inScope = h.repository.record("Scoped scheduled update", TriggerSource.SCHEDULED, ageMs = 2 * 60_000L)
+            val outOfScope = h.repository.record("Unrelated manual diagnostic", TriggerSource.UI, ageDays = 40)
+
+            h.viewModel.setFilter(AuditFilterChip.SCHEDULED)
+            h.viewModel.setRange(AuditDateRange.LAST_24_HOURS)
+            val scoped = h.viewModel.uiState.first { it.entries.size == 1 }
+            assertEquals(inScope.id, scoped.entries.single().id)
+
+            val json = h.viewModel.buildExport("json", AuditExportScope.CURRENT_VIEW)
+            val csv = h.viewModel.buildExport("csv", AuditExportScope.CURRENT_VIEW)
+            val markdown = h.viewModel.buildExport("md", AuditExportScope.CURRENT_VIEW)
+
+            // The payloads carry the counts their headers state, so export feedback can
+            // report exactly what the written file holds.
+            assertEquals(1, json.inScopeEventCount)
+            assertEquals(2, json.scannedEventCount)
+            assertEquals(1, csv.inScopeEventCount)
+            assertEquals(1, markdown.inScopeEventCount)
+
+            // JSON keeps the bare entry-array shape; its scope is carried by the filename marker.
+            assertTrue(json.content.contains(inScope.id), "JSON must contain in-scope entries")
+            assertFalse(json.content.contains(outOfScope.id), "JSON must not contain out-of-scope entries")
+
+            assertTrue(csv.content.contains(inScope.id), "CSV must contain in-scope entries")
+            assertFalse(csv.content.contains(outOfScope.id), "CSV must not contain out-of-scope entries")
+            assertTrue(
+                csv.content.startsWith("# GRack audit ledger (filtered): "),
+                "CSV must state its filtered scope in a leading comment line",
+            )
+            assertTrue(csv.content.contains("source SCHEDULED"))
+            assertTrue(csv.content.contains("Last 24 hours (since "))
+            assertTrue(csv.content.contains("1 of 2 events in scope"))
+
+            assertTrue(
+                markdown.content.startsWith("# GRack Audit Ledger — Filtered View"),
+                "Markdown must carry the filtered-view header",
+            )
+            assertTrue(markdown.content.contains("> Scope: "))
+            assertTrue(markdown.content.contains("1 of 2 events in scope"))
+            assertTrue(markdown.content.contains(inScope.actionTitle))
+            assertFalse(markdown.content.contains(outOfScope.actionTitle))
+
+            // The default scope and the explicit FULL_LEDGER scope remain the unchanged contract.
+            val fullCsv = h.viewModel.buildExportContent("csv")
+            assertTrue(fullCsv.contains(outOfScope.id))
+            assertFalse(fullCsv.startsWith("# GRack audit ledger (filtered)"))
+            assertEquals("grack-audit-full-ledger", AuditExportContract.FILE_NAME)
+            assertTrue(AuditExportContract.FILTERED_FILE_NAME.contains("-filtered"))
+            assertEquals("Export full ledger as JSON", AuditExportContract.menuLabel("json"))
+            assertEquals("Export current view as JSON", AuditExportContract.filteredMenuLabel("json"))
+            assertTrue(AuditExportContract.successMessage("json").contains("filters were not applied"))
+            assertTrue(
+                AuditExportContract.filteredSuccessMessage("json", 1).contains("date range were applied"),
+            )
+
+            h.viewModel.reportExportSuccess("csv", AuditExportScope.CURRENT_VIEW, csv.inScopeEventCount)
+            val success = h.viewModel.uiState.first { it.feedback != null }
+            assertTrue(success.feedback!!.message.contains("1 filtered audit event as CSV"))
+        }
+    }
+
+    @Test
+    fun emptyFilteredViewRefusesScopedExport() = runTest {
+        withHarness { h ->
+            val manual = h.repository.record("Manual diagnostic", TriggerSource.UI)
+            h.viewModel.setFilter(AuditFilterChip.SCHEDULED)
+            h.viewModel.uiState.first { it.entries.isEmpty() && it.totalEntryCount == 1 }
+
+            listOf("json", "csv", "md").forEach { format ->
+                val refusal = assertFailsWith<EmptyAuditExportException> {
+                    h.viewModel.buildExport(format, AuditExportScope.CURRENT_VIEW)
+                }
+                assertTrue(refusal.message.orEmpty().contains("empty"))
+            }
+
+            // The full-ledger contract is untouched by the refusal.
+            assertTrue(h.viewModel.buildExportContent("csv").contains(manual.id))
+
+            h.viewModel.reportEmptyFilteredExport()
+            val feedback = h.viewModel.uiState.first { it.feedback != null }
+            assertEquals(AuditExportContract.emptyViewMessage(), feedback.feedback?.message)
+            assertNull(feedback.feedback?.retryAction)
         }
     }
 

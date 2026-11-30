@@ -2,12 +2,15 @@ package com.raulshma.grack.feature.audit
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.raulshma.grack.core.database.AuditExportFilter
+import com.raulshma.grack.core.database.AuditExportResult
 import com.raulshma.grack.core.database.GlassrackRepository
 import com.raulshma.grack.core.model.AuditCategory
 import com.raulshma.grack.core.model.AuditChainVerification
 import com.raulshma.grack.core.model.AuditEntry
 import com.raulshma.grack.core.model.TriggerSource
 import com.raulshma.grack.core.model.UserPreferences
+import com.raulshma.grack.core.model.currentTimeEpochMs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -31,6 +34,31 @@ enum class AuditFilterChip(
     SYSTEM("System", AuditCategory.SYSTEM),
     CONFIG("Config", AuditCategory.CONFIG),
     POWER("Power", AuditCategory.POWER),
+}
+
+/**
+ * Session-UI time scope for the timeline. Not persisted across processes beyond the usual
+ * saveable restoration of the audit screen; [ANY] is the default and applies no cutoff.
+ */
+enum class AuditDateRange(
+    val label: String,
+    /** How far back from "now" the range reaches; null applies no cutoff. */
+    val durationMs: Long?,
+) {
+    ANY("Any time", null),
+    LAST_HOUR("Last hour", 60L * 60 * 1000),
+    LAST_24_HOURS("Last 24 hours", 24L * 60 * 60 * 1000),
+    LAST_7_DAYS("Last 7 days", 7L * 24 * 60 * 60 * 1000),
+    LAST_30_DAYS("Last 30 days", 30L * 24 * 60 * 60 * 1000),
+}
+
+/** Which slice of the audit ledger an export covers; the scope is always stated in the UI. */
+enum class AuditExportScope {
+    /** The unchanged full-ledger contract: every event, no filters applied. */
+    FULL_LEDGER,
+
+    /** The currently displayed view: search + category + date range, combined with AND. */
+    CURRENT_VIEW,
 }
 
 enum class AuditVerificationStatus {
@@ -78,6 +106,9 @@ data class AuditActionFeedback(
 internal object AuditExportContract {
     const val FILE_NAME = "grack-audit-full-ledger"
 
+    /** Filename marker so a scope-limited export is never mistaken for the full ledger. */
+    const val FILTERED_FILE_NAME = "grack-audit-filtered-ledger"
+
     val formats = listOf("json", "csv", "md")
 
     fun displayName(format: String): String = when (format) {
@@ -89,8 +120,19 @@ internal object AuditExportContract {
 
     fun menuLabel(format: String): String = "Export full ledger as ${displayName(format)}"
 
+    fun filteredMenuLabel(format: String): String = "Export current view as ${displayName(format)}"
+
     fun successMessage(format: String): String =
         "Exported the full audit ledger as ${displayName(format)}. Search and filters were not applied."
+
+    fun filteredSuccessMessage(format: String, eventCount: Int): String {
+        val entryLabel = if (eventCount == 1) "event" else "events"
+        return "Exported $eventCount filtered audit $entryLabel as ${displayName(format)}. " +
+            "Search, category, and date range were applied."
+    }
+
+    fun emptyViewMessage(): String =
+        "Nothing to export: the current audit view has no events, so no file was written."
 }
 
 data class AuditUiState(
@@ -99,32 +141,31 @@ data class AuditUiState(
     val retentionDays: Int = 90,
     val searchQuery: String = "",
     val selectedFilter: AuditFilterChip = AuditFilterChip.ALL,
+    val selectedRange: AuditDateRange = AuditDateRange.ANY,
     val verification: AuditVerificationState = AuditVerificationState(),
     val isPruning: Boolean = false,
     val inspectedEntry: AuditEntry? = null,
     val feedback: AuditActionFeedback? = null,
 )
 
+/**
+ * Display filtering and scope-limited exporting share [AuditExportFilter.matches], so the
+ * exported "current view" is by construction exactly what the admin sees on screen.
+ */
 internal fun filterAuditEntries(
     entries: List<AuditEntry>,
     filter: AuditFilterChip,
     query: String,
+    range: AuditDateRange,
 ): List<AuditEntry> {
-    val q = query.trim().lowercase()
-    return entries.filter { entry ->
-        val filterMatch = when {
-            filter.category != null -> entry.category == filter.category
-            filter.triggerSource != null -> entry.triggerSource == filter.triggerSource
-            else -> true
-        }
-        val textMatch = q.isEmpty() ||
-            entry.actionTitle.lowercase().contains(q) ||
-            entry.serverNameSnapshot.lowercase().contains(q) ||
-            entry.commandSanitized.lowercase().contains(q) ||
-            entry.category.name.lowercase().contains(q) ||
-            entry.triggerSource.name.lowercase().contains(q)
-        filterMatch && textMatch
-    }
+    val scope = AuditExportFilter(
+        searchQuery = query,
+        category = filter.category,
+        triggerSource = filter.triggerSource,
+        notBeforeEpochMs = range.durationMs?.let { currentTimeEpochMs() - it },
+        rangeLabel = range.label,
+    )
+    return entries.filter { scope.matches(it) }
 }
 
 private fun AuditVerificationState.pending(): AuditVerificationState = copy(
@@ -139,6 +180,7 @@ class AuditViewModel(
 
     private val _search = MutableStateFlow("")
     private val _filter = MutableStateFlow(AuditFilterChip.ALL)
+    private val _range = MutableStateFlow(AuditDateRange.ANY)
     private val _verification = MutableStateFlow(AuditVerificationState())
     private val _pruning = MutableStateFlow(false)
     private val _inspected = MutableStateFlow<AuditEntry?>(null)
@@ -149,6 +191,7 @@ class AuditViewModel(
         repository.preferences,
         _search,
         _filter,
+        _range,
         _verification,
         _pruning,
         _inspected,
@@ -159,17 +202,19 @@ class AuditViewModel(
         val prefs = arr[1] as UserPreferences
         val query = arr[2] as String
         val filter = arr[3] as AuditFilterChip
-        val ver = arr[4] as AuditVerificationState
-        val pruning = arr[5] as Boolean
-        val inspected = arr[6] as AuditEntry?
-        val fb = arr[7] as AuditActionFeedback?
+        val range = arr[4] as AuditDateRange
+        val ver = arr[5] as AuditVerificationState
+        val pruning = arr[6] as Boolean
+        val inspected = arr[7] as AuditEntry?
+        val fb = arr[8] as AuditActionFeedback?
 
         AuditUiState(
-            entries = filterAuditEntries(all, filter, query),
+            entries = filterAuditEntries(all, filter, query, range),
             totalEntryCount = all.size,
             retentionDays = prefs.auditRetentionDays,
             searchQuery = query,
             selectedFilter = filter,
+            selectedRange = range,
             verification = ver,
             isPruning = pruning,
             inspectedEntry = inspected,
@@ -183,6 +228,7 @@ class AuditViewModel(
 
     fun setSearch(q: String) { _search.value = q }
     fun setFilter(f: AuditFilterChip) { _filter.value = f }
+    fun setRange(r: AuditDateRange) { _range.value = r }
     fun inspectEntry(entry: AuditEntry?) { _inspected.value = entry }
     fun clearFeedback() { _feedback.value = null }
 
@@ -273,25 +319,79 @@ class AuditViewModel(
         }
     }
 
-    fun reportExportSuccess(format: String) {
+    fun reportExportSuccess(format: String) = reportExportSuccess(format, AuditExportScope.FULL_LEDGER, null)
+
+    fun reportExportSuccess(format: String, scope: AuditExportScope, eventCount: Int?) {
         _feedback.value = AuditActionFeedback(
-            message = AuditExportContract.successMessage(format),
+            message = when (scope) {
+                AuditExportScope.FULL_LEDGER -> AuditExportContract.successMessage(format)
+                AuditExportScope.CURRENT_VIEW ->
+                    AuditExportContract.filteredSuccessMessage(format, eventCount ?: 0)
+            },
             severity = AuditFeedbackSeverity.SUCCESS,
         )
     }
 
-    fun reportExportFailure() {
+    /** An empty scope-limited export is refused before any file is written. */
+    fun reportEmptyFilteredExport() {
         _feedback.value = AuditActionFeedback(
-            message = "Could not export the full audit ledger. Check that the destination is writable, then try again.",
+            message = AuditExportContract.emptyViewMessage(),
+            severity = AuditFeedbackSeverity.FAILURE,
+        )
+    }
+
+    fun reportExportFailure() = reportExportFailure(AuditExportScope.FULL_LEDGER)
+
+    fun reportExportFailure(scope: AuditExportScope) {
+        val scopeHint = when (scope) {
+            AuditExportScope.FULL_LEDGER -> "the audit ledger"
+            AuditExportScope.CURRENT_VIEW -> "the current audit view"
+        }
+        _feedback.value = AuditActionFeedback(
+            message = "Could not export $scopeHint. Check that the destination is writable, then try again.",
             severity = AuditFeedbackSeverity.FAILURE,
             retryAction = AuditRetryAction.EXPORT,
         )
     }
 
-    /** Always delegates to the repository's unfiltered, chronological full-ledger exporters. */
-    suspend fun buildExportContent(format: String): String = when (format) {
-        "json" -> repository.exportAuditAsJson()
-        "csv" -> repository.exportAuditAsCsv()
-        else -> repository.exportAuditAsMarkdown()
+    /** Full-ledger scope delegates to the repository's unfiltered, chronological exporters. */
+    suspend fun buildExportContent(format: String): String = buildExport(format, AuditExportScope.FULL_LEDGER).content
+
+    /**
+     * Builds the export payload for [scope] together with the exact counts its headers state,
+     * so export feedback can report what the written file actually holds rather than a UI
+     * snapshot that may have drifted between the menu tap and the write. The CURRENT_VIEW
+     * scope re-applies the active search, category, and date range at export time and refuses
+     * an empty result by throwing [com.raulshma.grack.core.database.EmptyAuditExportException]
+     * before any file is written; chain verification is unaffected by display filters either
+     * way. FULL_LEDGER results carry zero counts — its feedback message states no count.
+     */
+    suspend fun buildExport(format: String, scope: AuditExportScope): AuditExportResult {
+        if (scope == AuditExportScope.FULL_LEDGER) {
+            val content = when (format) {
+                "json" -> repository.exportAuditAsJson()
+                "csv" -> repository.exportAuditAsCsv()
+                else -> repository.exportAuditAsMarkdown()
+            }
+            return AuditExportResult(content, inScopeEventCount = 0, scannedEventCount = 0)
+        }
+        val filter = currentExportFilter()
+        return when (format) {
+            "json" -> repository.exportAuditAsJson(filter)
+            "csv" -> repository.exportAuditAsCsv(filter)
+            else -> repository.exportAuditAsMarkdown(filter)
+        }
+    }
+
+    /** Mirrors [filterAuditEntries] so the exported scope matches the displayed timeline. */
+    private fun currentExportFilter(): AuditExportFilter {
+        val range = _range.value
+        return AuditExportFilter(
+            searchQuery = _search.value,
+            category = _filter.value.category,
+            triggerSource = _filter.value.triggerSource,
+            notBeforeEpochMs = range.durationMs?.let { currentTimeEpochMs() - it },
+            rangeLabel = range.label,
+        )
     }
 }

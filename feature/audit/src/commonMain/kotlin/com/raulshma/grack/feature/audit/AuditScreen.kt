@@ -33,6 +33,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -75,6 +76,7 @@ import com.raulshma.grack.core.designsystem.LocalGlassrackDesign
 import com.raulshma.grack.core.designsystem.NavigationMenuButton
 import com.raulshma.grack.core.designsystem.expressiveHorizontalGroupShape
 import com.raulshma.grack.core.designsystem.monoNumericStyle
+import com.raulshma.grack.core.database.EmptyAuditExportException
 import com.raulshma.grack.core.model.AuditEntry
 import com.raulshma.grack.core.model.AuditOutcome
 import com.raulshma.grack.core.model.ConfirmationLevel
@@ -104,6 +106,7 @@ fun AuditScreen(
     val scope = rememberCoroutineScope()
     var showExportMenu by remember { mutableStateOf(false) }
     var pendingExportFormat by remember { mutableStateOf("json") }
+    var pendingExportScope by remember { mutableStateOf(AuditExportScope.FULL_LEDGER) }
     var showPruneConfirm by remember { mutableStateOf(false) }
 
     // Deep-link filter (runbook last-run row, AUTO update notification): seed the search once.
@@ -118,16 +121,23 @@ fun AuditScreen(
     ) { file ->
         if (file != null) {
             val format = pendingExportFormat
+            val exportScope = pendingExportScope
             scope.launch {
                 viewModel.clearFeedback()
                 try {
-                    val payload = viewModel.buildExportContent(format)
-                    file.writeString(payload)
-                    viewModel.reportExportSuccess(format)
+                    // The payload carries the counts its headers state, so the success
+                    // feedback reports what the written file holds even if the live view
+                    // changes while the saver is out.
+                    val payload = viewModel.buildExport(format, exportScope)
+                    file.writeString(payload.content)
+                    viewModel.reportExportSuccess(format, exportScope, payload.inScopeEventCount)
+                } catch (empty: EmptyAuditExportException) {
+                    // Refused before any file was written; never a misleading empty export.
+                    viewModel.reportEmptyFilteredExport()
                 } catch (error: CancellationException) {
                     throw error
                 } catch (_: Exception) {
-                    viewModel.reportExportFailure()
+                    viewModel.reportExportFailure(exportScope)
                 }
             }
         }
@@ -165,11 +175,17 @@ fun AuditScreen(
 
             AuditExportMenu(
                 expanded = showExportMenu,
+                currentViewEventCount = state.entries.size,
                 onExpandedChange = { showExportMenu = it },
-                onExportFormat = { format ->
+                onExportFormat = { format, exportScope ->
                     pendingExportFormat = format
+                    pendingExportScope = exportScope
+                    val suggestedName = when (exportScope) {
+                        AuditExportScope.FULL_LEDGER -> AuditExportContract.FILE_NAME
+                        AuditExportScope.CURRENT_VIEW -> AuditExportContract.FILTERED_FILE_NAME
+                    }
                     saverLauncher.launch(
-                        suggestedName = AuditExportContract.FILE_NAME,
+                        suggestedName = suggestedName,
                         defaultExtension = format,
                     )
                 },
@@ -222,40 +238,21 @@ fun AuditScreen(
                             contentDescription = "Search audit events"
                         },
                     )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        AuditFilterChip.entries.forEach { chip ->
-                            val isSelected = state.selectedFilter == chip
-                            Surface(
-                                onClick = { viewModel.setFilter(chip) },
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .semantics { selected = isSelected },
-                                shape = RoundedCornerShape(999.dp),
-                                color = if (isSelected) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceContainerHigh
-                                },
-                                contentColor = if (isSelected) {
-                                    MaterialTheme.colorScheme.onPrimary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                            ) {
-                                Text(
-                                    text = chip.label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
-                                )
-                            }
-                        }
-                    }
+                    AuditPillRow(
+                        options = AuditFilterChip.entries,
+                        label = { it.label },
+                        selectedOption = state.selectedFilter,
+                        onSelect = viewModel::setFilter,
+                    )
+                    AuditPillRow(
+                        options = AuditDateRange.entries,
+                        label = { it.label },
+                        selectedOption = state.selectedRange,
+                        onSelect = viewModel::setRange,
+                        modifier = Modifier.semantics {
+                            contentDescription = "Filter audit events by date range"
+                        },
+                    )
                 }
             }
 
@@ -266,7 +263,7 @@ fun AuditScreen(
                         icon = Icons.Rounded.History,
                         title = if (hasEntries) "No Matching Audit Events" else "No Audit Events Yet",
                         description = if (hasEntries) {
-                            "No logged events match your current search, category, or scheduled filter."
+                            "No logged events match your current search, category, or date-range filter."
                         } else {
                             "Executed commands, container actions, and host key verifications are cryptographically logged here."
                         },
@@ -275,6 +272,7 @@ fun AuditScreen(
                             {
                                 viewModel.setSearch("")
                                 viewModel.setFilter(AuditFilterChip.ALL)
+                                viewModel.setRange(AuditDateRange.ANY)
                             }
                         } else null,
                         outerShape = ExpressiveBadgeShape.Cookie9Sided,
@@ -284,7 +282,7 @@ fun AuditScreen(
             } else {
                 item(key = "timeline-header") {
                     ExpressiveSectionHeader(
-                        title = "Timeline",
+                        title = auditTimelineTitle(state.selectedRange),
                         count = state.entries.size,
                         modifier = Modifier.padding(top = 2.dp, bottom = 6.dp),
                     )
@@ -537,11 +535,17 @@ internal fun AuditVerificationAnnouncement(
     )
 }
 
+/**
+ * Export menu with the scope stated plainly on both sections: the full ledger (unchanged
+ * contract) and the currently displayed view (search + category + date range). A current view
+ * with no events offers no items rather than a misleading empty export.
+ */
 @Composable
 internal fun AuditExportMenu(
     expanded: Boolean,
+    currentViewEventCount: Int,
     onExpandedChange: (Boolean) -> Unit,
-    onExportFormat: (String) -> Unit,
+    onExportFormat: (String, AuditExportScope) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Box(modifier = modifier) {
@@ -574,13 +578,90 @@ internal fun AuditExportMenu(
                     text = { Text(AuditExportContract.menuLabel(format)) },
                     onClick = {
                         onExpandedChange(false)
-                        onExportFormat(format)
+                        onExportFormat(format, AuditExportScope.FULL_LEDGER)
                     },
+                )
+            }
+            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+            Text(
+                text = "CURRENT VIEW",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+            Text(
+                text = if (currentViewEventCount == 0) {
+                    "Applies the active search, category, and date range. " +
+                        "Nothing to export: no events match."
+                } else {
+                    "Applies the active search, category, and date range. " +
+                        "$currentViewEventCount events in scope."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+            AuditExportContract.formats.forEach { format ->
+                DropdownMenuItem(
+                    text = { Text(AuditExportContract.filteredMenuLabel(format)) },
+                    onClick = {
+                        onExpandedChange(false)
+                        onExportFormat(format, AuditExportScope.CURRENT_VIEW)
+                    },
+                    enabled = currentViewEventCount > 0,
                 )
             }
         }
     }
 }
+
+/** The shared pill-row style for the category chips and the date-range chips. */
+@Composable
+internal fun <T> AuditPillRow(
+    options: List<T>,
+    label: (T) -> String,
+    selectedOption: T?,
+    onSelect: (T) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        options.forEach { option ->
+            val isSelected = option == selectedOption
+            Surface(
+                onClick = { onSelect(option) },
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .semantics { selected = isSelected },
+                shape = RoundedCornerShape(999.dp),
+                color = if (isSelected) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                contentColor = if (isSelected) {
+                    MaterialTheme.colorScheme.onPrimary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            ) {
+                Text(
+                    text = label(option),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
+                )
+            }
+        }
+    }
+}
+
+/** The timeline header names the active range so a scoped list is never mistaken for the whole ledger. */
+internal fun auditTimelineTitle(range: AuditDateRange): String =
+    if (range == AuditDateRange.ANY) "Timeline" else "Timeline · ${range.label}"
 
 @Composable
 internal fun AuditActionFeedbackCard(

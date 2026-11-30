@@ -28,6 +28,8 @@ import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FiberManualRecord
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.AlertDialog
@@ -46,13 +48,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -67,8 +76,15 @@ import com.raulshma.grack.core.designsystem.NavigationMenuButton
 import com.raulshma.grack.core.designsystem.monoNumericStyle
 import com.raulshma.grack.core.model.effectivePreset
 import com.raulshma.grack.core.terminal.ExtraKeyCode
+import com.raulshma.grack.core.terminal.ManagedTerminalTab
 import com.raulshma.grack.core.terminal.TerminalConnectionState
 import com.raulshma.grack.core.terminal.TerminalSurface
+import io.github.vinceglb.filekit.dialogs.FileKitDialogSettings
+import io.github.vinceglb.filekit.dialogs.compose.rememberFileSaverLauncher
+import io.github.vinceglb.filekit.writeString
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.koin.compose.viewmodel.koinViewModel
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -84,6 +100,31 @@ fun TerminalScreen(
     val state by viewModel.uiState.collectAsState()
     val clipboard = LocalClipboardManager.current
     val design = LocalGlassrackDesign.current
+    val scope = rememberCoroutineScope()
+
+    // Session log export (Phase F) follows the audit screen's FileKit saver contract:
+    // the payload is built first and refuses an empty transcript before any file is written.
+    val logSaverLauncher = rememberFileSaverLauncher(
+        dialogSettings = FileKitDialogSettings.createDefault(),
+    ) { file ->
+        if (file != null) {
+            scope.launch {
+                try {
+                    val transcript = viewModel.buildSessionLogExport()
+                    if (transcript == null) {
+                        viewModel.reportEmptySessionLogExport()
+                    } else {
+                        file.writeString(transcript)
+                        viewModel.reportSessionLogExportSuccess(transcript.length)
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    viewModel.reportSessionLogExportFailure()
+                }
+            }
+        }
+    }
 
     LaunchedEffect(pendingOpenServerId, pendingInitialCommand) {
         if (pendingOpenServerId != null) {
@@ -163,6 +204,7 @@ fun TerminalScreen(
 
         // Session Tab Strip
         if (state.tabs.isNotEmpty()) {
+            val stripActiveTab = state.tabs.firstOrNull { it.tabId == state.activeTabId }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -246,6 +288,84 @@ fun TerminalScreen(
                     )
                     }
                 }
+
+                // Phase F session log capture: an opt-in recorder for the ACTIVE session
+                // only. Start/stop writes nothing to preferences; the transcript lives in
+                // the session manager until the tab closes.
+                if (stripActiveTab != null) {
+                    Surface(
+                        onClick = { viewModel.setSessionLogCapture(!state.captureEnabled) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (state.captureEnabled) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        contentColor = if (state.captureEnabled) {
+                            MaterialTheme.colorScheme.onPrimary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier
+                            .testTag("terminal-capture-toggle")
+                            .semantics {
+                                contentDescription = if (state.captureEnabled) {
+                                    "Stop capture"
+                                } else {
+                                    "Capture session log"
+                                }
+                            },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FiberManualRecord,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Text(
+                                text = if (state.captureEnabled) "Stop capture" else "Capture log",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                    Surface(
+                        onClick = {
+                            logSaverLauncher.launch(
+                                suggestedName = "grack-session-${stripActiveTab.title}",
+                                defaultExtension = "log",
+                            )
+                        },
+                        enabled = state.hasSessionLog,
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .testTag("terminal-export-log")
+                            .semantics { contentDescription = "Export session log" },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FileDownload,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Text(
+                                text = "Export log",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -271,6 +391,33 @@ fun TerminalScreen(
                     )
                     TextButton(onClick = viewModel::clearError) {
                         Text("Dismiss", color = MaterialTheme.colorScheme.onErrorContainer)
+                    }
+                }
+            }
+        }
+
+        AnimatedVisibility(visible = state.captureNotice != null) {
+            ExpressiveCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                tonalContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                shape = RoundedCornerShape(18.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = state.captureNotice.orEmpty(),
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = viewModel::clearCaptureNotice) {
+                        Text("Dismiss", color = MaterialTheme.colorScheme.onSecondaryContainer)
                     }
                 }
             }
@@ -433,8 +580,21 @@ fun TerminalScreen(
                         )
                     }
                 }
+                // Phase F pinch-to-zoom: the effective font size is the pinch override
+                // while one is in flight, otherwise the persisted preference value.
                 val terminalAppearance = state.preferences.terminalAppearance.let {
-                    it.copy(themePreset = it.effectivePreset(design.isAmoled))
+                    it.copy(
+                        themePreset = it.effectivePreset(design.isAmoled),
+                        fontSizeSp = state.terminalFontSizeSp,
+                    )
+                }
+                var fontSizePillVisible by remember { mutableStateOf(false) }
+                var fontSizePillGeneration by remember { mutableIntStateOf(0) }
+                LaunchedEffect(fontSizePillGeneration) {
+                    if (fontSizePillGeneration == 0) return@LaunchedEffect
+                    fontSizePillVisible = true
+                    delay(1_400)
+                    fontSizePillVisible = false
                 }
                 Surface(
                     shape = RoundedCornerShape(24.dp),
@@ -444,14 +604,38 @@ fun TerminalScreen(
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 4.dp),
                 ) {
-                    TerminalSurface(
-                        controller = activeTab.controller,
-                        appearance = terminalAppearance,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(RoundedCornerShape(24.dp)),
-                        onResize = { cols, rows -> viewModel.resizeTerminal(cols, rows) },
-                    )
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        TerminalSurface(
+                            controller = activeTab.controller,
+                            appearance = terminalAppearance,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(RoundedCornerShape(24.dp))
+                                .terminalPinchZoom { scale ->
+                                    viewModel.onTerminalPinchZoom(scale)
+                                    fontSizePillGeneration += 1
+                                },
+                            onResize = { cols, rows -> viewModel.resizeTerminal(cols, rows) },
+                        )
+                        if (fontSizePillVisible) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .padding(top = 10.dp)
+                                    .testTag("terminal-font-size-pill"),
+                            ) {
+                                Text(
+                                    text = "${state.terminalFontSizeSp.toInt()} sp",
+                                    style = MaterialTheme.typography.labelMedium.merge(design.monoNumericStyle),
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // Explicit review surface for external intents, history taps, and snippets.

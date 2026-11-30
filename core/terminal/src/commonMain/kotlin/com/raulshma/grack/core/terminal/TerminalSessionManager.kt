@@ -8,6 +8,7 @@ import com.raulshma.grack.core.ssh.SshShellSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -165,6 +167,14 @@ class ManagedTerminalTab(
     val reviewCommand: String = "",
     /** False after user/history editing so a later intent cannot overwrite the draft. */
     val reviewCommandFromIntent: Boolean = false,
+    /**
+     * Runtime-only capture state: true while this tab's transcript is being recorded.
+     * Never persisted; capture is a per-session opt-in. The exported transcript stays
+     * available after capture stops ([hasSessionLog]) until the tab closes.
+     */
+    val captureEnabled: Boolean = false,
+    /** True once a session log exists for this tab (capturing or stopped, not yet closed). */
+    val hasSessionLog: Boolean = false,
 ) {
     /** Rendered by [TerminalSurface]; backed by the tab's platform controller. */
     val controller: TerminalController
@@ -178,18 +188,33 @@ class ManagedTerminalTab(
         rows: Int = this.rows,
         reviewCommand: String = this.reviewCommand,
         reviewCommandFromIntent: Boolean = this.reviewCommandFromIntent,
+        captureEnabled: Boolean = this.captureEnabled,
+        hasSessionLog: Boolean = this.hasSessionLog,
     ): ManagedTerminalTab = ManagedTerminalTab(
         tabId, server, title, handle, state, reconnectAttempt, failureReason, cols, rows,
-        reviewCommand, reviewCommandFromIntent,
+        reviewCommand, reviewCommandFromIntent, captureEnabled, hasSessionLog,
     )
 }
 
 internal class TabRuntime(
     val handle: TerminalTabHandle,
-    /** The live shell; swapped by a successful reconnect. */
-    @kotlin.concurrent.Volatile var shell: SshShellSession,
+    /**
+     * The live shell, swapped by a successful reconnect. As a flow so the session-log
+     * capture collector can follow the swap (`flatMapLatest`) without the reconnect path
+     * having to know about capture; readers of the plain shell keep their `.shell` accessor.
+     */
+    internal val shellFlow: MutableStateFlow<SshShellSession>,
     var watcherJob: Job? = null,
-)
+    var captureJob: Job? = null,
+    /** Gates capture appends; flips under [TerminalSessionManager.tabMutex]. */
+    @kotlin.concurrent.Volatile var capturing: Boolean = false,
+) {
+    val shell: SshShellSession get() = shellFlow.value
+
+    fun swapShell(shell: SshShellSession) {
+        shellFlow.value = shell
+    }
+}
 
 /**
  * App-scoped owner of the interactive terminal tabs (Phase 7 item 1). Previously the tabs
@@ -218,6 +243,13 @@ class TerminalSessionManager(
     private val scope = CoroutineScope(supervisorJob + backgroundDispatcher)
     private val tabMutex = Mutex()
     private val runtimes = mutableMapOf<String, TabRuntime>()
+
+    /**
+     * Per-tab session log, created on the first capture start and dropped when the tab
+     * closes. Survives a capture stop so the transcript can still be exported; re-enabling
+     * capture clears it and starts a fresh session log.
+     */
+    private val captureBuffers = mutableMapOf<String, SessionLogBuffer>()
 
     private val _tabs = MutableStateFlow<List<ManagedTerminalTab>>(emptyList())
     val tabs: StateFlow<List<ManagedTerminalTab>> = _tabs.asStateFlow()
@@ -301,7 +333,7 @@ class TerminalSessionManager(
                     handle = handle,
                     state = TerminalConnectionState.CONNECTED,
                 )
-                runtimes[tabId] = TabRuntime(handle = handle, shell = shell)
+                runtimes[tabId] = TabRuntime(handle = handle, shellFlow = MutableStateFlow(shell))
                 _tabs.update { it + tab }
                 _activeTabId.value = tabId
                 if (prefs.tmuxAutoAttach) {
@@ -352,6 +384,64 @@ class TerminalSessionManager(
     fun resizePty(tabId: String, cols: Int, rows: Int) {
         if (cols <= 0 || rows <= 0 || _tabs.value.none { it.tabId == tabId }) return
         updateTab(tabId) { it.with(cols = cols, rows = rows) }
+    }
+
+    /**
+     * Opt-in per-session log capture (Phase F). When [enabled], the tab's rendered PTY
+     * output (the same hot `outputFlow` the emulator consumes, so this never steals bytes)
+     * is recorded into a bounded [SessionLogBuffer]; the collector follows reconnect shell
+     * swaps. When disabled the recording stops and the transcript is retained for export
+     * until the tab closes or capture starts again (which clears and restarts it).
+     */
+    fun setSessionCapture(tabId: String, enabled: Boolean) {
+        scope.launch {
+            tabMutex.withLock {
+                val runtime = runtimes[tabId] ?: return@withLock
+                if (enabled) {
+                    // Fresh capture: a previous capture's retained transcript is replaced.
+                    captureBuffers[tabId] = SessionLogBuffer()
+                    runtime.capturing = true
+                    if (runtime.captureJob?.isActive != true) startCaptureCollector(tabId, runtime)
+                    updateTab(tabId) { it.with(captureEnabled = true, hasSessionLog = true) }
+                } else {
+                    runtime.capturing = false
+                    updateTab(tabId) { it.with(captureEnabled = false) }
+                }
+            }
+        }
+    }
+
+    /**
+     * The captured transcript for [tabId], or null when no session log exists (capture was
+     * never enabled for the live tab). Exported verbatim: it is sanitized terminal screen
+     * content, and credential deliveries never enter it (they ride stdin only).
+     */
+    suspend fun sessionLogTranscript(tabId: String): String? {
+        val buffer = tabMutex.withLock { captureBuffers[tabId] } ?: return null
+        return buffer.snapshot()
+    }
+
+    /**
+     * One long-lived collector per tab, started at the first capture enable and running
+     * until the tab closes. It stays subscribed while capture is off (gated by
+     * [TabRuntime.capturing]) because re-subscribing to the shell's shared flow would
+     * re-deliver its replayed tail — a fresh capture would start with pre-enable output.
+     */
+    private fun startCaptureCollector(tabId: String, runtime: TabRuntime) {
+        val decoder = Utf8ChunkDecoder()
+        runtime.captureJob = scope.launch {
+            // Follow reconnect shell swaps: the previous shell's flow collection is
+            // cancelled the moment the runtime reports a replacement (both are hot
+            // shared flows, so cancelling a collection loses nothing).
+            @OptIn(ExperimentalCoroutinesApi::class)
+            runtime.shellFlow.flatMapLatest { shell -> shell.outputFlow }.collect { bytes ->
+                // Decode before the gate so UTF-8 chunk carries stay continuous.
+                val text = SessionLogTranscript.sanitize(decoder.decode(bytes))
+                if (!runtime.capturing) return@collect
+                val buffer = captureBuffers[tabId] ?: return@collect
+                if (text.isNotEmpty()) buffer.append(text)
+            }
+        }
     }
 
     /** Explicit Disconnect: closes the shell channel and drops the tab; idempotent. */
@@ -450,7 +540,13 @@ class TerminalSessionManager(
     }
 
     private suspend fun closeTabLocked(tab: ManagedTerminalTab) {
-        runtimes.remove(tab.tabId)?.watcherJob?.cancel()
+        runtimes.remove(tab.tabId)?.let { runtime ->
+            runtime.watcherJob?.cancel()
+            // Capture stops with the session and its buffer is released: the transcript is
+            // a per-session artifact, never persisted anywhere.
+            runtime.captureJob?.cancel()
+        }
+        captureBuffers.remove(tab.tabId)
         runCatching { tab.handle.close() }
             .onFailure { Logger.w(it) { "Failed to close terminal tab ${tab.tabId}" } }
         _tabs.update { current -> current.filterNot { it.tabId == tab.tabId } }
@@ -518,7 +614,7 @@ class TerminalSessionManager(
                                 .onFailure { Logger.w(it) { "Terminal runtime rollback failed for $serverName" } }
                             continue
                         }
-                        runtime.shell = opened
+                        runtime.swapShell(opened)
                         replacement = null // ownership transferred to the live runtime
                         updateTab(tabId) {
                             it.with(state = TerminalConnectionState.CONNECTED, reconnectAttempt = null, failureReason = null)

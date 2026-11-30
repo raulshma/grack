@@ -52,6 +52,7 @@ Claims from roadmap v5 (`6785f77..7d3d346`) that rest on code reading and hermet
 
 ## QoL enhancement pass (2026-11-29)
 
+- [ ] Android device + node: Files screen remote folder-create, delete and rename/move end to end — implemented hermetically (`FilesViewModelManageTest` pins the gate flow, the per-path receipts and BLOCKED refusals; `RemoteDirectoryCommandTest` is a SYNTHETIC fixture for the `mkdir -p` command text until a real node confirms it). The real pass must confirm: the executed `mkdir -p <quoted-path>` on the user's nodes, recursive SFTP directory delete (children first, then rmdir) on a non-empty folder, and JSch rename behaviour when the move target already exists (previous target kept at `.bak`)
 - [ ] Android device: Back ordering, dirty-editor discard, rotation/process-death restoration, and deleted-node deep-link recovery
 - [ ] Android device: biometric lock/confirmation fails closed when authenticator hardware is unavailable, cancelled, or denied
 - [ ] Android device: TalkBack labels/focus order, 200% font reflow, reduced motion, and 780/840 dp tablet resize across core screens
@@ -61,6 +62,14 @@ Claims from roadmap v5 (`6785f77..7d3d346`) that rest on code reading and hermet
 - [ ] Android device: alert/lost-session notification taps route to the affected node/tab; notification denial remains recoverable
 - [ ] Android device: backup restore preview/confirmation, preference replacement/merge explanation, and malformed-preference recovery
 - [ ] iOS simulator/device: unsupported SSH/file/transfer/tunnel operations are explicitly unavailable and never render as empty/no-op success (simulator compilation is not device verification)
+
+## QoL enhancement pass II (2026-11-29)
+
+- [ ] Android device: pull-to-refresh gesture on Overview, the Servers inventory and Files — spinner ties to the real poll/listing state and ends with it, and the gesture does not fight the collapsing detail header or file-list scrollback
+- [ ] Android device + node: Node detail History section live-updates at the configured poll cadence; range pills re-anchor correctly; the 7-day range shows only what `metric_samples` retention holds (24 h today)
+- [ ] Android device: inventory sort pills persist across process death, and row sparklines render from real poll history without disturbing TalkBack focus order
+- [ ] Android device: terminal pinch-to-zoom changes font size without breaking scrollback drag/fling, and the committed size round-trips through Settings and encrypted backup
+- [ ] Android device + node: session log capture produces a readable transcript of a real session (ANSI stripped) and exports via the SAF saver; sudo password never appears in the export
 
 ## Obsidian / OLED appearance (2026-11-29)
 

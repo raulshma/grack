@@ -2163,6 +2163,188 @@ class HomelabController(
         }
     }
 
+    // ------------------------------------------------------------------
+    // Remote file management (Files screen: New folder / Delete / Rename / Move).
+    // One audited operation per path, mirroring the per-file receipts of copyFileBetweenNodes.
+    // ------------------------------------------------------------------
+
+    /**
+     * Creates [remotePath] (and any missing parents) on the node. Mutating but not
+     * destructive — nothing is removed — so it runs without the confirmation gate and is
+     * blocked by Safe Read-Only Mode with a BLOCKED ledger entry. The audit's raw command
+     * is [createRemoteDirectoryCommand], the exact text the transport executes.
+     */
+    suspend fun createRemoteDirectory(server: Server, remotePath: String) {
+        val command = createRemoteDirectoryCommand(remotePath)
+        val actionTitle = "Created Folder: $remotePath"
+        val started = currentTimeEpochMs()
+        if (repository.preferences.first().safeReadOnlyMode) {
+            recordFileManageBlock(server, actionTitle, command, "Blocked: Safe Read-Only Mode is active")
+            throw IllegalStateException("Blocked: Safe Read-Only Mode is active")
+        }
+        try {
+            sshClient.createRemoteDirectory(server, latestServers, remotePath)
+            repository.recordAudit(
+                timestampEpochMs = currentTimeEpochMs(),
+                serverId = server.id,
+                serverNameSnapshot = server.name,
+                category = AuditCategory.CONFIG,
+                actionTitle = actionTitle,
+                rawCommand = command,
+                triggerSource = TriggerSource.UI,
+                outcome = AuditOutcome.SUCCESS,
+                exitCode = 0,
+                durationMs = currentTimeEpochMs() - started,
+                outputSnippet = "Created $remotePath (already-existing directories are left untouched).",
+            )
+        } catch (timeoutEx: TimeoutCancellationException) {
+            recordFileManageFailure(server, actionTitle, command, started, AuditOutcome.TIMEOUT, timeoutEx.message)
+            throw timeoutEx
+        } catch (cancelled: CancellationException) {
+            recordFileManageFailure(server, actionTitle, command, started, AuditOutcome.CANCELLED, cancelled.message)
+            throw cancelled
+        } catch (t: Throwable) {
+            recordFileManageFailure(server, actionTitle, command, started, AuditOutcome.FAILED, t.message)
+            throw t
+        }
+    }
+
+    /**
+     * Deletes [remotePath] (a file, or a directory tree) from the node. Destructive: the
+     * caller gates the intent through the confirmation flow and this path records one
+     * honest ledger entry for it — BLOCKED under Safe Read-Only Mode, otherwise the real
+     * outcome with the real duration.
+     */
+    suspend fun deleteRemotePath(server: Server, remotePath: String) {
+        val command = "sftp rm $remotePath"
+        val actionTitle = "Deleted: $remotePath"
+        val started = currentTimeEpochMs()
+        if (repository.preferences.first().safeReadOnlyMode) {
+            recordFileManageBlock(server, actionTitle, command, "Blocked: Safe Read-Only Mode is active")
+            throw IllegalStateException("Blocked: Safe Read-Only Mode is active")
+        }
+        try {
+            // The tree variant, not deleteRemoteFile: the Files screen's Delete must remove
+            // directories, while deleteRemoteFile stays the copy cleanup's file-only contract.
+            sshClient.deleteRemoteTree(server, latestServers, remotePath)
+            repository.recordAudit(
+                timestampEpochMs = currentTimeEpochMs(),
+                serverId = server.id,
+                serverNameSnapshot = server.name,
+                category = AuditCategory.CONFIG,
+                actionTitle = actionTitle,
+                rawCommand = command,
+                triggerSource = TriggerSource.UI,
+                outcome = AuditOutcome.SUCCESS,
+                exitCode = 0,
+                durationMs = currentTimeEpochMs() - started,
+                outputSnippet = "Removed $remotePath from the node.",
+            )
+        } catch (timeoutEx: TimeoutCancellationException) {
+            recordFileManageFailure(server, actionTitle, command, started, AuditOutcome.TIMEOUT, timeoutEx.message)
+            throw timeoutEx
+        } catch (cancelled: CancellationException) {
+            recordFileManageFailure(server, actionTitle, command, started, AuditOutcome.CANCELLED, cancelled.message)
+            throw cancelled
+        } catch (t: Throwable) {
+            recordFileManageFailure(server, actionTitle, command, started, AuditOutcome.FAILED, t.message)
+            throw t
+        }
+    }
+
+    /**
+     * Moves/renames [fromPath] onto [toPath] on the node, preserving a previous target at
+     * `<toPath>.bak`. Destructive: confirmation-gated by the caller, one honest ledger
+     * entry per move with the real outcome and duration.
+     */
+    suspend fun moveRemotePath(server: Server, fromPath: String, toPath: String) {
+        val command = "sftp rename $fromPath -> $toPath"
+        val actionTitle = "Moved: $fromPath -> $toPath"
+        val started = currentTimeEpochMs()
+        if (repository.preferences.first().safeReadOnlyMode) {
+            recordFileManageBlock(server, actionTitle, command, "Blocked: Safe Read-Only Mode is active")
+            throw IllegalStateException("Blocked: Safe Read-Only Mode is active")
+        }
+        try {
+            val backupCreated = sshClient.moveRemoteFileWithBackup(server, latestServers, fromPath, toPath)
+            repository.recordAudit(
+                timestampEpochMs = currentTimeEpochMs(),
+                serverId = server.id,
+                serverNameSnapshot = server.name,
+                category = AuditCategory.CONFIG,
+                actionTitle = actionTitle,
+                rawCommand = command,
+                triggerSource = TriggerSource.UI,
+                outcome = AuditOutcome.SUCCESS,
+                exitCode = 0,
+                durationMs = currentTimeEpochMs() - started,
+                outputSnippet = if (backupCreated) {
+                    "Moved $fromPath to $toPath (previous target kept at $toPath.bak)."
+                } else {
+                    "Moved $fromPath to $toPath (no previous target to back up)."
+                },
+            )
+        } catch (timeoutEx: TimeoutCancellationException) {
+            recordFileManageFailure(server, actionTitle, command, started, AuditOutcome.TIMEOUT, timeoutEx.message)
+            throw timeoutEx
+        } catch (cancelled: CancellationException) {
+            recordFileManageFailure(server, actionTitle, command, started, AuditOutcome.CANCELLED, cancelled.message)
+            throw cancelled
+        } catch (t: Throwable) {
+            recordFileManageFailure(server, actionTitle, command, started, AuditOutcome.FAILED, t.message)
+            throw t
+        }
+    }
+
+    /** The refused-path ledger entry for the three file-management operations above. */
+    private suspend fun recordFileManageBlock(
+        server: Server,
+        actionTitle: String,
+        rawCommand: String,
+        reason: String,
+    ) {
+        repository.recordAudit(
+            timestampEpochMs = currentTimeEpochMs(),
+            serverId = server.id,
+            serverNameSnapshot = server.name,
+            category = AuditCategory.CONFIG,
+            actionTitle = actionTitle,
+            rawCommand = rawCommand,
+            triggerSource = TriggerSource.UI,
+            outcome = AuditOutcome.BLOCKED,
+            exitCode = null,
+            durationMs = 0L,
+            outputSnippet = reason,
+        )
+    }
+
+    private suspend fun recordFileManageFailure(
+        server: Server,
+        actionTitle: String,
+        rawCommand: String,
+        startedEpochMs: Long,
+        outcome: AuditOutcome,
+        reason: String?,
+    ) {
+        // NonCancellable: the calling scope may already be cancelled; the audit entry must
+        // still be written (same reasoning as recordFileSaveFailure).
+        withContext(NonCancellable) {
+            repository.recordAudit(
+                timestampEpochMs = currentTimeEpochMs(),
+                serverId = server.id,
+                serverNameSnapshot = server.name,
+                category = AuditCategory.CONFIG,
+                actionTitle = actionTitle,
+                rawCommand = rawCommand,
+                triggerSource = TriggerSource.UI,
+                outcome = outcome,
+                exitCode = -1,
+                durationMs = currentTimeEpochMs() - startedEpochMs,
+                outputSnippet = reason.orEmpty(),
+            )
+        }
+    }
+
     /**
      * Appends a public key to the node's `~/.ssh/authorized_keys`, audited as CONFIG with
      * the honest command (built by [deployPublicKeyCommand], the exact text the transport

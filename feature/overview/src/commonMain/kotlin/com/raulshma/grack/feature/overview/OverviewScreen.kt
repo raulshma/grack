@@ -75,6 +75,7 @@ import androidx.compose.material3.SnackbarVisuals
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -90,6 +91,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.backhandler.BackHandler
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
@@ -140,6 +142,8 @@ import com.raulshma.grack.core.designsystem.ActionSafetyDialog
 import org.koin.compose.viewmodel.koinViewModel
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyGridState
+
+internal const val OverviewPullToRefreshTag = "overview-pull-to-refresh"
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class, ExperimentalComposeUiApi::class)
 @Composable
@@ -422,80 +426,90 @@ fun OverviewScreen(
                 maxWidth >= WindowWidths.twoPaneSplit -> 3
                 else -> 2
             }
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(columnCount),
-                state = gridState,
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 104.dp),
-                horizontalArrangement = Arrangement.spacedBy(design.cardSpacing),
-                verticalArrangement = Arrangement.spacedBy(design.cardSpacing),
-                modifier = Modifier.fillMaxSize(),
+            // Pull-to-refresh reuses the Poll Now path verbatim: the spinner is driven by the
+            // same pollProgress the header pill shows, so it ends exactly when refreshAll ends.
+            PullToRefreshBox(
+                isRefreshing = state.pollProgress.isRunning,
+                onRefresh = viewModel::refreshAll,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag(OverviewPullToRefreshTag),
             ) {
-                if (state.servers.isEmpty()) {
-                    item(key = "empty-rack", span = { GridItemSpan(maxLineSpan) }) {
-                        ExpressiveEmptyState(
-                            icon = Icons.Rounded.Dns,
-                            title = "Your Rack is Empty",
-                            description = "Connect a Linux host, Raspberry Pi, or Docker server over SSH to inspect live telemetry and workloads.",
-                            actionLabel = "Add Your First Node",
-                            onAction = onAddNode,
-                        )
-                    }
-                } else {
-                    item(key = "cluster-hero", span = { GridItemSpan(maxLineSpan) }) {
-                        ClusterHeroCard(
-                            servers = state.servers,
-                            onlineCount = onlineCount,
-                            offlineCount = offlineCount,
-                            attentionCount = attentionCount,
-                            alertCount = state.alerts.size,
-                            isPolling = state.pollProgress.isRunning,
-                            onPollCluster = viewModel::refreshAll,
-                            onQuickSsh = onQuickSsh,
-                        )
-                    }
-
-                    item(key = "updates-card", span = { GridItemSpan(maxLineSpan) }) {
-                        UpdatesCard(
-                            state = updatesState,
-                            onScanNow = updatesViewModel::scanNow,
-                            onOpenSheet = { updatesViewModel.setShowSheet(true) },
-                        )
-                    }
-
-                    if (state.tiles.isEmpty()) {
-                        item(key = "empty-dashboard", span = { GridItemSpan(maxLineSpan) }) {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(columnCount),
+                    state = gridState,
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 104.dp),
+                    horizontalArrangement = Arrangement.spacedBy(design.cardSpacing),
+                    verticalArrangement = Arrangement.spacedBy(design.cardSpacing),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    if (state.servers.isEmpty()) {
+                        item(key = "empty-rack", span = { GridItemSpan(maxLineSpan) }) {
                             ExpressiveEmptyState(
-                                icon = Icons.Rounded.Dashboard,
-                                title = "Build This Dashboard",
-                                description = "Pin live gauges, Raspberry Pi health tiles, or container controls to this view.",
-                                actionLabel = "Add Dashboard Tile",
-                                onAction = { viewModel.setShowTilePicker(true) },
+                                icon = Icons.Rounded.Dns,
+                                title = "Your Rack is Empty",
+                                description = "Connect a Linux host, Raspberry Pi, or Docker server over SSH to inspect live telemetry and workloads.",
+                                actionLabel = "Add Your First Node",
+                                onAction = onAddNode,
                             )
                         }
                     } else {
-                        items(
-                            items = state.tiles,
-                            key = { it.id },
-                            span = { GridItemSpan(it.spanX.coerceIn(1, minOf(2, columnCount))) },
-                        ) { tile ->
-                            ReorderableItem(reorderableState, key = tile.id) { _ ->
-                                Box {
-                                    DashboardTileCard(
-                                        tile = tile,
-                                        servers = state.servers,
-                                        pinnedContainers = state.pinnedContainerStates,
-                                        refreshingPinnedServerIds = state.refreshingPinnedServerIds,
-                                        alerts = state.alerts,
-                                        prefs = state.preferences,
-                                        isEditMode = state.isEditMode,
-                                        onOpenServer = onOpenServerDetail,
-                                        onOpenTerminal = onOpenTerminal,
-                                        onContainerAction = viewModel::triggerPinnedContainer,
-                                        onRetryPinned = viewModel::retryPinnedContainers,
-                                        onToggleSpan = { viewModel.toggleTileSpan(tile) },
-                                        onDelete = { viewModel.deleteTile(tile.id) },
-                                        dragHandleModifier = if (state.isEditMode) Modifier.draggableHandle() else Modifier,
-                                    )
+                        item(key = "cluster-hero", span = { GridItemSpan(maxLineSpan) }) {
+                            ClusterHeroCard(
+                                servers = state.servers,
+                                onlineCount = onlineCount,
+                                offlineCount = offlineCount,
+                                attentionCount = attentionCount,
+                                alertCount = state.alerts.size,
+                                isPolling = state.pollProgress.isRunning,
+                                onPollCluster = viewModel::refreshAll,
+                                onQuickSsh = onQuickSsh,
+                            )
+                        }
+
+                        item(key = "updates-card", span = { GridItemSpan(maxLineSpan) }) {
+                            UpdatesCard(
+                                state = updatesState,
+                                onScanNow = updatesViewModel::scanNow,
+                                onOpenSheet = { updatesViewModel.setShowSheet(true) },
+                            )
+                        }
+
+                        if (state.tiles.isEmpty()) {
+                            item(key = "empty-dashboard", span = { GridItemSpan(maxLineSpan) }) {
+                                ExpressiveEmptyState(
+                                    icon = Icons.Rounded.Dashboard,
+                                    title = "Build This Dashboard",
+                                    description = "Pin live gauges, Raspberry Pi health tiles, or container controls to this view.",
+                                    actionLabel = "Add Dashboard Tile",
+                                    onAction = { viewModel.setShowTilePicker(true) },
+                                )
+                            }
+                        } else {
+                            items(
+                                items = state.tiles,
+                                key = { it.id },
+                                span = { GridItemSpan(it.spanX.coerceIn(1, minOf(2, columnCount))) },
+                            ) { tile ->
+                                ReorderableItem(reorderableState, key = tile.id) { _ ->
+                                    Box {
+                                        DashboardTileCard(
+                                            tile = tile,
+                                            servers = state.servers,
+                                            pinnedContainers = state.pinnedContainerStates,
+                                            refreshingPinnedServerIds = state.refreshingPinnedServerIds,
+                                            alerts = state.alerts,
+                                            prefs = state.preferences,
+                                            isEditMode = state.isEditMode,
+                                            onOpenServer = onOpenServerDetail,
+                                            onOpenTerminal = onOpenTerminal,
+                                            onContainerAction = viewModel::triggerPinnedContainer,
+                                            onRetryPinned = viewModel::retryPinnedContainers,
+                                            onToggleSpan = { viewModel.toggleTileSpan(tile) },
+                                            onDelete = { viewModel.deleteTile(tile.id) },
+                                            dragHandleModifier = if (state.isEditMode) Modifier.draggableHandle() else Modifier,
+                                        )
+                                    }
                                 }
                             }
                         }

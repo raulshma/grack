@@ -19,17 +19,22 @@ import com.raulshma.grack.core.model.SshKeyRecord
 import com.raulshma.grack.core.model.SudoAuth
 import com.raulshma.grack.core.model.TriggerSource
 import com.raulshma.grack.core.model.UserPreferences
+import com.raulshma.grack.core.model.currentTimeEpochMs
 import com.raulshma.grack.core.model.sudoSecretVaultId
 import com.raulshma.grack.core.security.BiometricGate
 import com.raulshma.grack.core.security.SecureVault
 import com.raulshma.grack.core.ssh.ContainerStateCache
 import com.raulshma.grack.core.ssh.HomelabController
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -48,6 +53,10 @@ data class ServersUiState(
     /** Feedback is addressed to its node, so a failed action cannot surface under another node. */
     val serverStatusMessages: Map<String, String> = emptyMap(),
     val testingServerIds: Set<String> = emptySet(),
+    /** Nodes with a one-shot poll in flight (the inventory pull-to-refresh gesture). */
+    val pollingServerIds: Set<String> = emptySet(),
+    /** Inventory sort selection (Phase E); applied in [servers] by [sortServersForInventory]. */
+    val sortOption: ServersSortOption = ServersSortOption.CUSTOM,
     /** Node ids that have a dedicated sudo password stored at `srv_sudo_<serverId>`. */
     val sudoSecretServerIds: Set<String> = emptySet(),
     /** A destructive widget tap awaiting in-app confirmation on the node detail (Phase 8). */
@@ -140,6 +149,7 @@ class ServersViewModel(
     private val _challenge = MutableStateFlow<HostKeyChallenge?>(null)
     private val _testMsg = MutableStateFlow<Map<String, String>>(emptyMap())
     private val _testing = MutableStateFlow<Set<String>>(emptySet())
+    private val _polling = MutableStateFlow<Set<String>>(emptySet())
 
     /** Servers whose host-key challenge the user explicitly blocked ("Block" button). */
     private val _dismissedHostKeyServerIds = MutableStateFlow<Set<String>>(emptySet())
@@ -149,6 +159,9 @@ class ServersViewModel(
 
     /** Destructive widget tap staged for in-app confirmation (Phase 8); null when none. */
     private val _pendingWidgetAction = MutableStateFlow<WidgetPendingContainerAction?>(null)
+
+    /** Inventory sort selection (Phase E); pure presentation applied in [uiState]. */
+    private val _sortOption = MutableStateFlow(ServersSortOption.CUSTOM)
 
     private val _netFiles = MutableStateFlow<Map<String, NetworkState>>(emptyMap())
     val networkFilesStates: StateFlow<Map<String, NetworkState>> = _netFiles.asStateFlow()
@@ -173,6 +186,8 @@ class ServersViewModel(
         _dismissedHostKeyServerIds,
         _sudoSecretServerIds,
         _pendingWidgetAction,
+        _polling,
+        _sortOption,
     ) { arr ->
         @Suppress("UNCHECKED_CAST")
         val runtimeMap = arr[0] as Map<String, ServerRuntimeState>
@@ -193,8 +208,13 @@ class ServersViewModel(
         val dismissedIds = arr[10] as Set<String>
         val sudoSecretIds = arr[11] as Set<String>
         val pendingWidgetAction = arr[12] as WidgetPendingContainerAction?
+        @Suppress("UNCHECKED_CAST")
+        val pollingIds = arr[13] as Set<String>
+        val sortOption = arr[14] as ServersSortOption
 
-        val all = runtimeMap.values.sortedBy { it.server.sortOrder }
+        // The base order is the stored drag order; the sort policy re-orders the snapshot for
+        // every non-Custom option (Custom is a pass-through of that base order).
+        val all = sortServersForInventory(runtimeMap.values.sortedBy { it.server.sortOrder }, sortOption)
         val visibleChallenge = (challenge ?: all.firstNotNullOfOrNull { it.pendingHostKeyChallenge })
             ?.takeIf { it.serverId !in dismissedIds }
         val dismissedChallenge = all.firstNotNullOfOrNull { rt ->
@@ -212,8 +232,10 @@ class ServersViewModel(
             dismissedHostKeyChallenge = dismissedChallenge,
             serverStatusMessages = testMessages,
             testingServerIds = testingIds,
+            pollingServerIds = pollingIds,
             sudoSecretServerIds = sudoSecretIds,
             pendingWidgetContainerAction = pendingWidgetAction,
+            sortOption = sortOption,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ServersUiState())
 
@@ -233,6 +255,46 @@ class ServersViewModel(
 
     fun setSearch(q: String) { _search.value = q }
     fun setSelectedTag(t: String) { _selectedTag.value = t }
+
+    /** Inventory sort (Phase E); selection only — the policy owns the ordering rules. */
+    fun setSortOption(option: ServersSortOption) { _sortOption.value = option }
+
+    /** Selected lookback window for the node detail History chart (Phase D). */
+    private val _metricHistoryRange = MutableStateFlow(MetricHistoryRange.LAST_HOUR)
+    val metricHistoryRange: StateFlow<MetricHistoryRange> = _metricHistoryRange.asStateFlow()
+
+    fun setMetricHistoryRange(range: MetricHistoryRange) {
+        _metricHistoryRange.value = range
+    }
+
+    /**
+     * Why continuous polling is currently suspended (app backgrounded, metered network, …);
+     * non-empty means no new samples are being recorded, which the History section surfaces
+     * as a note instead of a silently stalling chart.
+     */
+    val pollingPausedReasons: StateFlow<Set<String>> = controller.pollingGate.pausedReasons
+
+    /**
+     * Live metric history for one Node over the selected [MetricHistoryRange]: in-range
+     * samples ascending by timestamp, re-emitted on every recorded sample so the chart's
+     * right edge moves with live polls. The window start re-anchors to "now" whenever the
+     * range pill changes or the flow is (re)collected — e.g. on re-entering the detail
+     * screen. Samples are downsampled to [MetricHistoryMaxChartPoints] chart points, and
+     * [MetricHistoryState.series] is null while fewer than two samples exist (the UI shows
+     * the build-up empty state rather than a degenerate chart).
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun metricHistory(serverId: String): Flow<MetricHistoryState> =
+        _metricHistoryRange.flatMapLatest { range ->
+            repository.metricsHistoryByServer(serverId, currentTimeEpochMs() - range.durationMs)
+                .map { samples ->
+                    val charted = downsampleEvenly(samples, MetricHistoryMaxChartPoints)
+                    MetricHistoryState(
+                        samples = charted,
+                        series = buildMetricHistorySeries(charted),
+                    )
+                }
+        }
 
     private fun setServerMessage(serverId: String, message: String?) {
         _testMsg.update { current ->
@@ -389,20 +451,36 @@ class ServersViewModel(
     }
 
     fun pollServer(server: Server) {
+        // Same guard as the cluster pull-to-refresh: a poll already in flight for this node
+        // must not be doubled up by a second tap or a concurrent poll-all.
+        if (server.id in _polling.value) return
+        _polling.update { it + server.id }
         viewModelScope.launch {
-            controller.pollServerOnce(server)
-            // Surface the outcome on the detail screen (status banner), not just inside
-            // the edit sheet — pollServerOnce records failures on the runtime state.
-            val state = controller.runtimeStates.value[server.id]
-            setServerMessage(
-                server.id,
-                if (state?.lastError != null) {
-                    "Poll failed for ${server.name}: ${state.lastError}"
-                } else {
-                    "Poll finished — ${server.name} is ${state?.health?.name ?: "UNKNOWN"}"
-                },
-            )
+            try {
+                controller.pollServerOnce(server)
+                // Surface the outcome on the detail screen (status banner), not just inside
+                // the edit sheet — pollServerOnce records failures on the runtime state.
+                val state = controller.runtimeStates.value[server.id]
+                setServerMessage(
+                    server.id,
+                    if (state?.lastError != null) {
+                        "Poll failed for ${server.name}: ${state.lastError}"
+                    } else {
+                        "Poll finished — ${server.name} is ${state?.health?.name ?: "UNKNOWN"}"
+                    },
+                )
+            } finally {
+                _polling.update { it - server.id }
+            }
         }
+    }
+
+    /** Refreshes every node in the inventory — the pull-to-refresh path on the inventory pane. */
+    fun pollAllServers() {
+        if (_polling.value.isNotEmpty()) return
+        val servers = uiState.value.servers.map { it.server }
+        if (servers.isEmpty()) return
+        servers.forEach { pollServer(it) }
     }
 
     fun rebootOrShutdown(server: Server, reboot: Boolean) {

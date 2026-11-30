@@ -3,13 +3,18 @@ package com.raulshma.grack.feature.files
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.raulshma.grack.core.database.GlassrackRepository
+import com.raulshma.grack.core.model.AuditCategory
 import com.raulshma.grack.core.model.RemoteFileEntry
 import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.model.UserPreferences
+import com.raulshma.grack.core.security.BiometricGate
 import com.raulshma.grack.core.security.SecureVault
 import com.raulshma.grack.core.ssh.FileTransferProgress
 import com.raulshma.grack.core.ssh.HomelabController
 import com.raulshma.grack.core.ssh.TextFileGuard
+import com.raulshma.grack.feature.actiongate.ActionGate
+import com.raulshma.grack.feature.actiongate.GateEffect
+import com.raulshma.grack.feature.actiongate.PendingActionConfirmation
 import io.github.vinceglb.filekit.PlatformFile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -50,6 +55,9 @@ data class FilesState(
     val activeTransfers: List<ActiveFileTransfer> = emptyList(),
     /** Set when a transfer above the size threshold awaits explicit confirmation. */
     val pendingTransferConfirmation: PendingTransferConfirmation? = null,
+    /** Set when a gated file-management intent (delete/rename/move) awaits its confirmation level. */
+    val pendingConfirmation: PendingActionConfirmation? = null,
+    val isAuthenticating: Boolean = false,
     internal val filesRequestId: Long = 0L,
     internal val openFileRequestId: Long = 0L,
 )
@@ -120,11 +128,39 @@ class FilesViewModel(
     private val repository: GlassrackRepository,
     private val controller: HomelabController,
     private val vault: SecureVault,
+    /**
+     * Biometric adapter for the destructive-action confirmation gate. Defaults to one that
+     * never authenticates, so an omitted adapter fails closed: a biometric Confirmation
+     * level without hardware is refused with a BLOCKED ledger entry, never silently run.
+     */
+    private val biometrics: ActionGate.BiometricAdapter = object : ActionGate.BiometricAdapter {
+        override fun canAuthenticate(): Boolean = false
+        override suspend fun authenticate(title: String, subtitle: String): Boolean = false
+    },
     /** ContentResolver-backed streams; `null` where file transfers are unsupported (iOS). */
     private val transferStreams: TransferStreams? = null,
     /** Injected so tests can run transfers entirely on the test scheduler. */
     private val ioDispatcher: CoroutineContext = transferIoDispatcher,
 ) : ViewModel() {
+
+    /** Platform constructor: adapts the expect/actual [BiometricGate] into the gate's seam. */
+    constructor(
+        repository: GlassrackRepository,
+        controller: HomelabController,
+        vault: SecureVault,
+        biometricGate: BiometricGate,
+        transferStreams: TransferStreams?,
+    ) : this(
+        repository = repository,
+        controller = controller,
+        vault = vault,
+        biometrics = object : ActionGate.BiometricAdapter {
+            override fun canAuthenticate(): Boolean = biometricGate.canAuthenticate()
+            override suspend fun authenticate(title: String, subtitle: String): Boolean =
+                biometricGate.authenticate(title, subtitle)
+        },
+        transferStreams = transferStreams,
+    )
 
     private val _selectedServerId = MutableStateFlow<String?>(null)
 
@@ -146,6 +182,27 @@ class FilesViewModel(
 
     private val filesRequestIds = mutableMapOf<String, Long>()
     private val openFileRequestIds = mutableMapOf<String, Long>()
+
+    /**
+     * The one destructive-action gate for the Files surface: Delete, Rename and Move cross
+     * here, so the Confirmation level preference and Safe Read-Only Mode decide once, in one
+     * place, whether an intent runs, stages a dialog or is refused (BLOCKED ledger entry).
+     */
+    private val gate = ActionGate(
+        scope = viewModelScope,
+        preferences = { uiState.value.preferences },
+        biometrics = biometrics,
+        onEffect = ::applyGateEffect,
+        recordRefusal = { request, reason ->
+            controller.recordBlockedAction(
+                server = request.server,
+                category = request.category,
+                actionTitle = "Blocked ${request.actionTitle}",
+                command = request.command,
+                reason = reason,
+            )
+        },
+    )
 
     /** Live transfer jobs by transfer id; the server id prevents cross-node cancellation. */
     private val transferJobs = mutableMapOf<String, Pair<String, Job>>()
@@ -533,6 +590,223 @@ class FilesViewModel(
             }
         }
         rows.forEach { registerTransferJob(it.id, source.id, job) }
+    }
+
+    // ------------------------------------------------------------------
+    // Remote file management: New folder / Delete / Rename / Move.
+    // Create is mutating-only and runs ungated; delete, rename and move are Destructive
+    // actions and cross [gate]. Every batch keeps the copy-queue granularity: exactly one
+    // audited operation per path, refreshed listing when the batch finishes.
+    // ------------------------------------------------------------------
+
+    /** Creates a new directory under the currently browsed one after policy validation. */
+    fun createDirectory(server: Server, name: String) {
+        val validationError = remoteEntryNameError(name)
+        if (validationError != null) {
+            setFilesMessage(server.id, validationError)
+            return
+        }
+        val parent = filesState(server.id).currentPath
+        val fullPath = remotePathForUpload(parent, name)
+        viewModelScope.launch {
+            try {
+                controller.createRemoteDirectory(server, fullPath)
+                setFilesMessage(server.id, "Created folder $fullPath")
+                loadFiles(server, parent)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failed: Throwable) {
+                setFilesMessage(server.id, "Create folder failed: ${failed.message}")
+            }
+        }
+    }
+
+    /** Stages the delete of [paths] (each an absolute remote path) through the gate. */
+    fun requestDelete(server: Server, paths: List<String>) {
+        val usable = paths.filter { it != "/" }.distinct()
+        if (usable.isEmpty()) return
+        val count = usable.size
+        gate.submit(
+            PendingActionConfirmation(
+                server = server,
+                category = AuditCategory.CONFIG,
+                actionTitle = if (count == 1) "Delete ${usable.single().substringAfterLast('/')}" else "Delete $count items",
+                command = deleteCommandPreview(usable),
+                dialogTitle = if (count == 1) "Delete ${usable.single().substringAfterLast('/')}?" else "Delete $count items?",
+                dialogDescription = if (count == 1) {
+                    "Permanently removes ${usable.single()} from ${server.name}. A folder is removed with everything inside it. Deleted data cannot be recovered."
+                } else {
+                    "Permanently removes $count items from ${server.name}, folders with everything inside them. Deleted data cannot be recovered."
+                },
+                execute = { runManagedBatch(server, "Delete", usable.map { ManagedItem(it.substringAfterLast('/'), it, null) }) },
+            ),
+            destructive = true,
+        )
+    }
+
+    /** Stages renaming [path] to [newName] (same parent directory) through the gate. */
+    fun requestRename(server: Server, path: String, newName: String) {
+        val validationError = remoteEntryNameError(newName)
+        if (validationError != null) {
+            setFilesMessage(server.id, validationError)
+            return
+        }
+        val target = remotePathForUpload(parentRemotePath(path), newName)
+        if (target == path) return
+        val oldName = path.substringAfterLast('/')
+        gate.submit(
+            PendingActionConfirmation(
+                server = server,
+                category = AuditCategory.CONFIG,
+                actionTitle = "Rename $oldName -> $newName",
+                command = "sftp rename $path -> $target",
+                dialogTitle = "Rename $oldName?",
+                dialogDescription = "Renames '$path' to '$newName' on ${server.name}. " +
+                    "If that name is taken, the previous target stays at $target.bak.",
+                execute = { runManagedBatch(server, "Rename", listOf(ManagedItem(newName, path, target))) },
+            ),
+            destructive = true,
+        )
+    }
+
+    /** Stages moving [paths] into [targetDirectory] (absolute, remote) through the gate. */
+    fun requestMove(server: Server, paths: List<String>, targetDirectory: String) {
+        val directory = normalizeRemotePath(targetDirectory)
+        if (directory == null) {
+            setFilesMessage(server.id, "Move needs an absolute destination directory beginning with /")
+            return
+        }
+        val usable = paths.filter { it != "/" }.distinct()
+        if (usable.isEmpty()) return
+        // A directory moved into itself (or one of its own children) would vanish below itself.
+        val selfNested = usable.firstOrNull { path -> directory == path || directory.startsWith("$path/") }
+        if (selfNested != null) {
+            setFilesMessage(server.id, "Cannot move ${selfNested.substringAfterLast('/')} into itself")
+            return
+        }
+        // An item already sitting in the destination has no move to run; refusing the whole
+        // intent beats dispatching a self-rename onto the node.
+        val movable = usable.filter { remotePathForUpload(directory, it.substringAfterLast('/')) != it }
+        if (movable.isEmpty()) {
+            setFilesMessage(server.id, "The selected items are already in $directory")
+            return
+        }
+        val count = movable.size
+        gate.submit(
+            PendingActionConfirmation(
+                server = server,
+                category = AuditCategory.CONFIG,
+                actionTitle = if (count == 1) "Move ${movable.single().substringAfterLast('/')}" else "Move $count items",
+                command = movable.joinToString("; ") { path ->
+                    "sftp rename $path -> ${remotePathForUpload(directory, path.substringAfterLast('/'))}"
+                },
+                dialogTitle = if (count == 1) "Move ${movable.single().substringAfterLast('/')}?" else "Move $count items?",
+                dialogDescription = "Moves $count item(s) from ${movable.first().substringBeforeLast('/')} " +
+                    "to $directory on ${server.name}. An existing target is kept at <target>.bak.",
+                execute = {
+                    runManagedBatch(
+                        server,
+                        "Move",
+                        movable.map { path -> ManagedItem(path.substringAfterLast('/'), path, remotePathForUpload(directory, path.substringAfterLast('/'))) },
+                    )
+                },
+            ),
+            destructive = true,
+        )
+    }
+
+    fun confirmPendingAction() = gate.confirm()
+
+    fun dismissPendingAction() = gate.dismiss()
+
+    /** Called when the screen leaves composition; a visible confirmation is never left silently pending. */
+    fun cancelPendingActions() = gate.cancel()
+
+    private data class ManagedItem(val displayName: String, val fromPath: String, val toPath: String?)
+
+    /** The node whose staged confirmation is in flight; [GateEffect.Authenticating] targets it. */
+    private var pendingActionServerId: String? = null
+
+    private fun applyGateEffect(effect: GateEffect) {
+        when (effect) {
+            is GateEffect.Stage -> {
+                pendingActionServerId = effect.request.server.id
+                updateFiles(effect.request.server.id) {
+                    it.copy(pendingConfirmation = effect.request, statusMessage = null)
+                }
+            }
+            is GateEffect.Execute -> {
+                updateFiles(effect.request.server.id) { it.copy(pendingConfirmation = null) }
+                viewModelScope.launch { effect.request.execute() }
+            }
+            is GateEffect.Blocked -> updateFiles(effect.request.server.id) {
+                it.copy(
+                    pendingConfirmation = null,
+                    statusMessage = "Blocked: ${effect.request.actionTitle}. ${effect.reason}.",
+                )
+            }
+            is GateEffect.Cancelled -> updateFiles(effect.request.server.id) {
+                it.copy(
+                    pendingConfirmation = null,
+                    statusMessage = "Cancelled: ${effect.request.actionTitle} — ${effect.reason}.",
+                )
+            }
+            // Authenticating carries no request (biometric prompt in flight); it always
+            // belongs to the action staged above.
+            is GateEffect.Authenticating -> pendingActionServerId?.let { serverId ->
+                updateFiles(serverId) { it.copy(isAuthenticating = effect.active) }
+            }
+        }
+    }
+
+    /**
+     * Runs one audited controller operation per item (delete when [ManagedItem.toPath] is
+     * null, move otherwise), mirroring the node-copy queue: the batch stops at the first
+     * failed or cancelled item, and the listing is refreshed whatever the outcome.
+     */
+    private suspend fun runManagedBatch(server: Server, verb: String, items: List<ManagedItem>) {
+        var stopped = false
+        for (item in items) {
+            try {
+                if (item.toPath == null) {
+                    controller.deleteRemotePath(server, item.fromPath)
+                } else {
+                    controller.moveRemotePath(server, item.fromPath, item.toPath)
+                }
+            } catch (timeout: TimeoutCancellationException) {
+                setFilesMessage(server.id, "$verb timed out: ${item.displayName}")
+                stopped = true
+                break
+            } catch (cancelled: CancellationException) {
+                // Scope teardown rethrows; an explicit user cancel surfaces as a status.
+                if (!viewModelScope.isActive) throw cancelled
+                setFilesMessage(server.id, "$verb cancelled: ${item.displayName}")
+                stopped = true
+                break
+            } catch (failed: Throwable) {
+                setFilesMessage(server.id, "$verb failed: ${item.displayName} — ${failed.message}")
+                stopped = true
+                break
+            }
+        }
+        if (!stopped) {
+            setFilesMessage(
+                server.id,
+                if (items.size == 1) {
+                    "$verb completed: ${items.single().displayName}"
+                } else {
+                    "$verb completed for ${items.size} items"
+                },
+            )
+        }
+        loadFiles(server, filesState(server.id).currentPath)
+    }
+
+    /** The honest command preview for a delete confirmation: what each ledger entry will carry. */
+    private fun deleteCommandPreview(paths: List<String>): String {
+        val shown = paths.take(4).joinToString(", ")
+        val more = paths.size - 4
+        return "sftp rm $shown" + if (more > 0) " … (+$more more)" else ""
     }
 
     private fun startFileDownload(

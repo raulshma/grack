@@ -120,6 +120,7 @@ import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.model.UserPreferences
 import com.raulshma.grack.core.security.BiometricGate
 import com.raulshma.grack.core.ssh.HomelabController
+import com.raulshma.grack.feature.audit.AuditDateRange
 import com.raulshma.grack.feature.audit.AuditFilterChip
 import com.raulshma.grack.feature.audit.AuditScreen
 import com.raulshma.grack.feature.audit.AuditViewModel
@@ -127,8 +128,10 @@ import com.raulshma.grack.feature.files.FilesScreen
 import com.raulshma.grack.feature.overview.OverviewScreen
 import com.raulshma.grack.feature.overview.OverviewViewModel
 import com.raulshma.grack.feature.servers.ServersScreen
+import com.raulshma.grack.feature.servers.ServersSortOption
 import com.raulshma.grack.feature.servers.ServersViewModel
 import com.raulshma.grack.feature.servers.WidgetPendingContainerAction
+import com.raulshma.grack.feature.servers.serversSortOptionFromStored
 import com.raulshma.grack.feature.settings.SettingsScreen
 import com.raulshma.grack.feature.settings.SnippetScheduleHealth
 import com.raulshma.grack.feature.terminal.TerminalScreen
@@ -869,7 +872,7 @@ fun GlassrackApp(
 
 private enum class QuickAction { SSH, WAKE }
 
-/** Bridge the existing node search/tag ViewModel state through safe saveable identities. */
+/** Bridge the existing node search/tag/sort ViewModel state through safe saveable identities. */
 @Composable
 private fun RestorableServersScreen(
     selectedServerId: String?,
@@ -885,20 +888,29 @@ private fun RestorableServersScreen(
     val state by viewModel.uiState.collectAsState()
     var restoredQuery by rememberSaveable { mutableStateOf("") }
     var restoredTag by rememberSaveable { mutableStateOf("All") }
+    // Phase E: persisted as the option name (a plain String saveable), parsed leniently so
+    // states saved before the sort control existed — or before an enum rename — restore as
+    // Custom instead of crashing.
+    var restoredSort by rememberSaveable { mutableStateOf(ServersSortOption.CUSTOM.name) }
     var restorationReady by remember { mutableStateOf(false) }
 
     LaunchedEffect(viewModel) {
         viewModel.setSearch(restoredQuery)
         viewModel.setSelectedTag(restoredTag)
+        viewModel.setSortOption(serversSortOptionFromStored(restoredSort))
     }
-    LaunchedEffect(state.searchQuery, state.selectedTag, restorationReady) {
+    LaunchedEffect(state.searchQuery, state.selectedTag, state.sortOption, restorationReady) {
         if (!restorationReady) {
-            if (state.searchQuery == restoredQuery && state.selectedTag == restoredTag) {
+            if (state.searchQuery == restoredQuery &&
+                state.selectedTag == restoredTag &&
+                state.sortOption == serversSortOptionFromStored(restoredSort)
+            ) {
                 restorationReady = true
             }
         } else {
             restoredQuery = state.searchQuery
             restoredTag = state.selectedTag
+            restoredSort = state.sortOption.name
         }
     }
 
@@ -960,7 +972,7 @@ private fun RestorableOverviewScreen(
     )
 }
 
-/** Persist only the query and named filter; audit verification/export state stays transient. */
+/** Persist only the query, named filter, and date range; audit verification/export state stays transient. */
 @Composable
 private fun RestorableAuditScreen(
     initialSearchQuery: String?,
@@ -970,23 +982,32 @@ private fun RestorableAuditScreen(
     val state by viewModel.uiState.collectAsState()
     var restoredQuery by rememberSaveable { mutableStateOf(initialSearchQuery.orEmpty()) }
     var restoredFilterName by rememberSaveable { mutableStateOf(AuditFilterChip.ALL.name) }
+    var restoredRangeName by rememberSaveable { mutableStateOf(AuditDateRange.ANY.name) }
     val restoredFilter = remember(restoredFilterName) {
         runCatching { AuditFilterChip.valueOf(restoredFilterName) }.getOrDefault(AuditFilterChip.ALL)
+    }
+    val restoredRange = remember(restoredRangeName) {
+        runCatching { AuditDateRange.valueOf(restoredRangeName) }.getOrDefault(AuditDateRange.ANY)
     }
     var restorationReady by remember { mutableStateOf(false) }
 
     LaunchedEffect(viewModel) {
         viewModel.setSearch(restoredQuery)
         viewModel.setFilter(restoredFilter)
+        viewModel.setRange(restoredRange)
     }
-    LaunchedEffect(state.searchQuery, state.selectedFilter, restorationReady) {
+    LaunchedEffect(state.searchQuery, state.selectedFilter, state.selectedRange, restorationReady) {
         if (!restorationReady) {
-            if (state.searchQuery == restoredQuery && state.selectedFilter == restoredFilter) {
+            if (state.searchQuery == restoredQuery &&
+                state.selectedFilter == restoredFilter &&
+                state.selectedRange == restoredRange
+            ) {
                 restorationReady = true
             }
         } else {
             restoredQuery = state.searchQuery
             restoredFilterName = state.selectedFilter.name
+            restoredRangeName = state.selectedRange.name
         }
     }
 

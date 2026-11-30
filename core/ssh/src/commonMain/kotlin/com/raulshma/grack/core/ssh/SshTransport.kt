@@ -25,6 +25,14 @@ fun deployPublicKeyCommand(publicKeyOpenSsh: String): String {
     return "mkdir -p ~/.ssh && chmod 700 ~/.ssh && grep -qxF '$escaped' ~/.ssh/authorized_keys 2>/dev/null || echo '$escaped' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
 }
 
+/**
+ * The exact shell command both the Android transport executes and the controller audits for
+ * [SshSessionClient.createRemoteDirectory] (Files screen "New folder"): one `mkdir -p` so
+ * an already-existing directory is not an error and any missing parents are created on the
+ * way. The path is shell-quoted, so names with spaces or quotes stay one argument.
+ */
+fun createRemoteDirectoryCommand(remotePath: String): String = "mkdir -p ${shellQuote(remotePath)}"
+
 data class SshExecResult(
     val exitCode: Int,
     val stdout: String,
@@ -251,13 +259,40 @@ interface SshSessionClient {
         timeoutMs: Long = 15_000L,
     ): Boolean = throw UnsupportedSshOperationException("Remote rename is not supported on this platform")
 
-    /** Deletes a remote file if present (used to clean up a partial copy). */
+    /**
+     * Deletes a single remote file if present (used to clean up a partial copy). Narrow by
+     * contract: a directory path is a failure, never a silent recursive removal — tree
+     * deletion lives in [deleteRemoteTree].
+     */
     suspend fun deleteRemoteFile(
         server: Server,
         allServers: List<Server>,
         remotePath: String,
         timeoutMs: Long = 15_000L,
     ): Unit = throw UnsupportedSshOperationException("Remote delete is not supported on this platform")
+
+    /**
+     * Deletes [remotePath] whether it is a file or a directory tree (the Files screen's
+     * Delete): directories lose their children first, then the directory itself; symlinks
+     * are removed as links, a missing path is already the requested end state.
+     */
+    suspend fun deleteRemoteTree(
+        server: Server,
+        allServers: List<Server>,
+        remotePath: String,
+        timeoutMs: Long = 15_000L,
+    ): Unit = throw UnsupportedSshOperationException("Remote tree delete is not supported on this platform")
+
+    /**
+     * Creates [remotePath] and any missing parents (the [createRemoteDirectoryCommand] text
+     * is what runs), succeeding when the directory already exists. Never removes anything.
+     */
+    suspend fun createRemoteDirectory(
+        server: Server,
+        allServers: List<Server>,
+        remotePath: String,
+        timeoutMs: Long = 15_000L,
+    ): Unit = throw UnsupportedSshOperationException("Remote directory creation is not supported on this platform")
 
     suspend fun deployPublicKey(
         server: Server,

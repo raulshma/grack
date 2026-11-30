@@ -682,6 +682,11 @@ actual class PlatformSshClient actual constructor(
         hadTarget
     }
 
+    /**
+     * Deletes a single remote file if present — the narrow contract the copy cleanup
+     * relies on: a directory path must surface as an SFTP failure, never silently remove
+     * a pre-existing tree. Recursive deletion lives in [deleteRemoteTree].
+     */
     override suspend fun deleteRemoteFile(
         server: Server,
         allServers: List<Server>,
@@ -693,6 +698,56 @@ actual class PlatformSshClient actual constructor(
         } catch (missing: SftpException) {
             if (missing.id != ChannelSftp.SSH_FX_NO_SUCH_FILE) throw missing
         }
+    }
+
+    override suspend fun deleteRemoteTree(
+        server: Server,
+        allServers: List<Server>,
+        remotePath: String,
+        timeoutMs: Long,
+    ) = runSftpOperation(server, allServers, timeoutMs) { sftp ->
+        deleteSftpPathRecursively(sftp, remotePath)
+    }
+
+    /**
+     * Deletes [path] if present: plain files with `rm`, directories by deleting their
+     * children first and then `rmdir` on the (now empty) directory. A missing path is
+     * already the requested end state, so only real failures propagate.
+     */
+    private fun deleteSftpPathRecursively(sftp: ChannelSftp, path: String) {
+        val isDirectory = try {
+            sftp.lstat(path).isDir
+        } catch (missing: SftpException) {
+            if (missing.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) return
+            throw missing
+        }
+        if (!isDirectory) {
+            sftp.rm(path)
+            return
+        }
+        @Suppress("UNCHECKED_CAST")
+        val children = sftp.ls(path) as Vector<ChannelSftp.LsEntry>
+        children.forEach { child ->
+            val name = child.filename
+            if (name != "." && name != "..") {
+                deleteSftpPathRecursively(sftp, joinSftpPath(path, name))
+            }
+        }
+        sftp.rmdir(path)
+    }
+
+    private fun joinSftpPath(parent: String, name: String): String =
+        if (parent.endsWith("/")) "$parent$name" else "$parent/$name"
+
+    override suspend fun createRemoteDirectory(
+        server: Server,
+        allServers: List<Server>,
+        remotePath: String,
+        timeoutMs: Long,
+    ) {
+        // Built by the shared builder so the controller's audit records the exact
+        // command this transport executes (same seam as deployPublicKey).
+        execute(server, allServers, createRemoteDirectoryCommand(remotePath), timeoutMs)
     }
 
     /** Thin [SftpStreams] adapter over a connected [ChannelSftp]. */
