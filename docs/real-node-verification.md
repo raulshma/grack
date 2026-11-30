@@ -124,3 +124,20 @@ node confirms them.
 - [ ] Android device + node(s): `du -sk -- '<path>'` returns oneKiB figure on the user's distros (including paths with spaces/quotes), the item count parses, and folder rows show the expected on-disk size in a large tree; permission denials and missing `du` degrade to `—` without blocking browsing
 - [ ] Android device: fixed selection section remains readable at 200% font and in all three themes, with the primary CTA and destructive icon meeting contrast expectations
 - [ ] Android device + node: destination folder browser lists directories on a real node, "Use this folder" fills the typed path, and the typed path still works for manual entry
+
+## Enhancement pass IV (2026-11-30)
+
+All nine feature modules gained hermetic, testable correctness fixes (see
+`docs/enhancement-pass-iv.md`). No physical node or Android device was available for this
+pass, so the device/node-facing edges below stay open.
+
+- [ ] Android device: leaving Overview with a tile confirmation open writes exactly one BLOCKED entry and clears the retry spinner; the audit "View audit" link never points at a refused row after 60 s
+- [ ] Android device: saved inventory views restore the visible search text and tag pill, and "Clear Filters" clears health/freshness/update chips as well on a real build
+- [ ] Android device + node: creating two tunnels on different nodes with the same local port is refused on device, and the active-forward collision preflight holds
+- [ ] Android device + node: a malformed Wake-on-LAN MAC is rejected in the editor and the Wake action is unavailable for a stored invalid MAC
+- [ ] Android device: missing telemetry reads `—` rather than 0% on an OLED build, and NET_THROUGHPUT / LOAD_AVG tiles show both directions and all three windows
+- [ ] Android device: process/systemd sheets still show the refreshed PID/state, transitional units offer the correct Stop/Start pill, and the journal for one node never appears under another
+- [ ] Android device + node(s): container Stacks-only filter, image search and the invalid-regex log notice behave on a real node; follow-log truncation starts on a whole line
+- [ ] Android device + node: canonical-path refusals for delete/rename/move reach the UI as "Skipped N invalid path(s)" without an audit entry; bulk Retry leaves declined/cancelled receipts alone
+- [ ] Android device: runbook Execute becomes enabled as variables are typed, Cancel remaining settles the sheet, and the terminal snippet/parameter dialog never sends an unresolved `{{placeholder}}`
+- [ ] Android device: a tab disconnecting while a broadcast confirmation is open reports the skipped target, and a 2→1→2 pinch changes font size once without a zoom spike

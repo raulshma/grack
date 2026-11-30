@@ -1,7 +1,24 @@
 package com.raulshma.grack.feature.containers
 
+import com.raulshma.grack.core.model.ContainerImageInfo
 import com.raulshma.grack.core.model.ContainerInfo
 import com.raulshma.grack.core.model.ContainerState
+
+/** Every implemented filter must be reachable from the pill group. */
+fun visibleContainerFilters(): List<ContainerFilter> = ContainerFilter.entries.toList()
+
+/** Images follow the same search field as containers, matched across every identifier. */
+fun filterImages(images: List<ContainerImageInfo>, query: String): List<ContainerImageInfo> {
+    val needle = query.trim().lowercase()
+    if (needle.isEmpty()) return images
+    return images.filter { image ->
+        image.repoTag.lowercase().contains(needle) ||
+            image.repository.lowercase().contains(needle) ||
+            image.tag.lowercase().contains(needle) ||
+            image.id.lowercase().contains(needle) ||
+            image.digest.lowercase().contains(needle)
+    }
+}
 
 /** Presentation-only order for the container list. Stored state and the runtime are untouched. */
 enum class ContainerSortOption(val label: String) {

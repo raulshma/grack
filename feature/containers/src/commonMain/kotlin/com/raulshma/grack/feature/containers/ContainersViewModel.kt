@@ -562,11 +562,8 @@ class ContainersViewModel private constructor(
                 val result = controller.followContainerLogs(server, container) { chunk ->
                     _uiState.update { state ->
                         if (state.logsContainer?.id != container.id) return@update state
-                        val combined = state.logsText + chunk
                         state.copy(
-                            logsText = if (combined.length > MAX_FOLLOW_BUFFER_CHARS) {
-                                combined.takeLast(MAX_FOLLOW_BUFFER_CHARS)
-                            } else combined,
+                            logsText = appendLogChunk(state.logsText, chunk, MAX_FOLLOW_BUFFER_CHARS),
                         )
                     }
                 }

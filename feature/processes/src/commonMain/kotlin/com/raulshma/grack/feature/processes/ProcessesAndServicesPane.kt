@@ -117,7 +117,15 @@ fun ProcessesPane(
         filterAndSortProcesses(state.processes, state.query, state.sort, state.sortDirection)
     }
 
-    val sortOptions = remember { listOf(ProcessSort.CPU, ProcessSort.MEMORY, ProcessSort.PID) }
+    val sortOptions = remember { visibleProcessSortOptions() }
+    // Keep the detail sheet on the current snapshot for that PID; a recycled or exited PID
+    // must never keep stale metrics or offer signals against a different process.
+    val shownProc = remember(selectedProc, state.processes) {
+        resolvedSelectedProcess(selectedProc, state.processes)
+    }
+    LaunchedEffect(selectedProc, shownProc) {
+        if (selectedProc != null && shownProc == null) selectedProc = null
+    }
 
     Column(modifier = modifier.fillMaxSize()) {
         Column(
@@ -250,7 +258,7 @@ fun ProcessesPane(
         }
     }
 
-    selectedProc?.let { proc ->
+    shownProc?.let { proc ->
         ModalBottomSheet(onDismissRequest = { selectedProc = null }) {
             Column(
                 modifier = Modifier
@@ -736,25 +744,15 @@ private fun SystemdUnitGroupedRow(
         )
     }
 
-    val isActive = unit.activeState == SystemdActiveState.ACTIVE
+    val primary = serviceActionSetFor(unit.activeState)
     val actions = listOf(
-        if (isActive) {
-            ConnectedPillAction(
-                label = "Stop",
-                icon = Icons.Rounded.Stop,
-                enabled = !safeReadOnlyMode,
-                isDestructive = true,
-                onClick = { onVerb("stop") },
-            )
-        } else {
-            ConnectedPillAction(
-                label = "Start",
-                icon = Icons.Rounded.PlayArrow,
-                enabled = !safeReadOnlyMode,
-                isDestructive = false,
-                onClick = { onVerb("start") },
-            )
-        },
+        ConnectedPillAction(
+            label = if (primary.primaryIsStop) "Stop" else "Start",
+            icon = if (primary.primaryIsStop) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+            enabled = !safeReadOnlyMode,
+            isDestructive = primary.primaryIsStop,
+            onClick = { onVerb(primary.primaryVerb) },
+        ),
         ConnectedPillAction(
             label = "Restart",
             icon = Icons.Rounded.Refresh,

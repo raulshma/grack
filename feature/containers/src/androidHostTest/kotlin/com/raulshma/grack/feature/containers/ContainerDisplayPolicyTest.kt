@@ -1,5 +1,6 @@
 package com.raulshma.grack.feature.containers
 
+import com.raulshma.grack.core.model.ContainerImageInfo
 import com.raulshma.grack.core.model.ContainerInfo
 import com.raulshma.grack.core.model.ContainerState
 import org.junit.Assert.assertEquals
@@ -47,6 +48,28 @@ class ContainerDisplayPolicyTest {
         val ids = filterAndSortContainers(sample, "", ContainerFilter.ALL, ContainerSortOption.IMAGE)
             .map { it.id }
         assertEquals(listOf("c3", "c1", "c4", "c2"), ids)
+    }
+
+    @Test
+    fun everyImplementedContainerFilterIsReachable() {
+        assertEquals(ContainerFilter.entries.toList(), visibleContainerFilters())
+        val stacksOnly = filterAndSortContainers(sample, "", ContainerFilter.STACKS_ONLY)
+        val nameOrder = filterAndSortContainers(sample, "", ContainerFilter.ALL, ContainerSortOption.NAME)
+        assertEquals(nameOrder.map { it.id }, stacksOnly.map { it.id })
+    }
+
+    @Test
+    fun imageSearchMatchesRepoTagRepositoryTagIdAndDigest() {
+        val images = listOf(
+            ContainerImageInfo("sha256:aaa", "repo/nginx", "1.27", "repo/nginx:1.27", "sha256:digest-a"),
+            ContainerImageInfo("sha256:bbb", "<none>", "<none>", "<none>:<none>", "sha256:digest-b"),
+        )
+        assertEquals(images, filterImages(images, ""))
+        assertEquals(listOf(images[0]), filterImages(images, "NGINX"))
+        assertEquals(listOf(images[0]), filterImages(images, "1.27"))
+        assertEquals(listOf(images[1]), filterImages(images, "sha256:digest-b"))
+        assertEquals(listOf(images[1]), filterImages(images, "sha256:bbb"))
+        assertEquals(emptyList<ContainerImageInfo>(), filterImages(images, "postgres"))
     }
 
     @Test

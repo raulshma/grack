@@ -52,6 +52,8 @@ data class ProcessesUiState(
     val pendingConfirmation: PendingActionConfirmation? = null,
     val isAuthenticating: Boolean = false,
     val journalUnit: SystemdUnit? = null,
+    /** Full node+unit key: the VM survives node switches, a unit name alone is not identity. */
+    val journalTarget: JournalTarget? = null,
     val journalLogs: String = "",
     val isJournalLoading: Boolean = false,
     val journalFeedback: OperationFeedback? = null,
@@ -333,10 +335,12 @@ class ProcessesViewModel private constructor(
     fun openJournal(server: Server, unit: SystemdUnit) {
         journalJob?.cancel()
         journalJob = null
+        val target = journalKey(server.id, unit)
         _uiState.update { state ->
             state.copy(
                 journalUnit = unit,
-                journalLogs = if (state.journalUnit?.name == unit.name && state.journalLogs.isNotBlank()) {
+                journalTarget = target,
+                journalLogs = if (shouldReuseJournalLogs(state.journalTarget, target, state.journalLogs)) {
                     state.journalLogs
                 } else {
                     "Loading journalctl for ${unit.name}..."
@@ -350,7 +354,7 @@ class ProcessesViewModel private constructor(
             try {
                 val logs = controller.fetchJournalLogs(server, unit.name, vault)
                 _uiState.update { state ->
-                    if (state.journalUnit?.name != unit.name) state else state.copy(
+                    if (state.journalTarget != target) state else state.copy(
                         journalLogs = logs.ifBlank { "(no journal output)" },
                         journalFeedback = null,
                     )
@@ -359,7 +363,7 @@ class ProcessesViewModel private constructor(
                 throw cancel
             } catch (error: Throwable) {
                 _uiState.update { state ->
-                    if (state.journalUnit?.name != unit.name) state else state.copy(
+                    if (state.journalTarget != target) state else state.copy(
                         journalLogs = state.journalLogs.takeUnless {
                             it.isBlank() || it.startsWith("Loading journalctl for ")
                         } ?: "(journal unavailable)",
@@ -373,7 +377,7 @@ class ProcessesViewModel private constructor(
                 if (journalJob === currentJob) {
                     journalJob = null
                     _uiState.update { state ->
-                        if (state.journalUnit?.name == unit.name) state.copy(isJournalLoading = false) else state
+                        if (state.journalTarget == target) state.copy(isJournalLoading = false) else state
                     }
                 }
             }
@@ -385,7 +389,9 @@ class ProcessesViewModel private constructor(
     fun closeJournal() {
         journalJob?.cancel()
         journalJob = null
-        _uiState.update { it.copy(journalUnit = null, journalLogs = "", isJournalLoading = false, journalFeedback = null) }
+        _uiState.update {
+            it.copy(journalUnit = null, journalTarget = null, journalLogs = "", isJournalLoading = false, journalFeedback = null)
+        }
     }
 
     fun clearMessage() = _uiState.update { it.copy(feedback = null) }

@@ -249,6 +249,7 @@ fun ServersScreen(
                         selectedId = selectedServerId,
                         onSearch = viewModel::setSearch,
                         onTag = viewModel::setSelectedTag,
+                        onClearFilters = viewModel::clearInventoryFilters,
                         onSort = viewModel::setSortOption,
                         onSortDirection = viewModel::setSortDirection,
                         onSelect = onSelectServer,
@@ -315,6 +316,7 @@ fun ServersScreen(
                     selectedId = null,
                     onSearch = viewModel::setSearch,
                     onTag = viewModel::setSelectedTag,
+                    onClearFilters = viewModel::clearInventoryFilters,
                     onSort = viewModel::setSortOption,
                     onSortDirection = viewModel::setSortDirection,
                     onSelect = onSelectServer,
@@ -406,6 +408,7 @@ private fun ServersInventoryPane(
     selectedId: String?,
     onSearch: (String) -> Unit,
     onTag: (String) -> Unit,
+    onClearFilters: () -> Unit,
     onSort: (ServersSortOption) -> Unit,
     onSortDirection: (ServersSortDirection) -> Unit,
     onSelect: (String) -> Unit,
@@ -671,10 +674,7 @@ private fun ServersInventoryPane(
                         )
                         Spacer(Modifier.height(12.dp))
                         FilledTonalButton(
-                            onClick = {
-                                onSearch("")
-                                onTag("All")
-                            },
+                            onClick = onClearFilters,
                             shape = RoundedCornerShape(999.dp),
                         ) {
                             Text("Clear Filters")
@@ -1640,8 +1640,8 @@ private fun ServerOverviewTab(
                 ) {
                     OverviewStatTile(
                         label = "CPU",
-                        value = Formatters.formatPercent(metric?.cpuPct ?: 0f),
-                        subtitle = "Load ${metric?.load1m ?: 0f}",
+                        value = TelemetryDisplayPolicy.percentOrDash(metric?.cpuPct),
+                        subtitle = "Load ${TelemetryDisplayPolicy.loadOrDash(metric?.load1m)}",
                         icon = Icons.Rounded.Speed,
                         badgeShape = ExpressiveBadgeShape.Cookie9Sided,
                         containerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -1650,7 +1650,7 @@ private fun ServerOverviewTab(
                     )
                     OverviewStatTile(
                         label = "Memory",
-                        value = Formatters.formatPercent(metric?.memPct ?: 0f),
+                        value = TelemetryDisplayPolicy.percentOrDash(metric?.memPct),
                         subtitle = "${Formatters.formatBytes(metric?.memUsedBytes ?: 0L, prefs.storageUnit)} / ${Formatters.formatBytes(metric?.memTotalBytes ?: 0L, prefs.storageUnit)}",
                         icon = Icons.Rounded.Memory,
                         badgeShape = ExpressiveBadgeShape.Cookie7Sided,
@@ -1696,20 +1696,23 @@ private fun ServerOverviewTab(
                 ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                     WavyMetricBar(
                         label = "CPU Total",
-                        valueText = Formatters.formatPercent(metric?.cpuPct ?: 0f),
-                        fraction = (metric?.cpuPct ?: 0f) / 100f,
+                        valueText = TelemetryDisplayPolicy.percentOrDash(metric?.cpuPct),
+                        fraction = TelemetryDisplayPolicy.fractionForBar(metric?.cpuPct),
                         accentColor = accent,
                     )
                     Spacer(Modifier.height(10.dp))
                     WavyMetricBar(
                         label = "Memory",
                         valueText = "${Formatters.formatBytes(metric?.memUsedBytes ?: 0L, prefs.storageUnit)} / ${Formatters.formatBytes(metric?.memTotalBytes ?: 0L, prefs.storageUnit)}",
-                        fraction = (metric?.memPct ?: 0f) / 100f,
+                        fraction = TelemetryDisplayPolicy.fractionForBar(metric?.memPct),
                         accentColor = design.statusActive,
                     )
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        text = "Load ${metric?.load1m ?: 0f} / ${metric?.load5m ?: 0f} / ${metric?.load15m ?: 0f} · Uptime ${Formatters.formatUptime(metric?.uptimeSec ?: 0L)}",
+                        text = "Load ${TelemetryDisplayPolicy.loadOrDash(metric?.load1m)} / " +
+                            "${TelemetryDisplayPolicy.loadOrDash(metric?.load5m)} / " +
+                            "${TelemetryDisplayPolicy.loadOrDash(metric?.load15m)} · " +
+                            if (metric == null) "Uptime —" else "Uptime ${Formatters.formatUptime(metric.uptimeSec)}",
                         style = MaterialTheme.typography.labelMedium.merge(design.monoNumericStyle),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -3247,12 +3250,15 @@ internal fun AddEditServerSheet(
                 )
                 Spacer(Modifier.height(10.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val macError = errorFor(ServerEditorField.MAC_ADDRESS)
                     OutlinedTextField(
                         value = macAddress,
                         onValueChange = { macAddress = it },
                         label = { Text("MAC Address for Wake-on-LAN (optional)") },
                         singleLine = true,
                         enabled = !saving,
+                        isError = macError != null,
+                        supportingText = macError?.let { { Text(it) } },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     val pollIntervalError = errorFor(ServerEditorField.POLL_INTERVAL)

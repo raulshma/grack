@@ -560,7 +560,8 @@ fun TerminalScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
                             text = if (state.broadcastEnabled) {
-                                "Broadcast ready: ${state.tabs.size} tabs — ${state.tabs.joinToString { it.title }}"
+                                "Broadcast ready: ${connectedBroadcastTargets(state.tabs).size} of ${state.tabs.size} tabs — " +
+                                    connectedBroadcastTargets(state.tabs).joinToString { it.name }
                             } else {
                                 "Broadcast input and keys will ask for confirmation."
                             },
@@ -1016,6 +1017,7 @@ fun TerminalScreen(
     }
 
     state.pendingConfirmation?.let { pending ->
+        val delivery = reconcileConfirmationTargets(pending, state.tabs)
         val title = when (pending.kind) {
             TerminalConfirmationKind.SNIPPET -> "Confirm snippet · ${pending.snippetName.orEmpty()}"
             TerminalConfirmationKind.BROADCAST_INPUT,
@@ -1040,8 +1042,15 @@ fun TerminalScreen(
                             style = MaterialTheme.typography.bodyMedium.merge(design.monoNumericStyle),
                         )
                     }
+                    if (!delivery.complete) {
+                        Text(
+                            text = "${delivery.skippedTabIds.size} target(s) no longer connected and will be skipped",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
                     Text(
-                        text = "Targets (${pending.targetTabIds.size}): ${pending.targetNames.joinToString()}",
+                        text = "Targets (${delivery.targetTabIds.size}): ${delivery.targetTabIds.map { id -> state.tabs.firstOrNull { it.tabId == id }?.title ?: id }.joinToString()}",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     if (pending.kind != TerminalConfirmationKind.SNIPPET) {
@@ -1092,6 +1101,7 @@ fun TerminalScreen(
             confirmButton = {
                 Button(
                     onClick = { viewModel.submitSnippetWithVars(values.toMap()) },
+                    enabled = vars.all { !values[it].isNullOrBlank() },
                     shape = RoundedCornerShape(999.dp),
                 ) {
                     Text("Run")

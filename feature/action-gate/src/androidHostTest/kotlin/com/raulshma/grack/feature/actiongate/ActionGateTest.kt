@@ -166,6 +166,115 @@ class ActionGateTest {
     }
 
     @Test
+    fun aSecondSubmitWhileAConfirmationIsStagedIsBusyEvenInSafeMode() = runTest {
+        val effects = mutableListOf<GateEffect>()
+        val refusals = mutableListOf<String>()
+        var prefs = UserPreferences()
+        val gate = ActionGate(
+            scope = this,
+            preferences = { prefs },
+            biometrics = Biometrics(),
+            onEffect = { effects += it },
+            recordRefusal = { _, reason -> refusals += reason },
+        )
+
+        gate.submit(request("Stop web"), destructive = true)
+        // Safe Read-Only Mode is switched on while the first dialog is still open.
+        prefs = UserPreferences(safeReadOnlyMode = true)
+        gate.submit(request("Stop db"), destructive = true)
+        runCurrent()
+
+        assertEquals(1, effects.count { it is GateEffect.Stage })
+        assertEquals(1, effects.count { it is GateEffect.BusyRefusal })
+        // A Blocked effect would make adapters clear the still-staged first confirmation.
+        assertEquals(0, effects.count { it is GateEffect.Blocked })
+        assertEquals(
+            listOf("Another destructive action is already awaiting confirmation"),
+            refusals,
+        )
+        assertEquals("Stop web", effects.filterIsInstance<GateEffect.Stage>().single().request.actionTitle)
+        gate.dispose()
+    }
+
+    @Test
+    fun gateSubmissionChecksBusyBeforeSafeMode() {
+        val safe = UserPreferences(safeReadOnlyMode = true)
+        assertEquals(GateSubmission.BUSY, gateSubmission(safe, true, pending = true, authenticating = false))
+        assertEquals(GateSubmission.BUSY, gateSubmission(safe, true, pending = false, authenticating = true))
+        assertEquals(GateSubmission.SAFE_MODE, gateSubmission(safe, true, pending = false, authenticating = false))
+        assertEquals(
+            GateSubmission.CONFIRM_DIALOG,
+            gateSubmission(UserPreferences(), true, pending = false, authenticating = false),
+        )
+        assertEquals(
+            GateSubmission.EXECUTE,
+            gateSubmission(UserPreferences(), false, pending = false, authenticating = false),
+        )
+        assertEquals(
+            GateSubmission.BIOMETRIC,
+            gateSubmission(
+                UserPreferences(destructiveConfirmation = ConfirmationLevel.BIOMETRIC),
+                true,
+                pending = false,
+                authenticating = false,
+            ),
+        )
+    }
+
+    @Test
+    fun disposeAuditsAStagedConfirmationInsteadOfSilentlyDroppingIt() = runTest {
+        val effects = mutableListOf<GateEffect>()
+        val refusals = mutableListOf<String>()
+        val gate = ActionGate(
+            scope = this,
+            preferences = { UserPreferences() },
+            biometrics = Biometrics(),
+            onEffect = { effects += it },
+            recordRefusal = { _, reason -> refusals += reason },
+        )
+
+        gate.submit(request(), destructive = true)
+        gate.dispose()
+        runCurrent()
+        gate.dispose()
+        runCurrent()
+
+        assertEquals(1, effects.count { it is GateEffect.Cancelled })
+        assertEquals(
+            listOf("Confirmation screen closed before approval"),
+            refusals,
+        )
+    }
+
+    @Test
+    fun disposeAuditsAnInFlightBiometricConfirmation() = runTest {
+        val effects = mutableListOf<GateEffect>()
+        val refusals = mutableListOf<String>()
+        val biometrics = object : ActionGate.BiometricAdapter {
+            override fun canAuthenticate(): Boolean = true
+            override suspend fun authenticate(title: String, subtitle: String): Boolean {
+                kotlinx.coroutines.awaitCancellation()
+            }
+        }
+        val gate = ActionGate(
+            scope = this,
+            preferences = { UserPreferences(destructiveConfirmation = ConfirmationLevel.BIOMETRIC) },
+            biometrics = biometrics,
+            onEffect = { effects += it },
+            recordRefusal = { _, reason -> refusals += reason },
+        )
+
+        gate.submit(request(), destructive = true)
+        runCurrent()
+        gate.dispose()
+        runCurrent()
+
+        assertEquals(1, effects.count { it is GateEffect.Cancelled })
+        assertEquals(1, effects.count { it is GateEffect.Authenticating && !it.active })
+        assertEquals(listOf("Biometric confirmation cancelled"), refusals)
+    }
+
+    @Test
     fun busyGateReasonNamesTheBlockingState() {
         assertEquals(null, busyGateReason(pending = false, authenticating = false))
         assertEquals(

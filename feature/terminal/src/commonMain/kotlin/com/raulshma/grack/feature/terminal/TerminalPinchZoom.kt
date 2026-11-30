@@ -3,9 +3,7 @@ package com.raulshma.grack.feature.terminal
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
-import kotlin.math.hypot
 
 /**
  * Pinch-to-zoom observer for the terminal surface (Phase F).
@@ -28,30 +26,18 @@ fun Modifier.terminalPinchZoom(onPinchSettled: (scale: Float) -> Unit): Modifier
         Modifier.pointerInput(onPinchSettled) {
             awaitEachGesture {
                 awaitFirstDown(requireUnconsumed = false)
-                var tracking = false
-                var previousDistance = 0f
-                var accumulatedScale = 1f
+                val tracker = PinchScaleTracker()
                 while (true) {
                     val event = awaitPointerEvent()
                     val pressed = event.changes.filter { it.pressed }
-                    if (pressed.size >= 2) {
-                        val distance = pressed[0].position.distanceTo(pressed[1].position)
-                        when {
-                            !tracking -> {
-                                tracking = true
-                                accumulatedScale = 1f
-                            }
-                            previousDistance > 0f && distance > 0f -> accumulatedScale *= distance / previousDistance
-                        }
-                        previousDistance = distance
+                    val positions = pressed.map { PinchPoint(it.position.x, it.position.y) }
+                    val settled = tracker.onFrame(positions, allReleased = event.changes.all { !it.pressed })
+                    if (settled != null) {
+                        onPinchSettled(settled)
+                        break
                     }
                     if (event.changes.all { !it.pressed }) break
-                }
-                if (tracking && accumulatedScale != 1f) {
-                    onPinchSettled(accumulatedScale)
                 }
             }
         },
     )
-
-private fun Offset.distanceTo(other: Offset): Float = hypot(x - other.x, y - other.y)

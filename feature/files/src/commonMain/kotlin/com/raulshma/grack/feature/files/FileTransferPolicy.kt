@@ -52,6 +52,17 @@ fun collisionConsentIsValid(
     return consentedCollisionPaths == collisions
 }
 
+/**
+ * A picked file's display name is used verbatim as a remote path segment. A blank or unsafe
+ * name would otherwise produce `/dir/` (a directory) or a nested/malformed destination that
+ * preflight checks against the wrong parent.
+ */
+fun safeTransferFileName(raw: String?, fallback: String = "file"): String =
+    raw?.trim()?.takeIf {
+        it.isNotBlank() && it != "." && it != ".." &&
+            it.none { c -> c == '/' || c == '\\' || c.isISOControl() }
+    } ?: fallback
+
 /** Keep session transfer history and visible transfer rows bounded. */
 const val MAX_RETAINED_TRANSFER_RECEIPTS = 100
 const val MAX_ACTIVE_TRANSFER_ROWS = 50

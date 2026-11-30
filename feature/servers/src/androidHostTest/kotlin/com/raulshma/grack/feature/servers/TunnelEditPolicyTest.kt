@@ -19,6 +19,19 @@ class TunnelEditPolicyTest {
     }
 
     @Test
+    fun creationAppliesTheSameHostWidePortPreflight() {
+        val candidate = saved.copy(id = "new", serverId = "srv-3", label = "new", localPort = 8080)
+        val decision = preflightTunnelCreation(candidate, listOf(saved), emptyMap())
+        assertTrue(decision is TunnelEditDecision.Rejected)
+        assertTrue((decision as TunnelEditDecision.Rejected).reason.contains("8080"))
+
+        val free = preflightTunnelCreation(candidate.copy(localPort = 9090), listOf(saved), emptyMap())
+        assertEquals(TunnelEditDecision.Allowed, free)
+        val live = preflightTunnelCreation(candidate.copy(localPort = 9090), listOf(saved), mapOf("live" to 9090))
+        assertTrue(live is TunnelEditDecision.Rejected)
+    }
+
+    @Test
     fun editingTheSameTunnelExcludesItsOwnPort() {
         assertEquals(TunnelEditDecision.Allowed, preflightTunnelPort(saved, listOf(saved), emptyMap()))
     }

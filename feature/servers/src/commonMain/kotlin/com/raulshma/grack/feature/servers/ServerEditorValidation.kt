@@ -47,6 +47,19 @@ enum class ServerEditorField {
     SUDO_AUTH,
     SUDO_PASSWORD,
     POLL_INTERVAL,
+    MAC_ADDRESS,
+}
+
+/** Six colon- or hyphen-separated hex octets, or a plain 12-hex form (Wake-on-LAN). */
+internal fun isValidWolMac(raw: String): Boolean {
+    val value = raw.trim()
+    if (value.isEmpty()) return false
+    val octets = when {
+        value.contains(':') -> value.split(':')
+        value.contains('-') -> value.split('-')
+        else -> if (value.length == 12) value.chunked(2) else listOf(value)
+    }
+    return octets.size == 6 && octets.all { it.length == 2 && hexGroupPattern.matches(it) }
 }
 
 data class ServerEditorValidation(
@@ -111,6 +124,10 @@ fun validateServerEditorDraft(
     ) {
         errors[ServerEditorField.POLL_INTERVAL] =
             "Poll interval must be from $MIN_SERVER_POLL_INTERVAL_SEC to $MAX_SERVER_POLL_INTERVAL_SEC seconds"
+    }
+    if (draft.macAddress.isNotBlank() && !isValidWolMac(draft.macAddress)) {
+        errors[ServerEditorField.MAC_ADDRESS] =
+            "Use six colon- or hyphen-separated hex octets (for example AA:BB:CC:DD:EE:FF)"
     }
 
     val hasLoginPassword = !draft.clearLoginPassword &&

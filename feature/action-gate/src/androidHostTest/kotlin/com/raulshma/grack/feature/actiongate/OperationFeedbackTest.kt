@@ -1,0 +1,70 @@
+package com.raulshma.grack.feature.actiongate
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** The feedback contract shared by every gated action's ViewModel. */
+class OperationFeedbackTest {
+
+    private val primary = OperationFeedback(OperationOutcome.TERMINAL_FAILURE, "Stop failed")
+
+    @Test
+    fun refreshRetryWinsWhenItOffersOne() {
+        var primaryCalls = 0
+        var refreshCalls = 0
+        val withPrimaryRetry = primary.copy(onRetry = { primaryCalls++; Unit })
+        val refresh = OperationFeedback(
+            OperationOutcome.RETRYABLE_FAILURE,
+            "Refresh failed",
+            onRetry = { refreshCalls++; Unit },
+        )
+
+        val merged = withPrimaryRetry.withRefreshFailure(refresh, hasLastGoodData = true)
+
+        assertTrue(merged.refreshFailed)
+        assertTrue(merged.message.contains("Stop failed"))
+        assertTrue(merged.message.contains("Refresh failed"))
+        assertTrue(merged.message.contains("Showing last-known data"))
+        merged.onRetry?.invoke()
+        assertEquals(1, refreshCalls)
+        assertEquals(0, primaryCalls)
+    }
+
+    @Test
+    fun primaryRetrySurvivesARefreshThatOffersNone() {
+        var calls = 0
+        val retry: () -> Unit = { calls++ }
+        val merged = primary.copy(onRetry = retry).withRefreshFailure(
+            OperationFeedback(OperationOutcome.TIMED_OUT, "Refresh timed out"),
+            hasLastGoodData = false,
+        )
+
+        assertSame(retry, merged.onRetry)
+        merged.onRetry?.invoke()
+        assertEquals(1, calls)
+        assertFalse(merged.message.contains("Showing last-known data"))
+        // The refresh failure is still stated honestly even though no retry is offered.
+        assertTrue(merged.message.contains("Refresh timed out"))
+    }
+
+    @Test
+    fun noRetryOnEitherSideStaysNull() {
+        val merged = primary.withRefreshFailure(
+            OperationFeedback(OperationOutcome.RETRYABLE_FAILURE, "Refresh failed"),
+            hasLastGoodData = false,
+        )
+        assertNull(merged.onRetry)
+        assertTrue(merged.refreshFailed)
+    }
+
+    @Test
+    fun operationDetailSanitizesAndCollapsesOutput() {
+        assertEquals("docker stop web", operationDetail("  docker stop web \n"))
+        assertEquals("", operationDetail(" \n\t "))
+        assertEquals("a b c", operationDetail("a\nb\n\nc"))
+    }
+}

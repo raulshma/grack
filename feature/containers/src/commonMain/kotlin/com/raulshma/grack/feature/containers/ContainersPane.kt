@@ -151,6 +151,9 @@ fun ContainersPane(
         )
     }
     val totalContainers = state.stacks.sumOf { it.totalCount } + state.standalone.size
+    val filteredImages = remember(state.images, state.searchQuery) {
+        filterImages(state.images, state.searchQuery)
+    }
 
     Column(modifier = modifier.fillMaxSize()) {
         Column(
@@ -171,12 +174,8 @@ fun ContainersPane(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 ExpressiveSegmentedPillGroup(
-                    options = listOf(
-                        ContainerFilter.ALL,
-                        ContainerFilter.RUNNING,
-                        ContainerFilter.STOPPED,
-                    ),
-                    selected = if (state.filter == ContainerFilter.STACKS_ONLY) ContainerFilter.ALL else state.filter,
+                    options = visibleContainerFilters(),
+                    selected = state.filter,
                     onSelected = viewModel::setFilter,
                     label = { filter ->
                         when (filter) {
@@ -263,7 +262,7 @@ fun ContainersPane(
                     )
                 }
             }
-            filteredStacks.isEmpty() && filteredStandalone.isEmpty() && !state.isLoading -> {
+            filteredStacks.isEmpty() && filteredStandalone.isEmpty() && filteredImages.isEmpty() && !state.isLoading -> {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -371,8 +370,8 @@ fun ContainersPane(
                         }
                     }
 
-                    if (state.images.isNotEmpty()) {
-                        val sortedImages = state.images
+                    if (filteredImages.isNotEmpty()) {
+                        val sortedImages = filteredImages
                             .sortedWith(compareByDescending<ContainerImageInfo> { !it.dangling }.thenBy { it.repoTag })
                         item(key = "images-header") {
                             ExpressiveSectionHeader(
@@ -592,8 +591,19 @@ fun ContainersPane(
                     )
                 }
 
-                val shownLines = remember(state.logsText, logSearch, state.logsRegexEnabled) {
-                    filterLogLines(state.logsText, logSearch, state.logsRegexEnabled)
+                val logFilterResult = remember(state.logsText, logSearch, state.logsRegexEnabled) {
+                    filterLogLinesDetailed(state.logsText, logSearch, state.logsRegexEnabled)
+                }
+                val shownLines = when (logFilterResult) {
+                    is LogLineFilterResult.Filtered -> logFilterResult.text
+                    is LogLineFilterResult.InvalidPattern -> logFilterResult.text
+                }
+                if (logFilterResult is LogLineFilterResult.InvalidPattern) {
+                    Text(
+                        text = logFilterResult.reason,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
                 }
 
                 // Chase the tail while following and auto-scroll is active.
@@ -822,21 +832,12 @@ private data class ContainerPillAction(
 private fun execShellCommand(container: ContainerInfo): String =
     "${container.runtime.binaryName} exec -it ${container.name} sh\n"
 
-/** Filters log lines for the logs sheet: plain substring, or a (case-insensitive) regex when enabled. */
-internal fun filterLogLines(logsText: String, query: String, regexEnabled: Boolean): String {
-    if (query.isBlank()) return logsText
-    val regex = if (regexEnabled) {
-        runCatching { Regex(query, RegexOption.IGNORE_CASE) }.getOrNull()
-    } else {
-        null
+/** Filters log lines for the logs sheet; an invalid regex keeps the unfiltered text. */
+internal fun filterLogLines(logsText: String, query: String, regexEnabled: Boolean): String =
+    when (val result = filterLogLinesDetailed(logsText, query, regexEnabled)) {
+        is LogLineFilterResult.Filtered -> result.text
+        is LogLineFilterResult.InvalidPattern -> result.text
     }
-    return logsText.lines().filter { line ->
-        when (regex) {
-            null -> line.contains(query, ignoreCase = true)
-            else -> regex.containsMatchIn(line)
-        }
-    }.joinToString("\n")
-}
 
 /**
  * Small expressive toggle pill used beside the logs filter for the Regex and Wrap switches.

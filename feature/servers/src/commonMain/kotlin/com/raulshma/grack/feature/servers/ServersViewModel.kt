@@ -534,7 +534,18 @@ class ServersViewModel(
     }
 
     fun applySavedView(view: SavedInventoryView) {
+        // The search field and tag pill read these flows; syncing only the filters would show
+        // stale chrome over a differently filtered list.
+        _search.value = view.searchQuery
+        _selectedTag.value = view.selectedTag
         _inventoryFilters.value = view.toFilters()
+    }
+
+    /** "No Matching Nodes" recovery clears all five dimensions, including outcome/freshness. */
+    fun clearInventoryFilters() {
+        _search.value = ""
+        _selectedTag.value = "All"
+        _inventoryFilters.value = InventoryFilters()
     }
 
     fun saveCurrentView(name: String) {
@@ -859,17 +870,30 @@ class ServersViewModel(
             setNetworkFilesMessage(serverId, "Tunnel needs a remote host and ports from 1 to 65535")
             return
         }
+        val activePorts = _netFiles.value.values.flatMap { state ->
+            state.tunnelStates.mapNotNull { (id, runtime) ->
+                runtime.boundLocalPort?.let { id to it }
+            }
+        }.toMap()
+        var id: String
+        do {
+            id = "tun-${Random.nextInt(10000, 99999)}"
+        } while (uiState.value.tunnels.any { it.id == id })
+        val candidate = PortForwardTunnel(
+            id = id,
+            serverId = serverId,
+            label = label.ifBlank { "Port $remotePort" },
+            localPort = localPort,
+            remoteHost = remoteHost.trim(),
+            remotePort = remotePort,
+        )
+        val reason = (preflightTunnelCreation(candidate, uiState.value.tunnels, activePorts) as? TunnelEditDecision.Rejected)?.reason
+        if (reason != null) {
+            setNetworkFilesMessage(serverId, reason)
+            return
+        }
         viewModelScope.launch {
-            repository.upsertTunnel(
-                PortForwardTunnel(
-                    id = "tun-${Random.nextInt(10000, 99999)}",
-                    serverId = serverId,
-                    label = label.ifBlank { "Port $remotePort" },
-                    localPort = localPort,
-                    remoteHost = remoteHost.trim(),
-                    remotePort = remotePort,
-                ),
-            )
+            repository.upsertTunnel(candidate)
             setNetworkFilesMessage(serverId, "Saved tunnel definition. Start it explicitly when needed.")
         }
     }

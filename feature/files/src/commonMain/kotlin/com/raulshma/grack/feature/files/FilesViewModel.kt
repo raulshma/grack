@@ -176,6 +176,14 @@ data class FileTransferReceipt(
     val retryable: Boolean get() = outcome != FileTransferOutcome.SUCCESS && retry != null
 }
 
+/**
+ * Bulk retry is for transport failures only. A SKIPPED receipt means the user declined an
+ * overwrite, CANCELLED/BLOCKED mean the user or the gate stopped it — one bulk tap must never
+ * silently re-run those intents. Per-row retry remains available for all of them.
+ */
+fun FileTransferReceipt.isBulkRetryEligible(): Boolean =
+    retry != null && (outcome == FileTransferOutcome.FAILED || outcome == FileTransferOutcome.TIMEOUT)
+
 /** Files above 100 MB need an explicit confirmation dialog before a transfer starts. */
 const val LARGE_TRANSFER_CONFIRM_BYTES: Long = 100L * 1024 * 1024
 
@@ -703,7 +711,7 @@ class FilesViewModel(
             var localName: String? = null
             var size: Long? = null
             try {
-                localName = withContext(ioDispatcher) { streams.displayName(source) }
+                localName = safeTransferFileName(withContext(ioDispatcher) { streams.displayName(source) })
                 size = withContext(ioDispatcher) { streams.sizeOf(source) }
                 preflightFileUpload(server, source, directory, localName, size)
             } catch (cancelled: CancellationException) {
@@ -902,7 +910,7 @@ class FilesViewModel(
             return
         }
         val targets = sourcePaths.distinct().map { sourcePath ->
-            val name = sourcePath.substringAfterLast('/')
+            val name = safeTransferFileName(sourcePath.substringAfterLast('/'))
             TransferTarget(
                 targetPath = remotePathForUpload(directory, name),
                 sourcePath = sourcePath,
@@ -1212,7 +1220,10 @@ class FilesViewModel(
 
     /** Stages the delete of [paths] (each an absolute remote path) through the gate. */
     fun requestDelete(server: Server, paths: List<String>) {
-        val usable = paths.filter { it != "/" }.distinct()
+        val (usable, rejected) = RemoteManagePolicy.canonicalPaths(paths)
+        if (rejected.isNotEmpty()) {
+            setFilesMessage(server.id, "Skipped ${rejected.size} invalid path(s)")
+        }
         if (usable.isEmpty()) return
         val count = usable.size
         gate.submit(
@@ -1235,24 +1246,29 @@ class FilesViewModel(
 
     /** Stages renaming [path] to [newName] (same parent directory) through the gate. */
     fun requestRename(server: Server, path: String, newName: String) {
+        val source = RemoteManagePolicy.canonicalPath(path)
+        if (source == null) {
+            setFilesMessage(server.id, "Cannot rename an invalid or non-canonical path")
+            return
+        }
         val validationError = remoteEntryNameError(newName)
         if (validationError != null) {
             setFilesMessage(server.id, validationError)
             return
         }
-        val target = remotePathForUpload(parentRemotePath(path), newName)
-        if (target == path) return
-        val oldName = path.substringAfterLast('/')
+        val target = remotePathForUpload(parentRemotePath(source), newName)
+        if (target == source) return
+        val oldName = source.substringAfterLast('/')
         gate.submit(
             PendingActionConfirmation(
                 server = server,
                 category = AuditCategory.CONFIG,
                 actionTitle = "Rename $oldName -> $newName",
-                command = "sftp rename $path -> $target",
+                command = "sftp rename $source -> $target",
                 dialogTitle = "Rename $oldName?",
-                dialogDescription = "Renames '$path' to '$newName' on ${server.name}. " +
+                dialogDescription = "Renames '$source' to '$newName' on ${server.name}. " +
                     "If that name is taken, the previous target stays at $target.bak.",
-                execute = { runManagedBatch(server, "Rename", listOf(ManagedItem(newName, path, target))) },
+                execute = { runManagedBatch(server, "Rename", listOf(ManagedItem(newName, source, target))) },
             ),
             destructive = true,
         )
@@ -1260,12 +1276,16 @@ class FilesViewModel(
 
     /** Stages moving [paths] into [targetDirectory] (absolute, remote) through the gate. */
     fun requestMove(server: Server, paths: List<String>, targetDirectory: String) {
-        val directory = normalizeRemotePath(targetDirectory)
+        val trimmedDirectory = targetDirectory.trim().trimEnd('/').ifEmpty { "/" }
+        val directory = normalizeRemotePath(trimmedDirectory)?.takeIf { it == trimmedDirectory }
         if (directory == null) {
             setFilesMessage(server.id, "Move needs an absolute destination directory beginning with /")
             return
         }
-        val usable = paths.filter { it != "/" }.distinct()
+        val (usable, rejected) = RemoteManagePolicy.canonicalPaths(paths)
+        if (rejected.isNotEmpty()) {
+            setFilesMessage(server.id, "Skipped ${rejected.size} invalid path(s)")
+        }
         if (usable.isEmpty()) return
         // A directory moved into itself (or one of its own children) would vanish below itself.
         val selfNested = usable.firstOrNull { path -> directory == path || directory.startsWith("$path/") }
@@ -1531,7 +1551,7 @@ class FilesViewModel(
      * Downloads deliberately need a fresh SAF destination, so they stay individual actions.
      */
     fun retryFailedTransfers() {
-        val failed = _transferReceipts.value.filter { it.retryable }
+        val failed = _transferReceipts.value.filter { it.isBulkRetryEligible() }
         if (failed.isEmpty()) return
         failed.groupBy { it.serverId }.forEach { (serverId, receipts) ->
             val downloads = receipts.count { it.retry is FileTransferRetryPayload.Download }

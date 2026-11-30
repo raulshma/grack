@@ -7,6 +7,7 @@ import com.raulshma.grack.core.model.ActiveJob
 import com.raulshma.grack.core.model.AppAlert
 import com.raulshma.grack.core.model.AuditCategory
 import com.raulshma.grack.core.model.AuditEntry
+import com.raulshma.grack.core.model.AuditOutcome
 import com.raulshma.grack.core.model.ContainerAction
 import com.raulshma.grack.core.model.ContainerInfo
 import com.raulshma.grack.core.model.ContainerRuntime
@@ -46,6 +47,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import kotlin.random.Random
 
 /** Last-good container data is deliberately separate from a failed/empty fetch. */
@@ -273,6 +275,20 @@ internal fun telemetryStatusLabel(runtime: ServerRuntimeState?, nowEpochMs: Long
     TelemetryFreshness.FRESH -> Formatters.formatWidgetAge(runtime?.latestMetric?.timestampEpochMs, nowEpochMs)
 }
 
+/** A throughput tile shows both directions; upload must not be hidden behind the download arrow. */
+internal fun formatNetworkThroughput(metric: MetricSnapshot): String =
+    "↓ ${Formatters.formatBitrate(metric.netRxBps)} · ↑ ${Formatters.formatBitrate(metric.netTxBps)}"
+
+/** Load is a three-window average; raw floats expose long machine-dependent decimals. */
+internal fun formatLoadAverage(metric: MetricSnapshot): String {
+    fun window(value: Float): String {
+        if (!value.isFinite()) return "—"
+        val rounded = (value * 100f).roundToInt() / 100f
+        return rounded.toString()
+    }
+    return "1m ${window(metric.load1m)} · 5m ${window(metric.load5m)} · 15m ${window(metric.load15m)}"
+}
+
 /** Formats a supported metric without converting absent telemetry or unsupported probes to zero. */
 internal fun formatMetricValue(
     kind: MetricKind,
@@ -295,13 +311,13 @@ internal fun formatMetricValue(
             Formatters.formatTemperature(it, preferences.temperatureUnit)
         } ?: "Unknown"
         MetricKind.UPTIME -> if (metric.uptimeSec > 0L) Formatters.formatUptime(metric.uptimeSec) else "Unknown"
-        MetricKind.LOAD_AVG -> metric.load1m.toString()
+        MetricKind.LOAD_AVG -> formatLoadAverage(metric)
         MetricKind.CONTAINER_COUNT -> if (server?.capabilities?.hasDocker == true || server?.capabilities?.hasPodman == true) {
             "${metric.runningContainers}/${metric.totalContainers}"
         } else {
             "Unknown"
         }
-        MetricKind.NET_THROUGHPUT -> Formatters.formatBitrate(metric.netRxBps)
+        MetricKind.NET_THROUGHPUT -> formatNetworkThroughput(metric)
     }
 }
 
@@ -371,23 +387,33 @@ internal fun pollResultSummary(progress: ClusterPollProgress): String = when {
 }
 
 /** Existing audit rows already contain everything needed to link a finished job to its ledger entry. */
-internal fun findAuditEntryForJob(job: ActiveJob, audits: List<AuditEntry>): AuditEntry? {
+internal fun findAuditEntryForJob(
+    job: ActiveJob,
+    audits: List<AuditEntry>,
+    maxSkewMs: Long = 60_000L,
+): AuditEntry? {
     val finishedAt = job.startedEpochMs + job.elapsedMs
     return audits.asSequence()
         .filter {
             it.serverId == job.serverId &&
                 it.actionTitle == job.title &&
-                it.commandSanitized == job.commandPreview
+                it.commandSanitized == job.commandPreview &&
+                // A refusal is not this job's execution outcome, however close in time it is.
+                it.outcome != AuditOutcome.BLOCKED &&
+                kotlin.math.abs((it.timestampEpochMs + it.durationMs) - finishedAt) <= maxSkewMs
         }
         .minByOrNull { kotlin.math.abs((it.timestampEpochMs + it.durationMs) - finishedAt) }
 }
+
+/** A retry target is only safe when the title and the command name exactly the same container. */
+data class RetryActionTarget(val action: ContainerAction, val containerName: String)
 
 /**
  * Recovery is intentionally allowlisted. A nonzero process exit is a definitive failed desired
  * state for start/stop/restart; transport failures (-1), cancellation, snippets, image removal,
  * compose recreation and unknown commands are never retried automatically from this surface.
  */
-internal fun retryContainerAction(job: ActiveJob): ContainerAction? {
+internal fun resolveRetryTarget(job: ActiveJob): RetryActionTarget? {
     val exitCode = job.exitCode
     if (job.phase != JobPhase.FAILED || exitCode == null || exitCode <= 0) return null
     val action = ContainerAction.entries.firstOrNull { candidate ->
@@ -395,7 +421,7 @@ internal fun retryContainerAction(job: ActiveJob): ContainerAction? {
     } ?: return null
     if (action !in setOf(ContainerAction.START, ContainerAction.STOP, ContainerAction.RESTART)) return null
     val parts = job.commandPreview.trim().split(Regex("\\s+"))
-    if (parts.size < 3 || parts.first() !in setOf("docker", "podman")) return null
+    if (parts.size != 3 || parts.first() !in setOf("docker", "podman")) return null
     val verb = when (action) {
         ContainerAction.START -> "start"
         ContainerAction.STOP -> "stop"
@@ -404,8 +430,12 @@ internal fun retryContainerAction(job: ActiveJob): ContainerAction? {
     }
     if (parts[1] != verb) return null
     val titleContainer = job.title.removePrefix("Container ${action.label}: ").trim()
-    return action.takeIf { titleContainer.isNotEmpty() && parts.drop(2).joinToString(" ").isNotBlank() }
+    val commandContainer = parts[2].trim()
+    if (titleContainer.isEmpty() || commandContainer.isEmpty() || titleContainer != commandContainer) return null
+    return RetryActionTarget(action, titleContainer)
 }
+
+internal fun retryContainerAction(job: ActiveJob): ContainerAction? = resolveRetryTarget(job)?.action
 
 class OverviewViewModel(
     private val repository: GlassrackRepository,
@@ -1016,6 +1046,16 @@ class OverviewViewModel(
         pending.retryJobId?.let(::clearRetryingJob)
     }
 
+    /** Leaving Overview with a staged tile confirmation refuses it, never silently drops it. */
+    fun cancelPendingTileAction() {
+        val pending = _pendingTileAction.getAndUpdate { null } ?: return
+        if (pending.action.isDestructive) {
+            _statusBanner.value = "Blocked: confirmation closed before approval"
+            recordBlocked(pending, "Confirmation screen closed before approval")
+        }
+        pending.retryJobId?.let(::clearRetryingJob)
+    }
+
     private fun executeTileContainerAction(pending: PendingTileContainerAction) {
         viewModelScope.launch {
             try {
@@ -1068,10 +1108,11 @@ class OverviewViewModel(
 
     fun retryJob(jobId: String) {
         val job = repository.activeJobs.value.firstOrNull { it.id == jobId } ?: return
-        val action = retryContainerAction(job) ?: run {
+        val target = resolveRetryTarget(job) ?: run {
             _statusBanner.value = "This job is not safe to retry automatically"
             return
         }
+        val action = target.action
         if (jobId in _retryingJobs.value) return
         _retryingJobs.update { it + jobId }
         viewModelScope.launch {
@@ -1081,8 +1122,7 @@ class OverviewViewModel(
                     clearRetryingJob(jobId)
                     _statusBanner.value = "Cannot retry: node no longer exists"
                 } else {
-                    val containerName = job.title.removePrefix("Container ${action.label}: ")
-                    requestPinnedContainer(server, containerName, action, retryJobId = jobId)
+                    requestPinnedContainer(server, target.containerName, action, retryJobId = jobId)
                 }
             } catch (cancelled: CancellationException) {
                 clearRetryingJob(jobId)

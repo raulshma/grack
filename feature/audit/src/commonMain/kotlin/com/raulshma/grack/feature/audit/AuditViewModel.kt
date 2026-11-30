@@ -120,20 +120,28 @@ data class AuditActionFeedback(
     val retryAction: AuditRetryAction? = null,
 )
 
+/** The only formats the exporter actually writes; unknown values fall back to Markdown. */
+enum class AuditExportFormat(val extension: String, val label: String) {
+    JSON("json", "JSON"),
+    CSV("csv", "CSV"),
+    MARKDOWN("md", "Markdown"),
+}
+
+internal fun normalizeAuditFormat(raw: String): AuditExportFormat = when (raw.trim().lowercase()) {
+    "json" -> AuditExportFormat.JSON
+    "csv" -> AuditExportFormat.CSV
+    else -> AuditExportFormat.MARKDOWN
+}
+
 internal object AuditExportContract {
     const val FILE_NAME = "grack-audit-full-ledger"
 
     /** Filename marker so a scope-limited export is never mistaken for the full ledger. */
     const val FILTERED_FILE_NAME = "grack-audit-filtered-ledger"
 
-    val formats = listOf("json", "csv", "md")
+    val formats = AuditExportFormat.entries.map { it.extension }
 
-    fun displayName(format: String): String = when (format) {
-        "json" -> "JSON"
-        "csv" -> "CSV"
-        "md" -> "Markdown"
-        else -> format.uppercase()
-    }
+    fun displayName(format: String): String = normalizeAuditFormat(format).label
 
     fun menuLabel(format: String): String = "Export full ledger as ${displayName(format)}"
 
@@ -150,6 +158,42 @@ internal object AuditExportContract {
 
     fun emptyViewMessage(): String =
         "Nothing to export: the current audit view has no events, so no file was written."
+}
+
+/** One atomic filter change: a deep link or "Clear Filters" must reset every dimension. */
+data class AuditFilterPreset(
+    val query: String,
+    val filter: AuditFilterChip,
+    val range: AuditDateRange,
+    val outcome: AuditOutcomeFilter,
+)
+
+fun clearedAuditFilters(): AuditFilterPreset = AuditFilterPreset(
+    query = "",
+    filter = AuditFilterChip.ALL,
+    range = AuditDateRange.ANY,
+    outcome = AuditOutcomeFilter.ALL,
+)
+
+fun deepLinkAuditFilters(query: String): AuditFilterPreset = clearedAuditFilters().copy(query = query)
+
+/** An inspected row pruned from the ledger must not stay open as a stale detail sheet. */
+internal fun retainInspectedEntry(inspected: AuditEntry?, entries: List<AuditEntry>): AuditEntry? =
+    inspected?.takeIf { row -> entries.any { it.id == row.id } }
+
+/**
+ * A follow-up check must not replace the retry for the operation that actually failed: if
+ * pruning failed and the re-verification also failed, the feedback still retries the prune.
+ */
+internal fun mergeActionFeedback(
+    current: AuditActionFeedback?,
+    incoming: AuditActionFeedback,
+): AuditActionFeedback {
+    val keepPrune = current?.severity == AuditFeedbackSeverity.FAILURE &&
+        current.retryAction == AuditRetryAction.PRUNE &&
+        incoming.severity == AuditFeedbackSeverity.FAILURE &&
+        incoming.retryAction != AuditRetryAction.PRUNE
+    return if (keepPrune) incoming.copy(retryAction = AuditRetryAction.PRUNE) else incoming
 }
 
 data class AuditUiState(
@@ -259,7 +303,7 @@ class AuditViewModel(
             sortOrder = sortOrder,
             verification = ver,
             isPruning = pruning,
-            inspectedEntry = inspected,
+            inspectedEntry = retainInspectedEntry(inspected, all),
             feedback = fb,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AuditUiState())
@@ -272,6 +316,14 @@ class AuditViewModel(
     fun setFilter(f: AuditFilterChip) { _filter.value = f }
     fun setRange(r: AuditDateRange) { _range.value = r }
     fun setOutcome(f: AuditOutcomeFilter) { _outcome.value = f }
+
+    /** Applies all four dimensions together so no stale filter survives a preset change. */
+    fun applyFilterPreset(preset: AuditFilterPreset) {
+        _search.value = preset.query
+        _filter.value = preset.filter
+        _range.value = preset.range
+        _outcome.value = preset.outcome
+    }
     fun setSortOrder(order: AuditSortOrder) { _sortOrder.value = order }
     fun inspectEntry(entry: AuditEntry?) { _inspected.value = entry }
     fun clearFeedback() { _feedback.value = null }
@@ -333,10 +385,13 @@ class AuditViewModel(
                     revision = _verification.value.revision + 1,
                 )
             } else {
-                _feedback.value = AuditActionFeedback(
-                    message = "The audit chain failed verification. Review the mismatched entry, then re-verify.",
-                    severity = AuditFeedbackSeverity.FAILURE,
-                    retryAction = AuditRetryAction.VERIFY_CHAIN,
+                _feedback.value = mergeActionFeedback(
+                    _feedback.value,
+                    AuditActionFeedback(
+                        message = "The audit chain failed verification. Review the mismatched entry, then re-verify.",
+                        severity = AuditFeedbackSeverity.FAILURE,
+                        retryAction = AuditRetryAction.VERIFY_CHAIN,
+                    ),
                 )
                 _verification.value.copy(
                     status = AuditVerificationStatus.FAILED,
@@ -349,10 +404,13 @@ class AuditViewModel(
             throw error
         } catch (_: Exception) {
             val message = "The audit chain could not be checked. Try again."
-            _feedback.value = AuditActionFeedback(
-                message = message,
-                severity = AuditFeedbackSeverity.FAILURE,
-                retryAction = AuditRetryAction.VERIFY_CHAIN,
+            _feedback.value = mergeActionFeedback(
+                _feedback.value,
+                AuditActionFeedback(
+                    message = message,
+                    severity = AuditFeedbackSeverity.FAILURE,
+                    retryAction = AuditRetryAction.VERIFY_CHAIN,
+                ),
             )
             _verification.value = _verification.value.copy(
                 status = AuditVerificationStatus.FAILED,
@@ -411,19 +469,20 @@ class AuditViewModel(
      * way. FULL_LEDGER results carry zero counts — its feedback message states no count.
      */
     suspend fun buildExport(format: String, scope: AuditExportScope): AuditExportResult {
+        val normalized = normalizeAuditFormat(format)
         if (scope == AuditExportScope.FULL_LEDGER) {
-            val content = when (format) {
-                "json" -> repository.exportAuditAsJson()
-                "csv" -> repository.exportAuditAsCsv()
-                else -> repository.exportAuditAsMarkdown()
+            val content = when (normalized) {
+                AuditExportFormat.JSON -> repository.exportAuditAsJson()
+                AuditExportFormat.CSV -> repository.exportAuditAsCsv()
+                AuditExportFormat.MARKDOWN -> repository.exportAuditAsMarkdown()
             }
             return AuditExportResult(content, inScopeEventCount = 0, scannedEventCount = 0)
         }
         val filter = currentExportFilter()
-        return when (format) {
-            "json" -> repository.exportAuditAsJson(filter)
-            "csv" -> repository.exportAuditAsCsv(filter)
-            else -> repository.exportAuditAsMarkdown(filter)
+        return when (normalized) {
+            AuditExportFormat.JSON -> repository.exportAuditAsJson(filter)
+            AuditExportFormat.CSV -> repository.exportAuditAsCsv(filter)
+            AuditExportFormat.MARKDOWN -> repository.exportAuditAsMarkdown(filter)
         }
     }
 

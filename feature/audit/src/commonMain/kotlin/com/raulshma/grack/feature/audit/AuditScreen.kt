@@ -112,7 +112,8 @@ fun AuditScreen(
     // Deep-link filter (runbook last-run row, AUTO update notification): seed the search once.
     LaunchedEffect(initialSearchQuery) {
         if (!initialSearchQuery.isNullOrBlank()) {
-            viewModel.setSearch(initialSearchQuery)
+            // Reset leftover filters too: a linked event can be hidden by an old range/outcome.
+            viewModel.applyFilterPreset(deepLinkAuditFilters(initialSearchQuery))
         }
     }
 
@@ -305,11 +306,7 @@ fun AuditScreen(
                         },
                         actionLabel = if (hasEntries) "Clear Filters" else null,
                         onAction = if (hasEntries) {
-                            {
-                                viewModel.setSearch("")
-                                viewModel.setFilter(AuditFilterChip.ALL)
-                                viewModel.setRange(AuditDateRange.ANY)
-                            }
+                            { viewModel.applyFilterPreset(clearedAuditFilters()) }
                         } else null,
                         outerShape = ExpressiveBadgeShape.Cookie9Sided,
                         modifier = Modifier.padding(top = 4.dp),

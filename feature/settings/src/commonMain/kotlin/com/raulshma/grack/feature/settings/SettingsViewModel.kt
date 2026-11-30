@@ -435,10 +435,20 @@ class SettingsViewModel private constructor(
     }
 
     /** Request execution through the one gate; Safe Mode, biometrics and dialogs are honoured. */
-    fun requestRunbookExecution() {
+    fun requestRunbookExecution(values: Map<String, String>? = null) {
+        if (values != null) {
+            // Reprepare with what the operator actually typed; the preview snapshot would
+            // otherwise still report those variables as missing.
+            val id = _runbookExecution.value.preview?.runbookId
+            val snippet = uiState.value.snippets.firstOrNull { it.id == id } ?: return
+            prepareRunbookExecution(snippet, values)
+        }
         val state = _runbookExecution.value
         val preview = state.preview ?: return
-        if (!preview.canExecute || state.isRunning) return
+        val ready = if (values != null) {
+            RunbookInputPolicy.readyFor(preview, values)
+        } else preview.canExecute
+        if (!ready || state.isRunning) return
         val anchor = uiState.value.servers.firstOrNull { it.id == preview.targetIds.first() } ?: return
         runbookGate.submit(
             PendingActionConfirmation(
@@ -504,8 +514,9 @@ class SettingsViewModel private constructor(
             )
         }
         val permits = Semaphore(RUNBOOK_MAX_CONCURRENCY)
-        val job = coroutineScope {
-            targets.map { server ->
+        val job = try {
+            coroutineScope {
+                targets.map { server ->
                 async {
                     permits.withPermit {
                         val started = currentTimeEpochMs()
@@ -566,21 +577,17 @@ class SettingsViewModel private constructor(
                     }
                 }
             }
+            }
+        } finally {
+            // Cancellation must settle the sheet even when it throws out of coroutineScope.
+            _runbookExecution.update { it.copy(isRunning = false) }
         }
-        _runbookExecution.update { it.copy(isRunning = false) }
     }
 
     fun cancelRemainingRunbookNodes() {
         runbookJob?.cancel()
-        _runbookExecution.update { state ->
-            state.copy(
-                rows = state.rows.map { row ->
-                    when (row.status) {
-                        RunbookRowStatus.QUEUED -> row.copy(status = RunbookRowStatus.CANCELLED, error = "Cancelled before dispatch")
-                        else -> row
-                    }
-                },
-            )
+        _runbookExecution.update {
+            it.withCancelledNodes("Cancelled before dispatch")
         }
     }
 

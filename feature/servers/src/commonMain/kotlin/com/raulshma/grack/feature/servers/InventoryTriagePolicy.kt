@@ -21,6 +21,12 @@ val InventoryHealthOptions = listOf("ALL", "ONLINE", "WARNING", "OFFLINE", "CONN
 val InventoryFreshnessOptions = listOf("ALL", "LIVE", "CACHED", "STALE", "OFFLINE", "PAUSED", "UNKNOWN")
 val InventoryUpdateOptions = listOf("ALL", "PENDING", "CLEAR", "UNSCANNED")
 
+/** Recovery from an empty view: keep the triage dimensions, clear only search and tag. */
+fun InventoryFilters.clearedTextAndTag(): InventoryFilters = copy(text = "", tag = "All")
+
+/** The "No Matching Nodes" recovery must reset every dimension, not just text and tag. */
+fun InventoryFilters.cleared(): InventoryFilters = InventoryFilters()
+
 /**
  * Search covers every endpoint a human might paste: primary host, fallback host and the
  * resolved jump endpoint. All five filter dimensions combine with AND.

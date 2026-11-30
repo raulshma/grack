@@ -370,16 +370,28 @@ class TerminalViewModel(
 
     fun submitSnippetWithVars(values: Map<String, String>) {
         val (snippet, _) = _pendingVars.value ?: return
-        val cmd = substituteRunbookVariables(snippet.commandTemplate, values)
+        val status = evaluateSnippetInputs(snippet.commandTemplate, values)
+        if (!status.canRun) {
+            _error.value = "Fill required parameters: ${status.missing.joinToString(", ")}"
+            return
+        }
         _pendingVars.value = null
-        requestSnippetExecution(snippet, cmd)
+        requestSnippetExecution(snippet, status.resolvedCommand)
     }
 
     fun dismissSnippetVars() { _pendingVars.value = null }
     fun confirmPendingExecution() {
         val pending = _pendingConfirmation.value ?: return
         _pendingConfirmation.value = null
-        val targetIds = pending.targetTabIds.filter { tabId -> _tabs().any { it.tabId == tabId } }
+        val delivery = reconcileConfirmationTargets(pending, _tabs())
+        if (delivery.targetTabIds.isEmpty()) {
+            _error.value = "No captured tab is connected; nothing was sent"
+            return
+        }
+        if (!delivery.complete) {
+            _error.value = "${delivery.skippedTabIds.size} target(s) no longer connected and were skipped"
+        }
+        val targetIds = delivery.targetTabIds
         when (pending.kind) {
             TerminalConfirmationKind.SNIPPET -> {
                 targetIds.forEach { sessionManager.sendText(it, "${pending.command.orEmpty()}\n") }
@@ -400,6 +412,7 @@ class TerminalViewModel(
 
     private fun requestSnippetExecution(snippet: Snippet, command: String) {
         val targets = _tabs()
+        val connected = connectedBroadcastTargets(targets)
         val activeId = stateActiveTabId()
         if (_broadcast.value && targets.none { it.state == TerminalConnectionState.CONNECTED }) {
             _error.value = "No connected terminal tabs are available for broadcast."
@@ -415,12 +428,12 @@ class TerminalViewModel(
                 command = command,
                 snippetName = snippet.name,
                 targetTabIds = if (_broadcast.value) {
-                    targets.filter { it.state == TerminalConnectionState.CONNECTED }.map { it.tabId }
+                    connected.map { it.id }
                 } else {
                     listOf(activeId!!)
                 },
                 targetNames = if (_broadcast.value) {
-                    targets.filter { it.state == TerminalConnectionState.CONNECTED }.map { it.title }
+                    connected.map { it.name }
                 } else {
                     listOf(targets.first { it.tabId == activeId }.title)
                 },
@@ -435,7 +448,7 @@ class TerminalViewModel(
     }
 
     private fun requestBroadcastConfirmation(text: String? = null, key: ExtraKeyCode? = null) {
-        val targets = _tabs().filter { it.state == TerminalConnectionState.CONNECTED }
+        val targets = connectedBroadcastTargets(_tabs())
         if (targets.isEmpty()) {
             _error.value = "No connected terminal tabs are available for broadcast."
             return
@@ -444,8 +457,8 @@ class TerminalViewModel(
             kind = if (key != null) TerminalConfirmationKind.BROADCAST_KEY else TerminalConfirmationKind.BROADCAST_INPUT,
             command = text,
             key = key,
-            targetTabIds = targets.map { it.tabId },
-            targetNames = targets.map { it.title },
+            targetTabIds = targets.map { it.id },
+            targetNames = targets.map { it.name },
         )
     }
 

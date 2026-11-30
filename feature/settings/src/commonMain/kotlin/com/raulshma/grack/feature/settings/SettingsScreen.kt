@@ -2256,7 +2256,7 @@ private fun RunbookExecutionSheet(
     confirmationLevel: ConfirmationLevel,
     onDismiss: () -> Unit,
     onPreview: (Map<String, String>) -> Unit,
-    onExecute: () -> Unit,
+    onExecute: (Map<String, String>) -> Unit,
     onConfirm: () -> Unit,
     onDismissGate: () -> Unit,
     onCancelRemaining: () -> Unit,
@@ -2281,9 +2281,10 @@ private fun RunbookExecutionSheet(
                     text = "Targets: ${preview.targetNames.joinToString(", ").ifBlank { "none" }}",
                     style = MaterialTheme.typography.labelMedium,
                 )
-                if (preview.missingVariables.isNotEmpty()) {
+                val missingNow = RunbookInputPolicy.missingFor(preview, values)
+                if (missingNow.isNotEmpty()) {
                     Text(
-                        "Missing variables: ${preview.missingVariables.joinToString(", ")}",
+                        "Fill variables to continue: ${missingNow.joinToString(", ")}",
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -2307,8 +2308,8 @@ private fun RunbookExecutionSheet(
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) { Text("Refresh preview") }
                     Button(
-                        onClick = onExecute,
-                        enabled = preview.canExecute && !execution.isRunning,
+                        onClick = { onExecute(values.toMap()) },
+                        enabled = RunbookInputPolicy.readyFor(preview, values) && !execution.isRunning,
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) { Text("Execute") }
                 }

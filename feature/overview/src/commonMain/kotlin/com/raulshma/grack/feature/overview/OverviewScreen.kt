@@ -166,8 +166,11 @@ fun OverviewScreen(
     val design = LocalGlassrackDesign.current
     val updatesViewModel: UpdatesViewModel = koinViewModel()
     val updatesState by updatesViewModel.uiState.collectAsState()
-    DisposableEffect(updatesViewModel) {
-        onDispose { updatesViewModel.cancelPendingActions() }
+    DisposableEffect(viewModel, updatesViewModel) {
+        onDispose {
+            viewModel.cancelPendingTileAction()
+            updatesViewModel.cancelPendingActions()
+        }
     }
     LaunchedEffect(focusUpdatesServerId) {
         if (!focusUpdatesServerId.isNullOrBlank()) {

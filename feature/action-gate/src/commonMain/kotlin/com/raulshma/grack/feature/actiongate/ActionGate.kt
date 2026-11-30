@@ -54,6 +54,27 @@ fun busyGateReason(pending: Boolean, authenticating: Boolean): String? = when {
     else -> null
 }
 
+/**
+ * The one decision for a newly submitted intent. Busy is checked *before* safe mode: a
+ * second tap while a dialog is open is a refusal of that tap, and emitting `Blocked` for it
+ * would let an adapter clear the still-staged first confirmation and strand it forever.
+ */
+enum class GateSubmission { SAFE_MODE, BUSY, EXECUTE, BIOMETRIC, CONFIRM_DIALOG }
+
+internal fun gateSubmission(
+    prefs: UserPreferences,
+    destructive: Boolean,
+    pending: Boolean,
+    authenticating: Boolean,
+): GateSubmission = if (busyGateReason(pending, authenticating) != null) {
+    GateSubmission.BUSY
+} else when (decideGate(prefs, destructive)) {
+    GateDecision.SAFE_MODE -> GateSubmission.SAFE_MODE
+    GateDecision.EXECUTE -> GateSubmission.EXECUTE
+    GateDecision.BIOMETRIC -> GateSubmission.BIOMETRIC
+    GateDecision.CONFIRM_DIALOG -> GateSubmission.CONFIRM_DIALOG
+}
+
 class ActionGate(
     private val scope: CoroutineScope,
     private val preferences: () -> UserPreferences,
@@ -71,26 +92,23 @@ class ActionGate(
 
     fun submit(request: PendingActionConfirmation, destructive: Boolean) {
         val prefs = preferences()
-        if (decideGate(prefs, destructive) == GateDecision.SAFE_MODE) {
-            block(request, "Safe Read-Only Mode is active")
-            return
-        }
-        busyGateReason(pending != null, biometricJob?.isActive == true)?.let { reason ->
-            onEffect(GateEffect.BusyRefusal(request, reason))
-            scope.launch {
-                // The refusal is a fact even though the first intent stays staged.
-                withContext(NonCancellable) { recordRefusal(request, reason) }
+        when (gateSubmission(prefs, destructive, pending != null, biometricJob?.isActive == true)) {
+            GateSubmission.BUSY -> {
+                val reason = busyGateReason(pending != null, biometricJob?.isActive == true)
+                    ?: "Another destructive action is already in progress"
+                onEffect(GateEffect.BusyRefusal(request, reason))
+                scope.launch {
+                    // The refusal is a fact even though the first intent stays staged.
+                    withContext(NonCancellable) { recordRefusal(request, reason) }
+                }
             }
-            return
-        }
-        when (decideGate(prefs, destructive)) {
-            GateDecision.EXECUTE -> executeConfirmed(request)
-            GateDecision.BIOMETRIC -> authenticateConfirmation(request)
-            GateDecision.CONFIRM_DIALOG -> {
+            GateSubmission.SAFE_MODE -> block(request, "Safe Read-Only Mode is active")
+            GateSubmission.EXECUTE -> executeConfirmed(request)
+            GateSubmission.BIOMETRIC -> authenticateConfirmation(request)
+            GateSubmission.CONFIRM_DIALOG -> {
                 pending = request
                 onEffect(GateEffect.Stage(request))
             }
-            GateDecision.SAFE_MODE -> Unit
         }
     }
 
@@ -116,7 +134,13 @@ class ActionGate(
         biometricJob?.takeIf { it.isActive }?.cancel()
     }
 
+    /**
+     * Clearing the owner must not silently swallow a live confirmation: [cancel] records the
+     * refusal and clears any staged dialog first, then a running biometric job's own
+     * cancellation path records its refusal and emits `Authenticating(false)`.
+     */
     fun dispose() {
+        cancel()
         biometricJob?.cancel()
         biometricJob = null
         pending = null

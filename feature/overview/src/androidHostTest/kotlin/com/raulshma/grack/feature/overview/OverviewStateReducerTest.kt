@@ -342,6 +342,86 @@ class OverviewStateReducerTest {
     }
 
     @Test
+    fun retryTargetRequiresTheTitleAndCommandToNameTheSameContainer() {
+        val job = ActiveJob(
+            id = "job-1",
+            serverId = "srv-1",
+            serverName = "node-a",
+            title = "Container Stop: web",
+            commandPreview = "docker stop web",
+            phase = JobPhase.FAILED,
+            startedEpochMs = 1_000L,
+            exitCode = 1,
+        )
+        assertEquals(RetryActionTarget(ContainerAction.STOP, "web"), resolveRetryTarget(job))
+        assertNull(resolveRetryTarget(job.copy(commandPreview = "docker stop db")))
+        assertNull(resolveRetryTarget(job.copy(commandPreview = "docker stop web extra")))
+        assertEquals(RetryActionTarget(ContainerAction.STOP, "web"), resolveRetryTarget(job.copy(commandPreview = "podman stop web")))
+        assertNull(resolveRetryTarget(job.copy(title = "Container Stop: web", commandPreview = "docker restart web")))
+    }
+
+    @Test
+    fun auditCorrelationRejectsDistantAndRefusedRows() {
+        val job = ActiveJob(
+            id = "job-2",
+            serverId = "srv-1",
+            serverName = "node-a",
+            title = "Container Start: web",
+            commandPreview = "docker start web",
+            phase = JobPhase.FAILED,
+            startedEpochMs = 1_000L,
+            elapsedMs = 500L,
+            exitCode = 1,
+        )
+        fun audit(id: String, at: Long, outcome: AuditOutcome) = AuditEntry(
+            id = id,
+            timestampEpochMs = at,
+            serverId = "srv-1",
+            serverNameSnapshot = "node-a",
+            category = com.raulshma.grack.core.model.AuditCategory.CONTAINER,
+            actionTitle = job.title,
+            commandSanitized = job.commandPreview,
+            triggerSource = TriggerSource.UI,
+            outcome = outcome,
+            durationMs = 500L,
+        )
+        val near = audit("near", 1_400L, AuditOutcome.FAILED)
+        val far = audit("far", 900_000L, AuditOutcome.FAILED)
+        val refused = audit("refused", 1_400L, AuditOutcome.BLOCKED)
+
+        assertEquals(near, findAuditEntryForJob(job, listOf(far, refused, near)))
+        assertNull(findAuditEntryForJob(job, listOf(far, refused)))
+        assertEquals(far, findAuditEntryForJob(job, listOf(far, refused), maxSkewMs = 1_000_000L))
+    }
+
+    @Test
+    fun throughputShowsBothDirectionsAndLoadShowsAllThreeWindows() {
+        val metric = MetricSnapshot(
+            serverId = "srv-1",
+            timestampEpochMs = 1_000L,
+            netRxBps = 1_000_000L,
+            netTxBps = 125_000_000L,
+            load1m = 0.123456f,
+            load5m = 1.5f,
+            load15m = 2.0f,
+        )
+        assertEquals("↓ 8.0 Mbps · ↑ 1.0 Gbps", formatNetworkThroughput(metric))
+        assertEquals("1m 0.12 · 5m 1.5 · 15m 2.0", formatLoadAverage(metric))
+        assertEquals(
+            "↓ 0 bps · ↑ 0 bps",
+            formatNetworkThroughput(metric.copy(netRxBps = 0L, netTxBps = 0L)),
+        )
+        assertEquals(
+            "↓ 8.0 Mbps · ↑ 1.0 Gbps",
+            formatMetricValue(MetricKind.NET_THROUGHPUT, metric, null, UserPreferences()),
+        )
+        assertEquals(
+            "1m 0.12 · 5m 1.5 · 15m 2.0",
+            formatMetricValue(MetricKind.LOAD_AVG, metric, null, UserPreferences()),
+        )
+    }
+
+    @Test
     fun assemblyOfAllDefaultsEqualsTheBareOverviewUiState() {
         assertEquals(
             OverviewUiState(),

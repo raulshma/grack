@@ -1,6 +1,8 @@
 package com.raulshma.grack.feature.files
 
 import com.raulshma.grack.core.model.RemoteFileEntry
+import io.github.vinceglb.filekit.PlatformFile
+import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -156,6 +158,49 @@ class FileTransferPolicyTest {
         assertEquals(TransferDisposition.COLLISION, decisions[0].disposition)
         assertEquals(TransferDisposition.SKIP, decisions[1].disposition)
         assertFalse(collisionConsentIsValid(targets, existing, setOf("/backup/one.bin")))
+    }
+
+    @Test
+    fun pickedNamesAreSanitizedBeforeBecomingRemoteSegments() {
+        assertEquals("notes.txt", safeTransferFileName("  notes.txt "))
+        assertEquals("file", safeTransferFileName(null))
+        assertEquals("file", safeTransferFileName("   "))
+        assertEquals("file", safeTransferFileName("."))
+        assertEquals("file", safeTransferFileName(".."))
+        assertEquals("file", safeTransferFileName("a/b"))
+        assertEquals("file", safeTransferFileName("a\\b"))
+        assertEquals("file", safeTransferFileName("line\nbreak"))
+        assertEquals("/srv/notes.txt", remotePathForUpload("/srv", safeTransferFileName(" notes.txt ")))
+    }
+
+    @Test
+    fun bulkRetryNeverReplaysDeclinedOrCancelledTransfers() {
+        fun receipt(outcome: FileTransferOutcome) = FileTransferReceipt(
+            id = outcome.name,
+            direction = FileTransferDirection.UPLOAD,
+            serverId = "srv-1",
+            serverName = "node",
+            remotePath = "/srv/file",
+            localFileName = "file",
+            outcome = outcome,
+            error = null,
+            durationMs = 0L,
+            completedAtEpochMs = 0L,
+            retry = FileTransferRetryPayload.Upload(
+                serverId = "srv-1",
+                source = PlatformFile(File("/tmp/file")),
+                destinationDirectory = "/srv",
+                localName = "file",
+                totalBytes = 1L,
+            ),
+        )
+        assertTrue(receipt(FileTransferOutcome.FAILED).isBulkRetryEligible())
+        assertTrue(receipt(FileTransferOutcome.TIMEOUT).isBulkRetryEligible())
+        assertFalse(receipt(FileTransferOutcome.SKIPPED).isBulkRetryEligible())
+        assertFalse(receipt(FileTransferOutcome.CANCELLED).isBulkRetryEligible())
+        assertFalse(receipt(FileTransferOutcome.BLOCKED).isBulkRetryEligible())
+        assertFalse(receipt(FileTransferOutcome.SUCCESS).isBulkRetryEligible())
+        assertFalse(receipt(FileTransferOutcome.FAILED).copy(retry = null).isBulkRetryEligible())
     }
 
     @Test

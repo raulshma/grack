@@ -5,6 +5,8 @@ import com.raulshma.grack.core.model.ProcessInfo
 import com.raulshma.grack.core.model.SystemdActiveState
 import com.raulshma.grack.core.model.SystemdUnit
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProcessDisplayPolicyTest {
@@ -69,6 +71,76 @@ class ProcessDisplayPolicyTest {
             listOf("db.service"),
             filterSystemdUnits(units, "db", ServiceStateFilter.FAILED).map { it.name },
         )
+    }
+
+    @Test
+    fun everyImplementedSortIsOfferedToTheUser() {
+        assertEquals(ProcessSort.entries.toList(), visibleProcessSortOptions())
+        assertEquals(
+            listOf(30, 10, 20),
+            filterAndSortProcesses(processes, "", ProcessSort.COMMAND, ProcessSortDirection.ASCENDING)
+                .map { it.pid },
+        )
+    }
+
+    @Test
+    fun selectedProcessIsResolvedAgainstTheCurrentSnapshot() {
+        val stale = proc(20, 5f, 30f, "/usr/bin/redis")
+        val fresh = proc(20, 99f, 91f, "recycled: PID 20")
+        assertEquals(fresh, resolvedSelectedProcess(stale, processes - stale + fresh))
+        assertEquals(null, resolvedSelectedProcess(proc(99, 1f, 1f, "gone"), processes))
+        assertEquals(null, resolvedSelectedProcess(null, processes))
+    }
+
+    @Test
+    fun systemdActionsAndFiltersCoverEveryTransitionalState() {
+        val states = SystemdActiveState.entries
+        assertEquals(7, states.size)
+        states.forEach { state ->
+            val actions = serviceActionSetFor(state)
+            assertTrue(actions.allowRestart)
+            if (state in setOf(
+                SystemdActiveState.ACTIVE,
+                SystemdActiveState.RELOADING,
+                SystemdActiveState.ACTIVATING,
+            )) {
+                assertEquals("stop", actions.primaryVerb)
+                assertTrue(actions.primaryIsStop)
+                assertTrue(matchesServiceStateFilter(state, ServiceStateFilter.ACTIVE))
+                assertFalse(matchesServiceStateFilter(state, ServiceStateFilter.INACTIVE))
+            } else {
+                assertEquals("start", actions.primaryVerb)
+                assertFalse(actions.primaryIsStop)
+                assertFalse(matchesServiceStateFilter(state, ServiceStateFilter.ACTIVE))
+            }
+        }
+        assertTrue(matchesServiceStateFilter(SystemdActiveState.DEACTIVATING, ServiceStateFilter.INACTIVE))
+        assertTrue(matchesServiceStateFilter(SystemdActiveState.INACTIVE, ServiceStateFilter.INACTIVE))
+        assertTrue(matchesServiceStateFilter(SystemdActiveState.FAILED, ServiceStateFilter.FAILED))
+        states.forEach { assertTrue(matchesServiceStateFilter(it, ServiceStateFilter.ALL)) }
+
+        val activating = SystemdUnit("job.service", "loaded", SystemdActiveState.ACTIVATING, "start", "Job")
+        assertEquals(
+            listOf("job.service"),
+            filterSystemdUnits(listOf(activating), "", ServiceStateFilter.ACTIVE).map { it.name },
+        )
+        assertEquals(
+            emptyList<String>(),
+            filterSystemdUnits(listOf(activating), "", ServiceStateFilter.INACTIVE).map { it.name },
+        )
+    }
+
+    @Test
+    fun journalLogsAreReusedOnlyForTheSameNodeAndUnit() {
+        val unit = SystemdUnit("web.service", "loaded", SystemdActiveState.ACTIVE, "running", "Web")
+        val key = journalKey("srv-1", unit)
+        assertEquals(JournalTarget("srv-1", "web.service"), key)
+        assertTrue(shouldReuseJournalLogs(key, key, "real log output"))
+        assertFalse(shouldReuseJournalLogs(key, key, "Loading journalctl for web.service..."))
+        assertFalse(shouldReuseJournalLogs(key, key, ""))
+        assertFalse(shouldReuseJournalLogs(journalKey("srv-2", unit), key, "another node's logs"))
+        assertFalse(shouldReuseJournalLogs(journalKey("srv-1", unit.copy(name = "db.service")), key, "other unit"))
+        assertFalse(shouldReuseJournalLogs(null, key, "logs"))
     }
 
     @Test

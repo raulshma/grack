@@ -19,6 +19,18 @@ enum class ServiceStateFilter(val label: String) {
     FAILED("Failed"),
 }
 
+/** Every sort the comparator below implements must be reachable from the pill group. */
+fun visibleProcessSortOptions(): List<ProcessSort> = ProcessSort.entries.toList()
+
+/**
+ * A detail sheet keeps a PID, not the snapshot tapped: a refresh replaces every [ProcessInfo],
+ * and a recycled PID must not keep showing another process's metrics or accept its signals.
+ */
+fun resolvedSelectedProcess(selected: ProcessInfo?, current: List<ProcessInfo>): ProcessInfo? {
+    if (selected == null) return null
+    return current.firstOrNull { it.pid == selected.pid }
+}
+
 /** Pure display rule shared by the ViewModel and the composable list. */
 fun filterAndSortProcesses(
     processes: List<ProcessInfo>,
@@ -61,6 +73,45 @@ fun filterAndSortProcesses(
         .sortedWith(primary.thenBy { it.pid })
 }
 
+/**
+ * The primary action a unit offers. Transitional states are already running (or already
+ * stopping), so offering "Start" for ACTIVATING/RELOADING or "Stop" for DEACTIVATING acts on
+ * a state the daemon is itself changing.
+ */
+data class ServiceActionSet(
+    val primaryVerb: String,
+    val primaryIsStop: Boolean,
+    val allowRestart: Boolean = true,
+)
+
+fun serviceActionSetFor(state: SystemdActiveState): ServiceActionSet = when (state) {
+    SystemdActiveState.ACTIVE,
+    SystemdActiveState.RELOADING,
+    SystemdActiveState.ACTIVATING,
+        -> ServiceActionSet("stop", primaryIsStop = true)
+
+    SystemdActiveState.INACTIVE,
+    SystemdActiveState.DEACTIVATING,
+    SystemdActiveState.FAILED,
+    SystemdActiveState.UNKNOWN,
+        -> ServiceActionSet("start", primaryIsStop = false)
+}
+
+/**
+ * The state filter must classify all seven systemd states: ACTIVATING belongs with the
+ * running states and DEACTIVATING with the stopped ones, otherwise these units match no pill
+ * and cannot be reached from the service pane at all.
+ */
+fun matchesServiceStateFilter(state: SystemdActiveState, filter: ServiceStateFilter): Boolean = when (filter) {
+    ServiceStateFilter.ALL -> true
+    ServiceStateFilter.ACTIVE -> state == SystemdActiveState.ACTIVE ||
+        state == SystemdActiveState.RELOADING ||
+        state == SystemdActiveState.ACTIVATING
+    ServiceStateFilter.INACTIVE -> state == SystemdActiveState.INACTIVE ||
+        state == SystemdActiveState.DEACTIVATING
+    ServiceStateFilter.FAILED -> state == SystemdActiveState.FAILED
+}
+
 fun filterSystemdUnits(
     units: List<SystemdUnit>,
     query: String,
@@ -72,16 +123,20 @@ fun filterSystemdUnits(
             unit.name.lowercase().contains(needle) ||
             unit.description.lowercase().contains(needle) ||
             unit.activeState.name.lowercase().contains(needle)
-        val stateMatch = when (filter) {
-            ServiceStateFilter.ALL -> true
-            ServiceStateFilter.ACTIVE ->
-                unit.activeState == SystemdActiveState.ACTIVE || unit.activeState == SystemdActiveState.RELOADING
-            ServiceStateFilter.INACTIVE -> unit.activeState == SystemdActiveState.INACTIVE
-            ServiceStateFilter.FAILED -> unit.activeState == SystemdActiveState.FAILED
-        }
-        textMatch && stateMatch
+        textMatch && matchesServiceStateFilter(unit.activeState, filter)
     }
 }
+
+/** A journal belongs to one unit on one node; the ViewModel survives node switches. */
+data class JournalTarget(val serverId: String, val unitName: String)
+
+fun journalKey(serverId: String, unit: SystemdUnit): JournalTarget = JournalTarget(serverId, unit.name)
+
+fun shouldReuseJournalLogs(
+    cacheKey: JournalTarget?,
+    next: JournalTarget,
+    logs: String,
+): Boolean = cacheKey == next && logs.isNotBlank() && !logs.startsWith("Loading journalctl for ")
 
 fun filterCronEntries(crons: List<CronEntry>, query: String): List<CronEntry> {
     val needle = query.trim().lowercase()

@@ -1,5 +1,29 @@
 package com.raulshma.grack.feature.settings
 
+/**
+ * Readiness from the values currently typed in the sheet, not from the preview snapshot.
+ * Requiring a "Refresh preview" after filling variables used to leave Execute disabled with
+ * no explanation beyond a stale "Missing variables" list.
+ */
+object RunbookInputPolicy {
+    fun missingFor(preview: RunbookExecutionPreview, values: Map<String, String>): List<String> =
+        preview.variables.filter { values[it].isNullOrBlank() }
+
+    fun readyFor(preview: RunbookExecutionPreview, values: Map<String, String>): Boolean =
+        missingFor(preview, values).isEmpty() && preview.targetIds.isNotEmpty()
+}
+
+/** Cancelling a run must settle the whole sheet, not leave it spinning with stale rows. */
+fun RunbookExecutionState.withCancelledNodes(reason: String): RunbookExecutionState = copy(
+    isRunning = false,
+    pendingConfirmation = false,
+    rows = rows.map { row ->
+        if (row.status == RunbookRowStatus.QUEUED || row.status == RunbookRowStatus.RUNNING) {
+            row.copy(status = RunbookRowStatus.CANCELLED, error = reason)
+        } else row
+    },
+)
+
 /** Session-local state of one runbook execution center. Nothing here is persisted. */
 enum class RunbookRowStatus { QUEUED, RUNNING, SUCCESS, FAILED, CANCELLED, BLOCKED }
 

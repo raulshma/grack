@@ -35,6 +35,16 @@ fun preflightTunnelPort(
     return TunnelEditDecision.Allowed
 }
 
+/**
+ * Creation uses the same host-wide port rule as edit. A new definition has no id to exclude,
+ * so every equal local port — on any node — is a collision.
+ */
+fun preflightTunnelCreation(
+    candidate: PortForwardTunnel,
+    savedTunnels: List<PortForwardTunnel>,
+    activeLocalPorts: Map<String, Int>,
+): TunnelEditDecision = preflightTunnelPort(candidate, savedTunnels, activeLocalPorts)
+
 /** An active definition can be relabelled, but its endpoints cannot change underneath it. */
 fun preflightTunnelEdit(
     existing: PortForwardTunnel,

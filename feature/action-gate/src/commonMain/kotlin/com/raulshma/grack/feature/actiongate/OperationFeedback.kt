@@ -103,6 +103,13 @@ fun cancelledOperationFeedback(actionDescription: String) = OperationFeedback(
     "Cancelled: $actionDescription was stopped. Check the node's current state before trying again.",
 )
 
+/**
+ * A follow-up refresh may only replace the primary retry when it offers one itself; otherwise
+ * dropping the primary's retry would leave the user unable to retry the action that failed.
+ */
+internal fun mergedRetry(primary: OperationFeedback, refresh: OperationFeedback): (() -> Unit)? =
+    refresh.onRetry ?: primary.onRetry
+
 fun OperationFeedback.withRefreshFailure(
     failure: OperationFeedback,
     hasLastGoodData: Boolean,
@@ -113,6 +120,6 @@ fun OperationFeedback.withRefreshFailure(
         append(failure.message)
         if (hasLastGoodData) append("\nShowing last-known data until a refresh succeeds.")
     },
-    onRetry = failure.onRetry,
+    onRetry = mergedRetry(this, failure),
     refreshFailed = true,
 )
