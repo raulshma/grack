@@ -57,11 +57,26 @@ object Formatters {
 
     fun formatPercent(pct: Float): String = "${pct.coerceIn(0f, 100f).roundToInt()}%"
 
+    /**
+     * Elapsed time for audit entries, active jobs and operation receipts. Sub-second values keep
+     * milliseconds, seconds keep at most one decimal without a trailing ".0", and a full minute
+     * rolls into m/s (and an hour into h/m) so a 61 s operation never reads as "61.0s".
+     */
     fun formatDuration(durationMs: Long): String {
+        val nonNegative = durationMs.coerceAtLeast(0L)
         return when {
-            durationMs < 1_000L -> "${durationMs}ms"
-            durationMs < 60_000L -> "${((durationMs / 100.0).roundToInt() / 10.0)}s"
-            else -> "${durationMs / 60_000}m ${(durationMs % 60_000) / 1_000}s"
+            nonNegative < 1_000L -> "${nonNegative}ms"
+            nonNegative < 60_000L -> {
+                val tenths = (nonNegative / 100.0).roundToInt() / 10.0
+                val seconds = if (tenths % 1.0 == 0.0) tenths.toInt().toString() else tenths.toString()
+                "${seconds}s"
+            }
+            nonNegative < 3_600_000L -> "${nonNegative / 60_000}m ${(nonNegative % 60_000) / 1_000}s"
+            else -> {
+                val hours = nonNegative / 3_600_000L
+                val minutes = (nonNegative % 3_600_000L) / 60_000L
+                if (minutes == 0L) "${hours}h" else "${hours}h ${minutes}m"
+            }
         }
     }
 
