@@ -241,6 +241,9 @@ internal fun auditEmptyStateDescription(hasEntries: Boolean): String = if (hasEn
 }
 
 /** Rows and filter pills use the same outcome words, so a filter never renames a result. */
+/** One short label for a row's screen-reader announcement, matching the visible pill. */
+internal fun auditOutcomeAnnouncement(outcome: AuditOutcome): String = "Outcome: ${auditOutcomeLabel(outcome)}"
+
 internal fun auditOutcomeLabel(outcome: AuditOutcome): String = when (outcome) {
     AuditOutcome.SUCCESS -> "Success"
     AuditOutcome.FAILED -> "Failed"

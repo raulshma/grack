@@ -518,6 +518,16 @@ class ServersViewModel(
     fun wakeServer(server: Server) {
         if (!canWakeOnLan(server)) {
             setServerMessage(server.id, "WoL unavailable: no valid MAC address is configured for this node")
+            viewModelScope.launch {
+                // A refused action is a ledger fact, never just a transient message.
+                controller.recordBlockedAction(
+                    server = server,
+                    category = AuditCategory.POWER,
+                    actionTitle = "Blocked Wake-on-LAN: ${server.name}",
+                    command = "wake-on-lan ${server.macAddress}",
+                    reason = "No valid MAC address configured",
+                )
+            }
             return
         }
         viewModelScope.launch {

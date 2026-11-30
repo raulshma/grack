@@ -89,6 +89,7 @@ class AuditPolicyTest {
         assertFalse(auditEmptyStateDescription(false).contains("filter"))
         assertEquals("Success", auditOutcomeLabel(AuditOutcome.SUCCESS))
         assertEquals("Timeout", auditOutcomeLabel(AuditOutcome.TIMEOUT))
+        assertEquals("Outcome: Timeout", auditOutcomeAnnouncement(AuditOutcome.TIMEOUT))
 
         val unverified = AuditVerificationState(status = AuditVerificationStatus.VERIFIED)
         assertNotNull(unverified.completionAnnouncement)

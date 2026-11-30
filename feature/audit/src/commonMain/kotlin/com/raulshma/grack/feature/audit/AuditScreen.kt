@@ -812,6 +812,7 @@ private fun AuditTimelineRow(
                 text = visual.label,
                 containerColor = visual.containerColor,
                 contentColor = visual.contentColor,
+                announcement = auditOutcomeAnnouncement(entry.outcome),
             )
             AuditPill(
                 text = Formatters.formatDuration(entry.durationMs),
@@ -867,6 +868,7 @@ private fun AuditPill(
     text: String,
     containerColor: Color,
     contentColor: Color,
+    announcement: String? = null,
 ) {
     val design = LocalGlassrackDesign.current
     Surface(
@@ -876,10 +878,18 @@ private fun AuditPill(
     ) {
         Text(
             text = text,
+            modifier = Modifier
+                .padding(horizontal = 9.dp, vertical = 4.dp)
+                .then(
+                    if (announcement != null) {
+                        Modifier.semantics { contentDescription = announcement }
+                    } else {
+                        Modifier
+                    },
+                ),
             style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
         )
     }
 }

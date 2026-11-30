@@ -21,6 +21,7 @@ import com.raulshma.grack.feature.actiongate.OperationFeedback
 import com.raulshma.grack.feature.actiongate.OperationOutcome
 import com.raulshma.grack.feature.actiongate.PendingActionConfirmation
 import com.raulshma.grack.feature.actiongate.cancelledOperationFeedback
+import com.raulshma.grack.feature.actiongate.clearsStagedConfirmation
 import com.raulshma.grack.feature.actiongate.toOperationFeedback
 import com.raulshma.grack.feature.actiongate.withRefreshFailure
 import com.raulshma.grack.core.ssh.CommandResolver
@@ -305,9 +306,9 @@ class ContainersViewModel private constructor(
                 _uiState.update { it.copy(pendingConfirmation = null) }
                 viewModelScope.launch { effect.request.execute() }
             }
-            is GateEffect.Blocked -> _uiState.update {
-                it.copy(
-                    pendingConfirmation = null,
+            is GateEffect.Blocked -> _uiState.update { state ->
+                state.copy(
+                    pendingConfirmation = if (effect.clearsStagedConfirmation) null else state.pendingConfirmation,
                     feedback = if (effect.reason.contains("cancelled", ignoreCase = true)) {
                         cancelledOperationFeedback("confirmation for ${effect.request.actionTitle}")
                     } else {
@@ -318,17 +319,19 @@ class ContainersViewModel private constructor(
                     },
                 )
             }
-            is GateEffect.BusyRefusal -> _uiState.update {
-                it.copy(
+            is GateEffect.BusyRefusal -> _uiState.update { state ->
+                state.copy(
+                    // A refusal of a *second* intent must leave the staged first dialog up.
+                    pendingConfirmation = if (effect.clearsStagedConfirmation) null else state.pendingConfirmation,
                     feedback = OperationFeedback(
                         OperationOutcome.BLOCKED,
                         "Blocked: ${effect.request.actionTitle}. ${effect.reason}.",
                     ),
                 )
             }
-            is GateEffect.Cancelled -> _uiState.update {
-                it.copy(
-                    pendingConfirmation = null,
+            is GateEffect.Cancelled -> _uiState.update { state ->
+                state.copy(
+                    pendingConfirmation = if (effect.clearsStagedConfirmation) null else state.pendingConfirmation,
                     feedback = cancelledOperationFeedback(
                         if (effect.reason == "Biometric confirmation cancelled") {
                             "biometric confirmation for ${effect.request.actionTitle}"
