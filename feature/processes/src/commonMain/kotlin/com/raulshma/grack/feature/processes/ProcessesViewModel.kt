@@ -205,7 +205,9 @@ class ProcessesViewModel private constructor(
                 actionTitle = "Service $verb: ${unit.name}",
                 command = "systemctl $verb ${shellQuote(unit.name)}",
                 dialogTitle = "${verb.replaceFirstChar { it.uppercase() }} ${unit.name}?",
-                dialogDescription = "Runs 'systemctl $verb ${unit.name}' on ${server.name}. " +
+                // Show exactly the command that will be audited and executed; an unquoted
+                // unit name here could promise a different command than the one sent.
+                dialogDescription = "Runs 'systemctl $verb ${shellQuote(unit.name)}' on ${server.name}. " +
                     "Stopping or restarting a unit interrupts its service until it comes back.",
                 execute = { executeServiceVerb(server, unit, verb) },
             ),

@@ -79,10 +79,13 @@ fun buildMetricHistorySeries(samples: List<MetricSnapshot>): MetricHistorySeries
  * gaps take the first reported value, every other gap takes the previous reported value.
  * Returns null when the reading was never reported at all.
  */
-private fun List<Float?>.carriedForwardForChart(): List<Float>? {
-    val firstKnown = firstOrNull { it != null } ?: return null
+internal fun List<Float?>.carriedForwardForChart(): List<Float>? {
+    // NaN/Infinity would break the chart axis; treat them as gaps, like null, so the leading
+    // gap falls back to the first finite reading and later gaps carry the last finite one.
+    val reportable = map { it?.takeIf(Float::isFinite) }
+    val firstKnown = reportable.firstOrNull { it != null } ?: return null
     var current = firstKnown
-    return map { value ->
+    return reportable.map { value ->
         if (value != null) current = value
         current
     }

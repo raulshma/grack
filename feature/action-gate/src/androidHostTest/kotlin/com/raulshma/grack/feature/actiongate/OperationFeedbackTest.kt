@@ -62,6 +62,21 @@ class OperationFeedbackTest {
     }
 
     @Test
+    fun retryAffordanceOnlyAppearsForASafeCallback() {
+        assertNull(primary.safeRetryLabel())
+        assertNull(
+            OperationFeedback(OperationOutcome.BLOCKED, "blocked", onRetry = {}).safeRetryLabel(),
+        )
+        assertNull(
+            OperationFeedback(OperationOutcome.CANCELLED, "cancelled", onRetry = {}).safeRetryLabel(),
+        )
+        assertEquals(
+            "Retry",
+            OperationFeedback(OperationOutcome.RETRYABLE_FAILURE, "failed", onRetry = {}).safeRetryLabel(),
+        )
+    }
+
+    @Test
     fun aCancelledRefreshSaysCancelledAndProgrammingErrorsAreTerminal() {
         val merged = primary.withRefreshFailure(
             OperationFeedback(OperationOutcome.CANCELLED, "Stopped refreshing"),

@@ -19,6 +19,13 @@ enum class OperationOutcome {
 
 fun OperationOutcome.isFailure(): Boolean = this != OperationOutcome.SUCCESS
 
+/**
+ * Only a retryable failure with an explicit safe callback may show a retry affordance: a
+ * BLOCKED/CANCELLED refusal or a terminal command error has nothing safe to replay.
+ */
+fun OperationFeedback.safeRetryLabel(): String? =
+    if (outcome == OperationOutcome.RETRYABLE_FAILURE && onRetry != null) "Retry" else null
+
 data class OperationFeedback(
     val outcome: OperationOutcome,
     val message: String,

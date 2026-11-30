@@ -156,6 +156,18 @@ class OverviewStateReducerTest {
     }
 
     @Test
+    fun theJobsPillCountsQueuedWorkAsLive() {
+        assertEquals(
+            1,
+            countInProgressJobs(listOf(jobs.first().copy(phase = JobPhase.QUEUED))),
+        )
+        assertEquals(
+            0,
+            countInProgressJobs(listOf(jobs.first().copy(phase = JobPhase.SUCCEEDED))),
+        )
+    }
+
+    @Test
     fun activeJobsSummarySeparatesLiveWorkFromOutcomes() {
         assertEquals("No active jobs", activeJobsSummary(emptyList()))
         assertEquals("2 in progress", activeJobsSummary(jobs + jobs.map { it.copy(id = "job-2", phase = JobPhase.QUEUED) }))

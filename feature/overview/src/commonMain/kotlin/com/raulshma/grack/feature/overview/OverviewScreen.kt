@@ -195,9 +195,7 @@ fun OverviewScreen(
         viewModel.toggleEditMode()
     }
 
-    val runningJobsCount = state.activeJobs.count {
-        it.phase == JobPhase.RUNNING || it.phase == JobPhase.CONNECTING
-    }
+    val runningJobsCount = countInProgressJobs(state.activeJobs)
     val onlineCount = state.servers.values.count {
         it.health == ServerHealth.ONLINE || it.health == ServerHealth.WARNING
     }

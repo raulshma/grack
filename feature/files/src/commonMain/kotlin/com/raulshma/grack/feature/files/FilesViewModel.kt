@@ -378,7 +378,10 @@ class FilesViewModel(
     }
 
     fun stageNodeCopySelection(server: Server, paths: Collection<String>) {
-        val unique = paths.filter { normalizeRemotePath(it) != null }.toSet()
+        // Use the same canonicalization the gate/audit uses; a `/a/../b` path staged for copy
+        // must act on exactly the path shown in the confirmation.
+        val (canonical, _) = RemoteManagePolicy.canonicalPaths(paths.toList())
+        val unique = canonical.toSet()
         if (unique.isEmpty()) {
             clearNodeCopySelection()
             return
@@ -1304,6 +1307,14 @@ class FilesViewModel(
         val movable = usable.filter { remotePathForUpload(directory, it.substringAfterLast('/')) != it }
         if (movable.isEmpty()) {
             setFilesMessage(server.id, "The selected items are already in $directory")
+            return
+        }
+        val movePlan = planMoveTargets(movable, directory)
+        if (movePlan.duplicateNames.isNotEmpty()) {
+            setFilesMessage(
+                server.id,
+                "Cannot move: ${movePlan.duplicateNames.sorted().joinToString(", ")} would collide in $directory",
+            )
             return
         }
         val count = movable.size

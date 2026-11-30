@@ -2552,7 +2552,7 @@ private fun NetworkTab(
             val shownPorts = netFiles.ports.take(12)
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ExpressiveSectionHeader(title = "Listening Ports", count = netFiles.ports.size)
+                    ExpressiveSectionHeader(title = "Listening Ports", count = shownPorts.size)
                     ExpressiveGroupedCard {
                         shownPorts.forEachIndexed { index, p ->
                             ExpressiveGroupedItem(

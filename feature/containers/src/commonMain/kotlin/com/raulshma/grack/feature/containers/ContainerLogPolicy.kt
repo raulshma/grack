@@ -29,6 +29,18 @@ fun filterLogLinesDetailed(
     return LogLineFilterResult.Filtered(lines, lines.joinToString("\n"))
 }
 
+/**
+ * Overlapping actions on one container are independent: a Set would clear the spinner when
+ * the first finishes while the second is still on the wire. Count them instead.
+ */
+internal fun beginContainerTransition(counts: Map<String, Int>, id: String): Map<String, Int> =
+    counts + (id to (counts[id] ?: 0) + 1)
+
+internal fun endContainerTransition(counts: Map<String, Int>, id: String): Map<String, Int> {
+    val remaining = (counts[id] ?: 0) - 1
+    return if (remaining <= 0) counts - id else counts + (id to remaining)
+}
+
 /** Sentinels used while a fresh log load is pending; none of them are real container output. */
 internal val CONTAINER_LOG_PLACEHOLDERS = setOf("(no log output)", "(logs unavailable)")
 

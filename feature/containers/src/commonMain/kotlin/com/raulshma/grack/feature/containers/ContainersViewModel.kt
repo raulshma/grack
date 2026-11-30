@@ -58,6 +58,8 @@ data class ContainersUiState(
     val filter: ContainerFilter = ContainerFilter.ALL,
     val sort: ContainerSortOption = ContainerSortOption.NAME,
     val activeTransitionIds: Set<String> = emptySet(),
+    /** Counts behind [activeTransitionIds]; overlapping actions never clear each other's spinner. */
+    val transitionCounts: Map<String, Int> = emptyMap(),
     val logsContainer: ContainerInfo? = null,
     val logsText: String = "",
     val isLoadingLogs: Boolean = false,
@@ -341,7 +343,10 @@ class ContainersViewModel private constructor(
     }
 
     private suspend fun executeContainerAction(server: Server, container: ContainerInfo, action: ContainerAction) {
-        _uiState.update { it.copy(activeTransitionIds = it.activeTransitionIds + container.id) }
+        _uiState.update { state ->
+            val counts = beginContainerTransition(state.transitionCounts, container.id)
+            state.copy(transitionCounts = counts, activeTransitionIds = counts.keys)
+        }
         try {
             val result = controller.performContainerAction(server, container, action)
             val outcome = result.toOperationFeedback(
@@ -373,7 +378,10 @@ class ContainersViewModel private constructor(
                 it.copy(feedback = error.toOperationFeedback("${action.label.lowercase()} container ${container.name}"))
             }
         } finally {
-            _uiState.update { it.copy(activeTransitionIds = it.activeTransitionIds - container.id) }
+            _uiState.update { state ->
+                val counts = endContainerTransition(state.transitionCounts, container.id)
+                state.copy(transitionCounts = counts, activeTransitionIds = counts.keys)
+            }
         }
     }
 

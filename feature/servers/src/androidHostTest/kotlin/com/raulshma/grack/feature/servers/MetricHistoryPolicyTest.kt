@@ -28,6 +28,16 @@ class MetricHistoryPolicyTest {
     )
 
     @Test
+    fun nonFiniteTemperaturesAreTreatedAsChartGaps() {
+        assertEquals(listOf(10f, 10f, 20f), listOf<Float?>(null, 10f, 20f).carriedForwardForChart())
+        assertEquals(
+            listOf(10f, 10f, 10f, 20f),
+            listOf<Float?>(Float.NaN, 10f, Float.POSITIVE_INFINITY, 20f).carriedForwardForChart(),
+        )
+        assertNull(listOf<Float?>(Float.NaN, null).carriedForwardForChart())
+    }
+
+    @Test
     fun rangeDurationsMatchTheirLabels() {
         assertEquals(60L * 60 * 1000, MetricHistoryRange.LAST_HOUR.durationMs)
         assertEquals(6L * 60 * 60 * 1000, MetricHistoryRange.LAST_6_HOURS.durationMs)

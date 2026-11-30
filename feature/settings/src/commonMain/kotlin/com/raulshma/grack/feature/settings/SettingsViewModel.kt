@@ -52,6 +52,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
@@ -367,9 +369,30 @@ class SettingsViewModel private constructor(
      * Starts a manual broadcast. A confirmation-requiring runbook only exposes a pending
      * request here; no SSH call is made until [confirmBroadcastSnippet] after the UI gate.
      */
+    /** A refused broadcast is a fact for every target, not just a message in the sheet. */
+    private fun recordBroadcastBlocked(snippet: Snippet) {
+        val targets = snippetTargetServers(uiState.value.servers, snippet.targetTags)
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            // Ledger writes must survive the sheet closing immediately after the refusal.
+            withContext(NonCancellable) {
+                targets.forEach { target ->
+                    controller.recordBlockedAction(
+                        server = target,
+                        category = AuditCategory.SSH,
+                        actionTitle = "Broadcast: ${snippet.name}",
+                        command = snippet.commandTemplate,
+                        reason = "Safe Read-Only Mode is active",
+                    )
+                }
+            }
+        }
+    }
+
     fun broadcastSnippet(snippet: Snippet) {
         if (uiState.value.preferences.safeReadOnlyMode) {
             _message.value = "Blocked: Safe Read-Only Mode active"
+            recordBroadcastBlocked(snippet)
             return
         }
         if (snippetTargetServers(uiState.value.servers, snippet.targetTags).isEmpty()) {
@@ -396,6 +419,7 @@ class SettingsViewModel private constructor(
     private fun executeBroadcast(snippet: Snippet) {
         if (uiState.value.preferences.safeReadOnlyMode) {
             _message.value = "Blocked: Safe Read-Only Mode active"
+            recordBroadcastBlocked(snippet)
             return
         }
         viewModelScope.launch {

@@ -24,3 +24,18 @@ object RemoteManagePolicy {
         return accepted.keys.toList() to rejected
     }
 }
+
+/**
+ * Two sources in different directories can share a basename. Mapping both into one directory
+ * would silently overwrite the first; report the duplicate destination before any gate opens.
+ */
+data class MoveTargetPlan(val targets: List<Pair<String, String>>, val duplicateNames: Set<String>)
+
+fun planMoveTargets(paths: List<String>, directory: String): MoveTargetPlan {
+    val targets = paths.map { it to remotePathForUpload(directory, it.substringAfterLast('/')) }
+    val counts = targets.groupingBy { it.second }.eachCount()
+    return MoveTargetPlan(
+        targets = targets,
+        duplicateNames = counts.filterValues { it > 1 }.keys.toSet(),
+    )
+}

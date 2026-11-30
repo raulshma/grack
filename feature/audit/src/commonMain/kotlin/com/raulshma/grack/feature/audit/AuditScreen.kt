@@ -897,7 +897,7 @@ private fun outcomeVisuals(entry: AuditEntry): OutcomeVisual {
     return when (entry.outcome) {
         AuditOutcome.SUCCESS -> OutcomeVisual(
             icon = Icons.Rounded.CheckCircle,
-            label = "OK",
+            label = auditOutcomeLabel(AuditOutcome.SUCCESS).uppercase(),
             containerColor = design.statusOkContainer,
             contentColor = design.onStatusOkContainer,
         )

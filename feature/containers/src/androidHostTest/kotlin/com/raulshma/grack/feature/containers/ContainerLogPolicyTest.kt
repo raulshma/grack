@@ -24,6 +24,16 @@ class ContainerLogPolicyTest {
     }
 
     @Test
+    fun overlappingContainerActionsKeepTheirSpinnerUntilTheLastOneEnds() {
+        val first = beginContainerTransition(emptyMap(), "web")
+        val second = beginContainerTransition(first, "web")
+        assertEquals(2, second["web"])
+        val afterFirst = endContainerTransition(second, "web")
+        assertEquals(setOf("web"), afterFirst.keys)
+        assertEquals(emptyMap<String, Int>(), endContainerTransition(afterFirst, "web"))
+    }
+
+    @Test
     fun aFilteredEmptyLogIsNotReportedAsNoOutput() {
         assertEquals("real output", logDisplayText("real output", hasQuery = false))
         assertEquals("(no log output)", logDisplayText("", hasQuery = false))

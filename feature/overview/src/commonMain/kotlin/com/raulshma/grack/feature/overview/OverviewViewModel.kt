@@ -428,6 +428,11 @@ internal fun pollResultSummary(progress: ClusterPollProgress): String = when {
     else -> "All ${progress.total} nodes refreshed"
 }
 
+/** Queued/connecting/running are live work; terminal phases are not. */
+internal fun countInProgressJobs(jobs: List<ActiveJob>): Int = jobs.count {
+    it.phase == JobPhase.QUEUED || it.phase == JobPhase.CONNECTING || it.phase == JobPhase.RUNNING
+}
+
 /**
  * The active-jobs sheet header reports live work separately from finished outcomes; a
  * cancelled job is an outcome, not work still in progress.
