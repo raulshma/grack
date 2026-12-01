@@ -43,12 +43,14 @@ implementation follows; deviations are called out below, not made silently.
 
 ### Folder size
 
-8. A folder row shows the **recursive on-disk size** of all descendants plus an item count,
-   labelled "on disk" because `du -sk` measures allocated KiB, not apparent file bytes.
+8. A folder row shows the **recursive on-disk size** of all descendants, labelled "on disk"
+   because `du -sk` measures allocated KiB, not apparent file bytes. A descendant count is shown
+   only when a captured probe carries one; the live probe no longer pays for a second walk.
 9. The size comes from a **read-only `du -sk` probe** through the existing SSH transport seam:
-   one round trip, cancellable, cached per node/path, invalidated when that node's listing is
-   reloaded or a managed file operation runs. It is a read-only probe, so it writes no audit
-   entry.
+   one round trip, queued through a single consumer after a short settle, cached per node/path
+   for 60 s across navigation, and invalidated by a managed file operation. It is a read-only
+   probe, so it writes no audit entry. (Performance amendment, 2026-12-01: the earlier
+   four-at-a-time probe that wiped its cache on every navigation starved SFTP listings.)
 10. While loading the row shows `—`; on failure it shows `—` with the reason, or the previous
     cached value marked stale. It never blocks browsing and never fabricates a number.
 11. `RemoteFileSort.SIZE` uses the computed on-disk size for folders when known; folders with
@@ -79,9 +81,9 @@ implementation follows; deviations are called out below, not made silently.
 ## Why each decision is safe
 
 - The `du` probe is a shell command with a single `shellQuote`d absolute path and no stdin,
-  so it cannot inject a second command or carry credentials. Probes are bounded to four at a
-  time (rows are composed eagerly in one `LazyColumn` item), cached per node/path, and cancelled
-  on reload so a slow folder cannot pin the UI or publish a stale result.
+  so it cannot inject a second command or carry credentials. Probes are serialized through one
+  consumer with a navigation-settle delay, cached per node/path for 60 s, and cancelled by a
+  managed mutation so a slow folder cannot pin the UI or publish a stale result.
 - Selection paths are absolute and normalized at staging time; a stale path reaches preflight
   as a normal transfer with its recorded size, never as a path traversal.
 - Removing the always-visible path field does not remove arbitrary-path navigation: it moves

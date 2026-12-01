@@ -40,17 +40,19 @@ const val FOLDER_SIZE_PROBE_TIMEOUT_MS: Long = 10_000L
 data class RemoteFolderSize(val bytes: Long, val itemCount: Int?)
 
 /**
- * One read-only execution: `du -sk` for allocated KiB, then a line count for the descendant
- * items. Both paths are shell-quoted, so spaces and quotes stay inside one argument each.
- * The marker is unlikely to appear in a real path; if the count cannot be parsed the size is
- * still usable. No audit entry belongs to this command — it changes nothing.
+ * One read-only execution: `du -sk` for allocated KiB. The path is shell-quoted, so spaces and
+ * quotes stay inside one argument. A second `find … | wc -l` used to double the recursive walk;
+ * on a large tree that pushed the command past its budget and, with several rows probing at
+ * once, starved the SFTP listings navigation depends on. The count is no longer requested —
+ * [parseRemoteFolderSize] still reads one when a captured response carries the old marker.
+ * No audit entry belongs to this command — it changes nothing.
  */
-fun remoteFolderSizeCommand(remotePath: String): String {
-    val quoted = shellQuote(remotePath)
-    return "du -sk -- $quoted; printf '\\n__GRACK_ITEM_COUNT__\\n'; find $quoted -mindepth 1 | wc -l"
-}
+fun remoteFolderSizeCommand(remotePath: String): String = "du -sk -- ${shellQuote(remotePath)}"
 
-/** Parses the output of [remoteFolderSizeCommand]; `null` means the probe was unusable. */
+/**
+ * Parses the output of [remoteFolderSizeCommand]; a legacy `__GRACK_ITEM_COUNT__` marker is still
+ * understood so an old capture keeps its count. `null` means the probe was unusable.
+ */
 fun parseRemoteFolderSize(stdout: String): RemoteFolderSize? {
     val marker = "__GRACK_ITEM_COUNT__"
     val sizeLine = stdout.substringBefore(marker).lineSequence().firstOrNull()?.trim().orEmpty()

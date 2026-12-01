@@ -121,7 +121,7 @@ node confirms them.
 - [ ] Android device + node: compact path header's reveal panel shows the full path, path field navigation still works, and the up arrow reaches the parent
 - [ ] Android device: long press on files and folders opens the options sheet; the overflow icon still works and TalkBack announces both triggers
 - [ ] Android device: staged selection survives rotation, process death and node switches; "Copy here" targets the displayed directory on the new node; Clear/leave/dropped-node reset it
-- [ ] Android device + node(s): `du -sk -- '<path>'` returns oneKiB figure on the user's distros (including paths with spaces/quotes), the item count parses, and folder rows show the expected on-disk size in a large tree; permission denials and missing `du` degrade to `—` without blocking browsing
+- [ ] Android device + node(s): `du -sk -- '<path>'` returns oneKiB figure on the user's distros (including paths with spaces/quotes), and folder rows show the expected on-disk size in a large tree without delaying navigation; permission denials and missing `du` degrade to `—` without blocking browsing. The old `find … | wc -l` count probe was removed for performance (2026-12-01), so the descendant count is no longer exercised on hardware
 - [ ] Android device: fixed selection section remains readable at 200% font and in all three themes, with the primary CTA and destructive icon meeting contrast expectations
 - [ ] Android device + node: destination folder browser lists directories on a real node, "Use this folder" fills the typed path, and the typed path still works for manual entry
 

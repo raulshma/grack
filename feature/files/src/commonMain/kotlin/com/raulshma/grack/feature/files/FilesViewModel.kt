@@ -21,6 +21,7 @@ import com.raulshma.grack.feature.actiongate.PendingActionConfirmation
 import io.github.vinceglb.filekit.PlatformFile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -32,8 +33,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.CoroutineContext
 
@@ -83,6 +82,8 @@ data class FolderSizeState(
     val itemCount: Int? = null,
     val isLoading: Boolean = false,
     val error: String? = null,
+    /** Clock reading of the successful probe, used for the TTL that survives navigation. */
+    val measuredAtEpochMs: Long? = null,
 )
 
 /** Screen-level state: node list, preferences and the requested node id (route-owned). */
@@ -184,6 +185,12 @@ data class FileTransferReceipt(
 fun FileTransferReceipt.isBulkRetryEligible(): Boolean =
     retry != null && (outcome == FileTransferOutcome.FAILED || outcome == FileTransferOutcome.TIMEOUT)
 
+/** How long a measured folder size is reused before another recursive probe is allowed. */
+const val FOLDER_SIZE_CACHE_TTL_MS: Long = 60_000L
+
+/** Quiet period that lets a navigation burst finish composing rows before any probe starts. */
+const val FOLDER_SIZE_PROBE_SETTLE_MS: Long = 300L
+
 /** Files above 100 MB need an explicit confirmation dialog before a transfer starts. */
 const val LARGE_TRANSFER_CONFIRM_BYTES: Long = 100L * 1024 * 1024
 
@@ -273,13 +280,35 @@ class FilesViewModel(
     private val _folderSizes = MutableStateFlow<Map<String, Map<String, FolderSizeState>>>(emptyMap())
     val folderSizes: StateFlow<Map<String, Map<String, FolderSizeState>>> = _folderSizes.asStateFlow()
 
-    /** Bumped on invalidation so visible rows re-request a size instead of showing "measuring…". */
+    /** Bumped on mutation invalidation so visible rows re-request a size instead of showing "measuring…". */
     private val _folderSizeGeneration = MutableStateFlow(0)
     val folderSizeGeneration: StateFlow<Int> = _folderSizeGeneration.asStateFlow()
 
-    private val folderSizeJobs = mutableMapOf<String, Job>()
-    /** Rows are composed eagerly inside one LazyColumn item, so bound simultaneous SSH probes. */
-    private val folderSizeSemaphore = Semaphore(4)
+    /**
+     * Folder-size probes are queued and run one at a time. The old four-at-a-time design ran a
+     * recursive walk per visible row and starved the SFTP listing that navigation needs. A burst
+     * of row requests is debounced, and a request is dropped if the user has already navigated
+     * away from the directory that produced it.
+     */
+    private data class FolderSizeRequest(
+        val server: Server,
+        val entry: RemoteFileEntry,
+        val browsedPath: String,
+        val generation: Int,
+    )
+
+    private val folderSizeRequests = Channel<FolderSizeRequest>(Channel.BUFFERED)
+    private val queuedFolderSizeKeys = mutableSetOf<String>()
+    /** The one in-flight probe, keyed so invalidation only cancels probes for its own node. */
+    private var activeFolderSizeProbe: Pair<String, Job>? = null
+
+    private fun folderSizeKey(serverId: String, path: String): String = "$serverId|$path"
+
+    private fun folderSizeIsFresh(state: FolderSizeState?): Boolean {
+        val measuredAt = state?.measuredAtEpochMs ?: return false
+        return state.error == null && !state.isLoading &&
+            currentTimeEpochMs() - measuredAt < FOLDER_SIZE_CACHE_TTL_MS
+    }
 
     fun filesState(serverId: String): FilesState =
         _fileStates.value[serverId] ?: FilesState(serverId = serverId)
@@ -364,6 +393,51 @@ class FilesViewModel(
                 }
             }
         }
+        // Single consumer: at most one recursive walk in flight, and never for a directory the
+        // user has already left. The settle delay collapses a whole screen's row requests into
+        // one pass after navigation stops, so a fast back/forth cannot launch a fleet of probes.
+        viewModelScope.launch {
+            while (isActive) {
+                val first = folderSizeRequests.receive()
+                kotlinx.coroutines.delay(FOLDER_SIZE_PROBE_SETTLE_MS)
+                var request: FolderSizeRequest? = first
+                while (isActive && request != null) {
+                    runFolderSizeProbe(request)
+                    request = folderSizeRequests.tryReceive().getOrNull()
+                }
+            }
+        }
+    }
+
+    private suspend fun runFolderSizeProbe(request: FolderSizeRequest) {
+        val key = folderSizeKey(request.server.id, request.entry.fullPath)
+        // A queued request can outlive its listing: skip it rather than probing a directory the
+        // user already left or a cache that a mutation invalidated after the request was made.
+        if (request.generation != _folderSizeGeneration.value) return
+        if (filesState(request.server.id).currentPath != request.browsedPath) return
+        if (folderSizeIsFresh(_folderSizes.value[request.server.id]?.get(request.entry.fullPath))) return
+        updateFolderSize(request.server.id, request.entry.fullPath) { it.copy(isLoading = true, error = null) }
+        val probe = viewModelScope.launch {
+            try {
+                val size = controller.remoteFolderSize(request.server, request.entry.fullPath)
+                updateFolderSize(request.server.id, request.entry.fullPath) {
+                    FolderSizeState(
+                        bytes = size.bytes,
+                        itemCount = size.itemCount,
+                        measuredAtEpochMs = currentTimeEpochMs(),
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failed: Throwable) {
+                updateFolderSize(request.server.id, request.entry.fullPath) { current ->
+                    current.copy(isLoading = false, error = failed.message ?: "Size unavailable")
+                }
+            }
+        }
+        activeFolderSizeProbe = key to probe
+        probe.join()
+        if (activeFolderSizeProbe?.first == key) activeFolderSizeProbe = null
     }
 
     /** Paths staged from [serverId], empty when the pending copy belongs to another node. */
@@ -415,16 +489,31 @@ class FilesViewModel(
         clearNodeCopySelection()
     }
 
+    /** Loads a node's last browsed directory once, either from route selection or cold start. */
+    fun ensureFilesLoaded(server: Server) {
+        val load = filesState(server.id).filesLoad
+        if (load.hasLoaded || load.isLoading) return
+        loadFiles(server, uiState.value.preferences.lastFilesPathsByServerId[server.id] ?: "/")
+    }
+
     /** Route-driven node selection; the choice and its last directory are durable preferences. */
     fun selectServer(serverId: String?) {
         _selectedServerId.value = serverId
-        viewModelScope.launch {
-            repository.updatePreferences { it.copy(lastFilesServerId = serverId) }
-            if (serverId == null) return@launch
-            val server = repository.getServerById(serverId) ?: return@launch
-            val path = repository.preferences.first().lastFilesPathsByServerId[serverId] ?: "/"
-            loadFiles(server, path)
+        viewModelScope.launch { repository.updatePreferences { it.copy(lastFilesServerId = serverId) } }
+        if (serverId == null) return
+        val snapshot = uiState.value
+        val server = snapshot.servers.firstOrNull { it.id == serverId }
+        if (server == null) {
+            // The node flow may not have emitted this one yet; resolve it once off the main path.
+            viewModelScope.launch {
+                val resolved = repository.getServerById(serverId) ?: return@launch
+                loadFiles(resolved, repository.preferences.first().lastFilesPathsByServerId[serverId] ?: "/")
+            }
+            return
         }
+        // Start the listing synchronously: the screen's first-load effect then sees isLoading
+        // and does not fire a second, competing SFTP listing for the same node.
+        loadFiles(server, snapshot.preferences.lastFilesPathsByServerId[serverId] ?: "/")
     }
 
     private fun updateFiles(serverId: String, transform: (FilesState) -> FilesState) {
@@ -463,8 +552,9 @@ class FilesViewModel(
         }
         val requestId = (filesRequestIds[server.id] ?: 0L) + 1L
         filesRequestIds[server.id] = requestId
-        invalidateFolderSizes(server.id)
         val changingDirectory = filesState(server.id).currentPath != normalized
+        // Folder sizes are cached across navigation with a TTL; only a real mutation calls
+        // invalidateFolderSizes. Re-listing a directory is not evidence that its size changed.
         updateFiles(server.id) { current ->
             current.copy(
                 currentPath = normalized,
@@ -478,8 +568,11 @@ class FilesViewModel(
             )
         }
         viewModelScope.launch {
-            repository.updatePreferences { prefs ->
-                prefs.copy(lastFilesPathsByServerId = prefs.lastFilesPathsByServerId + (server.id to normalized))
+            // A refresh of the same directory must not write the same preference again.
+            if (changingDirectory) {
+                repository.updatePreferences { prefs ->
+                    prefs.copy(lastFilesPathsByServerId = prefs.lastFilesPathsByServerId + (server.id to normalized))
+                }
             }
             try {
                 val files = controller.listFiles(server, normalized)
@@ -510,50 +603,45 @@ class FilesViewModel(
         }
     }
 
+    /**
+     * Forget measured sizes after a real mutation on this node. Navigation and plain refreshes
+     * deliberately keep the cache: re-listing a directory says nothing about a folder's subtree.
+     */
     private fun invalidateFolderSizes(serverId: String) {
-        // Snapshot first: cancelling a job runs its `finally`, which removes it from the same
-        // map, and mutating that map while iterating it throws CME under the test dispatcher.
-        folderSizeJobs.entries.toList().forEach { (key, job) ->
-            if (key.startsWith("$serverId|")) {
-                job.cancel()
-                folderSizeJobs.remove(key)
-            }
+        if (activeFolderSizeProbe?.first?.startsWith("$serverId|") == true) {
+            activeFolderSizeProbe?.second?.cancel()
+            activeFolderSizeProbe = null
+        }
+        queuedFolderSizeKeys.removeAll { it.startsWith("$serverId|") }
+        // A Channel cannot be filtered in place: put back the other nodes' pending requests.
+        val otherNodes = mutableListOf<FolderSizeRequest>()
+        while (true) {
+            val pending = folderSizeRequests.tryReceive().getOrNull() ?: break
+            if (pending.server.id != serverId) otherNodes += pending
+        }
+        otherNodes.forEach { pending ->
+            queuedFolderSizeKeys += folderSizeKey(pending.server.id, pending.entry.fullPath)
+            folderSizeRequests.trySend(pending)
         }
         _folderSizes.update { current -> current + (serverId to emptyMap()) }
         _folderSizeGeneration.update { it + 1 }
     }
 
     /**
-     * Probes one visible folder's recursive size. Already-known sizes are reused; an in-flight
-     * probe is not duplicated. Cancellation on navigation is deliberate — no stale result may
-     * overwrite a newer listing.
+     * Queues one visible folder's recursive size. Fresh cached sizes are reused, duplicates are
+     * coalesced, and a single consumer walks one folder at a time after the navigation burst
+     * settles — a directory with dozens of children must never start dozens of `du` processes.
      */
     fun requestFolderSize(server: Server, entry: RemoteFileEntry) {
         if (!entry.isDirectory) return
-        val key = "${server.id}|${entry.fullPath}"
-        if (folderSizeJobs.containsKey(key)) return
-        val known = _folderSizes.value[server.id]?.get(entry.fullPath)
-        if (known != null && !known.isLoading && known.error == null) return
-        updateFolderSize(server.id, entry.fullPath) { it.copy(isLoading = true, error = null) }
-        val job = viewModelScope.launch {
-            try {
-                val size = folderSizeSemaphore.withPermit {
-                    controller.remoteFolderSize(server, entry.fullPath)
-                }
-                updateFolderSize(server.id, entry.fullPath) {
-                    FolderSizeState(bytes = size.bytes, itemCount = size.itemCount)
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failed: Throwable) {
-                updateFolderSize(server.id, entry.fullPath) { current ->
-                    current.copy(isLoading = false, error = failed.message ?: "Size unavailable")
-                }
-            } finally {
-                if (folderSizeJobs[key] === this@launch) folderSizeJobs.remove(key)
-            }
-        }
-        folderSizeJobs[key] = job
+        val key = folderSizeKey(server.id, entry.fullPath)
+        // A row can recompose while its probe is in flight; do not queue a second walk for it.
+        if (queuedFolderSizeKeys.contains(key) || activeFolderSizeProbe?.first == key) return
+        if (folderSizeIsFresh(_folderSizes.value[server.id]?.get(entry.fullPath))) return
+        queuedFolderSizeKeys += key
+        folderSizeRequests.trySend(
+            FolderSizeRequest(server, entry, filesState(server.id).currentPath, _folderSizeGeneration.value),
+        )
     }
 
     /** Directories at [path] for the destination folder browser; callers handle listing errors. */
@@ -1228,6 +1316,7 @@ class FilesViewModel(
             try {
                 controller.createRemoteDirectory(server, fullPath)
                 setFilesMessage(server.id, "Created folder $fullPath")
+                invalidateFolderSizes(server.id)
                 loadFiles(server, parent)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1444,6 +1533,8 @@ class FilesViewModel(
                 },
             )
         }
+        // A completed (or partially completed) mutation may have changed subtree sizes.
+        invalidateFolderSizes(server.id)
         loadFiles(server, filesState(server.id).currentPath)
     }
 

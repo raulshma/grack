@@ -78,6 +78,7 @@ class FilesViewModelManageTest {
 
         /** Scripted listing per browsed path; tests mutate it to observe the refresh. */
         var listHandler: (remotePath: String) -> List<RemoteFileEntry> = { emptyList() }
+        val listCalls = mutableListOf<String>()
         var deleteHandler: (remotePath: String) -> Unit = { }
         var moveHandler: (fromPath: String, toPath: String) -> Boolean = { _, _ -> false }
         var createHandler: (remotePath: String) -> Unit = { }
@@ -149,8 +150,10 @@ class FilesViewModelManageTest {
         override suspend fun openShell(server: Server, allServers: List<Server>, cols: Int, rows: Int): SshShellSession =
             throw UnsupportedOperationException("not used in tests")
 
-        override suspend fun listFiles(server: Server, allServers: List<Server>, remotePath: String, timeoutMs: Long): List<RemoteFileEntry> =
-            listHandler(remotePath)
+        override suspend fun listFiles(server: Server, allServers: List<Server>, remotePath: String, timeoutMs: Long): List<RemoteFileEntry> {
+            listCalls += remotePath
+            return listHandler(remotePath)
+        }
 
         override suspend fun readFileText(server: Server, allServers: List<Server>, remotePath: String, timeoutMs: Long): String = ""
 
@@ -283,6 +286,12 @@ class FilesViewModelManageTest {
     }
 
     private fun Harness.drain() {
+        scope.testScheduler.runCurrent()
+    }
+
+    /** Advances past the probe-settle delay so queued folder-size requests actually finish. */
+    private fun Harness.drainSizes() {
+        scope.testScheduler.advanceTimeBy(FOLDER_SIZE_PROBE_SETTLE_MS + 100L)
         scope.testScheduler.runCurrent()
     }
 
@@ -602,62 +611,158 @@ class FilesViewModelManageTest {
     }
 
     @Test
-    fun folderSizeIsCachedInvalidatedOnReloadAndNeverFabricated() = runTest {
+    fun folderSizeIsCachedAcrossNavigationAndInvalidatedByMutation() = runTest {
         withHarness(this) { h ->
             h.fake.listHandler = { listOf(dirEntry("/big")) }
             h.fake.executeHandler = { command ->
-                assertTrue(command.startsWith("du -sk -- '/big'"), command)
-                SshExecResult(0, "4096\t/big\n__GRACK_ITEM_COUNT__\n7\n", "", 1L)
+                assertEquals("du -sk -- '/big'", command)
+                SshExecResult(0, "4096\t/big\n", "", 1L)
             }
             h.viewModel.loadFiles(server, "/")
             h.drain()
 
             val folder = dirEntry("/big")
             h.viewModel.requestFolderSize(server, folder)
-            h.drain()
+            h.drainSizes()
             val known = h.viewModel.folderSizes.value[server.id]?.get("/big")
             assertEquals(4096L * 1024L, known?.bytes)
-            assertEquals(7, known?.itemCount)
+            assertNull(known?.itemCount, "the single-walk probe does not request a descendant count")
 
             val callsAfterFirst = h.fake.executeCalls.size
-            h.viewModel.requestFolderSize(server, folder)
-            h.drain()
-            assertEquals(callsAfterFirst, h.fake.executeCalls.size, "known size must be reused")
+            repeat(3) { h.viewModel.requestFolderSize(server, folder) }
+            h.drainSizes()
+            assertEquals(callsAfterFirst, h.fake.executeCalls.size, "duplicate probes must coalesce")
 
+            // Navigation keeps the measurement: re-listing a directory is not a subtree change.
+            h.viewModel.loadFiles(server, "/big")
+            h.drain()
             h.viewModel.loadFiles(server, "/")
             h.drain()
-            assertTrue(h.viewModel.folderSizes.value[server.id].isNullOrEmpty())
             h.viewModel.requestFolderSize(server, folder)
+            h.drainSizes()
+            assertEquals(callsAfterFirst, h.fake.executeCalls.size, "navigation must reuse a fresh size")
+
+            // A real mutation does invalidate, so the next probe is a fresh calculation.
+            h.viewModel.createDirectory(server, "new")
             h.drain()
-            assertTrue(h.fake.executeCalls.size > callsAfterFirst, "reload must invalidate the cache")
+            h.viewModel.requestFolderSize(server, folder)
+            h.drainSizes()
+            assertTrue(h.fake.executeCalls.size > callsAfterFirst, "mutation must invalidate the cache")
         }
     }
 
     @Test
-    fun failedAndCancelledSizeProbesNeverPublishAByteCount() = runTest {
+    fun sizeProbesAreDebouncedSerializedAndFailuresAreNotRetriedOnNavigation() = runTest {
         withHarness(this) { h ->
-            h.fake.listHandler = { listOf(dirEntry("/big")) }
-            h.fake.executeHandler = { SshExecResult(1, "", "Permission denied", 1L) }
+            h.fake.listHandler = { listOf(dirEntry("/a"), dirEntry("/b"), dirEntry("/c")) }
+            var inFlight = 0
+            var maxInFlight = 0
+            h.fake.executeHandler = {
+                inFlight++
+                maxInFlight = maxOf(maxInFlight, inFlight)
+                kotlinx.coroutines.delay(10)
+                inFlight--
+                SshExecResult(1, "", "Permission denied", 1L)
+            }
             h.viewModel.loadFiles(server, "/")
             h.drain()
-            h.viewModel.requestFolderSize(server, dirEntry("/big"))
-            h.drain()
-            val failed = h.viewModel.folderSizes.value[server.id]?.get("/big")
+
+            listOf("/a", "/b", "/c").forEach { h.viewModel.requestFolderSize(server, dirEntry(it)) }
+            h.drain() // before the settle delay: no walk has started
+            assertTrue(h.fake.executeCalls.isEmpty())
+            h.drainSizes()
+            assertEquals(3, h.fake.executeCalls.size)
+            assertEquals(1, maxInFlight, "only one recursive walk may run at a time")
+
+            val failed = h.viewModel.folderSizes.value[server.id]?.get("/a")
             assertNull(failed?.bytes)
             assertTrue(failed?.error?.contains("Permission denied") == true)
 
-            val gate = CompletableDeferred<Unit>()
-            h.fake.executeHandler = { command ->
-                gate.await()
-                SshExecResult(0, "4096\t/big\n__GRACK_ITEM_COUNT__\n7\n", "", 1L)
-            }
-            h.viewModel.requestFolderSize(server, dirEntry("/other"))
+            val callsAfterFirstPass = h.fake.executeCalls.size
+            h.viewModel.loadFiles(server, "/a")
             h.drain()
-            h.viewModel.loadFiles(server, "/") // cancels the in-flight probe
+            h.viewModel.loadFiles(server, "/")
+            h.drain()
+            h.viewModel.requestFolderSize(server, dirEntry("/a"))
+            h.drainSizes()
+            assertEquals(callsAfterFirstPass, h.fake.executeCalls.size, "navigation must not retry a failure")
+        }
+    }
+
+    @Test
+    fun navigatingBeforeTheProbeSettlesSkipsTheAbandonedRequest() = runTest {
+        withHarness(this) { h ->
+            h.fake.listHandler = { listOf(dirEntry("/big")) }
+            h.fake.executeHandler = { SshExecResult(0, "4096\t/big\n", "", 1L) }
+            h.viewModel.loadFiles(server, "/")
+            h.drain()
+
+            h.viewModel.requestFolderSize(server, dirEntry("/big"))
+            // The user left the directory before the settle delay expired; no walk is worth it.
+            h.viewModel.loadFiles(server, "/big")
+            h.drain()
+            h.drainSizes()
+
+            assertEquals(0, h.fake.executeCalls.size)
+        }
+    }
+
+    @Test
+    fun inFlightSizeProbeIsCancelledByMutationInvalidation() = runTest {
+        withHarness(this) { h ->
+            h.fake.listHandler = { listOf(dirEntry("/big")) }
+            val gate = CompletableDeferred<Unit>()
+            h.fake.executeHandler = {
+                gate.await()
+                SshExecResult(0, "4096\t/big\n", "", 1L)
+            }
+            h.viewModel.loadFiles(server, "/")
+            h.drain()
+            h.viewModel.requestFolderSize(server, dirEntry("/big"))
+            h.drainSizes()
+            assertEquals(1, h.fake.executeCalls.size)
+            // Recomposition while the walk is parked must not start a second one.
+            h.viewModel.requestFolderSize(server, dirEntry("/big"))
+            h.drainSizes()
+            assertEquals(1, h.fake.executeCalls.size)
+
+            h.viewModel.createDirectory(server, "new") // invalidates and cancels the in-flight walk
             h.drain()
             gate.complete(Unit)
             h.drain()
             assertTrue(h.viewModel.folderSizes.value[server.id].isNullOrEmpty())
+        }
+    }
+
+    @Test
+    fun coldStartRestoresThePersistedDirectoryWithOneListing() = runTest {
+        withHarness(this) { h ->
+            h.repository.upsertServer(server)
+            h.repository.updatePreferences {
+                it.copy(lastFilesPathsByServerId = mapOf(server.id to "/docs"))
+            }
+            h.drain()
+            h.fake.listHandler = { emptyList() }
+
+            h.viewModel.ensureFilesLoaded(server)
+            h.viewModel.ensureFilesLoaded(server)
+            h.drain()
+
+            assertEquals(listOf("/docs"), h.fake.listCalls)
+        }
+    }
+
+    @Test
+    fun selectingANodeStartsExactlyOneListing() = runTest {
+        withHarness(this) { h ->
+            h.repository.upsertServer(server)
+            h.drain()
+            h.fake.listHandler = { emptyList() }
+
+            h.viewModel.selectServer(server.id)
+            h.drain()
+
+            assertEquals(listOf("/"), h.fake.listCalls)
         }
     }
 

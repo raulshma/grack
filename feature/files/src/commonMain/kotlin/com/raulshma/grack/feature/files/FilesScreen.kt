@@ -145,9 +145,9 @@ fun FilesScreen(
         }
     }
     LaunchedEffect(server?.id) {
-        if (server != null && !viewModel.filesState(server.id).filesLoad.hasLoaded) {
-            viewModel.loadFiles(server, "/")
-        }
+        // selectServer starts the persisted-path listing synchronously; ensureFilesLoaded is a
+        // no-op then, and only fills in a cold-start node the ViewModel restored from preferences.
+        if (server != null) viewModel.ensureFilesLoaded(server)
     }
 
     var nodeMenuExpanded by remember { mutableStateOf(false) }
@@ -183,12 +183,15 @@ fun FilesScreen(
     val stagedSourceName = uiState.servers.firstOrNull { it.id == stagedSourceId }?.name ?: "another node"
     val isStagedOnCurrentNode = server != null && server.id == stagedSourceId
     val nodeFolderSizes = folderSizes[server?.id].orEmpty()
+    // Size probes stream in one by one; re-deriving the whole list on every tick is wasted work
+    // unless the user is actually sorting by size.
+    val sizeSortKey = if (netFiles.fileSort == RemoteFileSort.SIZE) nodeFolderSizes else emptyMap()
     val shownFiles = remember(
         netFiles.files,
         netFiles.fileQuery,
         netFiles.fileSort,
         netFiles.showHiddenFiles,
-        nodeFolderSizes,
+        sizeSortKey,
     ) {
         filterAndSortRemoteFiles(
             files = netFiles.files,
