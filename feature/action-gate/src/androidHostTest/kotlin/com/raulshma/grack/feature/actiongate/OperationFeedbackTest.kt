@@ -62,6 +62,18 @@ class OperationFeedbackTest {
     }
 
     @Test
+    fun announcementsNameTheOutcomeBeforeTheDetail() {
+        assertEquals(
+            "Blocked: Stop failed",
+            OperationFeedback(OperationOutcome.BLOCKED, "Stop failed").announcement(),
+        )
+        assertEquals(
+            "Timed out: Stop failed",
+            OperationFeedback(OperationOutcome.TIMED_OUT, "Stop failed").announcement(),
+        )
+    }
+
+    @Test
     fun detailNeverExceedsItsBudgetWhenTheHeadIsLargerThanTheMax() {
         val detail = operationDetail("abcdefghij", maxChars = 5, headChars = 10)
         assertEquals(5, detail.length)

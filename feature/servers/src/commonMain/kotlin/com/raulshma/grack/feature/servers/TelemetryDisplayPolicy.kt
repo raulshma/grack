@@ -20,6 +20,9 @@ object TelemetryDisplayPolicy {
         ((load * 100f).roundToInt() / 100f).toString()
     }
 
+    /** Latency is measured in whole milliseconds; absent or negative readings are unknown. */
+    fun latencyOrDash(ms: Int?): String = if (ms == null || ms < 0) "—" else "$ms ms"
+
     fun fractionForBar(pct: Float?): Float =
         if (pct == null || !pct.isFinite()) 0f else (pct.coerceIn(0f, 100f) / 100f)
 }

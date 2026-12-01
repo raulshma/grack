@@ -543,7 +543,7 @@ class ContainersViewModel private constructor(
                 _uiState.update { state ->
                     if (state.logsServerId != server.id || state.logsContainer?.id != container.id) state else state.copy(
                         logsText = state.logsText.takeUnless {
-                            it.isBlank() || it.startsWith("Loading logs for ")
+                            it.isBlank() || it.startsWith("Loading logs for ") || isContainerLogsPlaceholder(it)
                         } ?: "(logs unavailable)",
                         logsFeedback = error.toOperationFeedback("load logs for ${container.name}", onRetry = { openLogs(server, container) }),
                     )

@@ -254,7 +254,9 @@ class UpdatesViewModel private constructor(
             }
             return
         }
-        scanNotes.value = emptyMap()
+        // Clear only the verdicts of nodes this wave actually re-scans. Nodes still running
+        // from an earlier wave keep their reported result instead of vanishing from the banner.
+        scanNotes.value = scanNotes.value - targets.mapTo(mutableSetOf()) { it.id }
         _ephemeral.update { it.copy(scanning = true) }
         targets.forEach { server ->
             viewModelScope.launch { scanServer(server, composeWaveBanner = true) }

@@ -19,6 +19,19 @@ enum class OperationOutcome {
 
 fun OperationOutcome.isFailure(): Boolean = this != OperationOutcome.SUCCESS
 
+/** Screen-reader wording names the outcome before the detail; color alone never carries it. */
+internal fun OperationFeedback.announcement(): String {
+    val outcome = when (outcome) {
+        OperationOutcome.SUCCESS -> "Success"
+        OperationOutcome.BLOCKED -> "Blocked"
+        OperationOutcome.CANCELLED -> "Cancelled"
+        OperationOutcome.TIMED_OUT -> "Timed out"
+        OperationOutcome.RETRYABLE_FAILURE -> "Connection failure"
+        OperationOutcome.TERMINAL_FAILURE -> "Command failed"
+    }
+    return "$outcome: $message"
+}
+
 /**
  * Only a retryable failure with an explicit safe callback may show a retry affordance: a
  * BLOCKED/CANCELLED refusal or a terminal command error has nothing safe to replay.

@@ -17,6 +17,14 @@ class TelemetryDisplayPolicyTest {
     }
 
     @Test
+    fun latencyUsesTheSameHonestGuard() {
+        assertEquals("—", TelemetryDisplayPolicy.latencyOrDash(null))
+        assertEquals("—", TelemetryDisplayPolicy.latencyOrDash(-1))
+        assertEquals("0 ms", TelemetryDisplayPolicy.latencyOrDash(0))
+        assertEquals("42 ms", TelemetryDisplayPolicy.latencyOrDash(42))
+    }
+
+    @Test
     fun loadUsesTheSameHonestGuard() {
         assertEquals("—", TelemetryDisplayPolicy.loadOrDash(null))
         assertEquals("—", TelemetryDisplayPolicy.loadOrDash(Float.NaN))

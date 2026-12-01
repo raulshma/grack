@@ -797,7 +797,7 @@ private fun ServersInventoryPane(
                                             verticalArrangement = Arrangement.spacedBy(4.dp),
                                         ) {
                                             MetricPillBadge(
-                                                text = "${metric.latencyMs}ms",
+                                                text = TelemetryDisplayPolicy.latencyOrDash(metric.latencyMs),
                                                 containerColor = if (isSelected) {
                                                     MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
                                                 } else {

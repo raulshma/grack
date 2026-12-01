@@ -956,7 +956,9 @@ class UpdatesViewModelTest {
             testScheduler.runCurrent()
             assertEquals(2, piScans)
             assertEquals(1, mintScans, "retry must not rescan unrelated nodes")
-            assertEquals("pi-node: up to date", h.state().statusBanner)
+            // A retry of one node keeps the verdict already reported by the other one:
+            // the banner describes all nodes with a result, not just the retried subset.
+            assertEquals("mint-node: up to date\npi-node: up to date", h.state().statusBanner)
             assertEquals(OperationFeedbackKind.SUCCESS, h.state().statusKind)
         }
     }

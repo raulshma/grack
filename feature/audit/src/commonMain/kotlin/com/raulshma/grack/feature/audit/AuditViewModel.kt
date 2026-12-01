@@ -241,6 +241,10 @@ internal fun auditEmptyStateDescription(hasEntries: Boolean): String = if (hasEn
 }
 
 /** Rows and filter pills use the same outcome words, so a filter never renames a result. */
+/** A ledger row with a blank title must still have a readable, honest label. */
+internal fun auditEntryTitleForDisplay(title: String): String =
+    title.takeIf(String::isNotBlank) ?: "(untitled event)"
+
 /** One short label for a row's screen-reader announcement, matching the visible pill. */
 internal fun auditOutcomeAnnouncement(outcome: AuditOutcome): String = "Outcome: ${auditOutcomeLabel(outcome)}"
 

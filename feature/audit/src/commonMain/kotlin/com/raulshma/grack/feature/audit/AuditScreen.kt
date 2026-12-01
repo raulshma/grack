@@ -775,7 +775,7 @@ private fun AuditTimelineRow(
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 Text(
-                    text = entry.actionTitle,
+                    text = auditEntryTitleForDisplay(entry.actionTitle),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
