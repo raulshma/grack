@@ -1,5 +1,8 @@
 package com.raulshma.grack.feature.terminal
 
+/** Pasted history queries are normalized once; recorded commands are never rewritten. */
+internal fun normalizeHistoryQuery(raw: String): String = raw.trim().lowercase()
+
 /** History drawer footer: makes clear when a query is hiding older commands. */
 fun historyResultSummary(visible: Int, total: Int): String = if (visible == total) {
     "$total ${if (total == 1) "command" else "commands"}"
@@ -12,7 +15,7 @@ fun historyResultSummary(visible: Int, total: Int): String = if (visible == tota
  * Filtering is case-insensitive and never changes the recorded history itself.
  */
 fun filterCommandHistory(history: List<String>, query: String): List<String> {
-    val needle = query.trim().lowercase()
+    val needle = normalizeHistoryQuery(query)
     // asReversed() is a live view over the caller's list; snapshots keep the drawer stable
     // while a new command is appended during a session.
     val recentFirst = history.asReversed().toList()

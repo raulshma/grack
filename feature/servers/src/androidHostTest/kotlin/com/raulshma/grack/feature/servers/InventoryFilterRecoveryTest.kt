@@ -8,6 +8,13 @@ import kotlin.test.assertEquals
 class InventoryFilterRecoveryTest {
 
     @Test
+    fun pastedInventoryQueriesAreNormalizedOnce() {
+        assertEquals("10.0.0.5", normalizeInventoryQuery("  10.0.0.5  "))
+        assertEquals("web", normalizeInventoryQuery(" WEB "))
+        assertEquals("", normalizeInventoryQuery(" \t "))
+    }
+
+    @Test
     fun emptyStateNamesAllActiveTriageDimensionsAndSavedViewIdsNeverCollide() {
         assertEquals("No nodes match the current view.", inventoryRecoveryMessage(InventoryFilters()))
         assertEquals(

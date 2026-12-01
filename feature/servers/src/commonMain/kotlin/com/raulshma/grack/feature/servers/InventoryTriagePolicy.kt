@@ -27,6 +27,9 @@ fun InventoryFilters.clearedTextAndTag(): InventoryFilters = copy(text = "", tag
 /** The "No Matching Nodes" recovery must reset every dimension, not just text and tag. */
 fun InventoryFilters.cleared(): InventoryFilters = InventoryFilters()
 
+/** Pasted inventory queries are normalized once, including case and surrounding whitespace. */
+internal fun normalizeInventoryQuery(raw: String): String = raw.trim().lowercase()
+
 /**
  * Search covers every endpoint a human might paste: primary host, fallback host and the
  * resolved jump endpoint. All five filter dimensions combine with AND.
@@ -38,7 +41,7 @@ fun filterInventory(
     allServers: List<Server> = emptyList(),
 ): List<ServerRuntimeState> {
     val byId = allServers.associateBy { it.id }
-    val query = filters.text.trim().lowercase()
+    val query = normalizeInventoryQuery(filters.text)
     return entries.filter { rt ->
         val server = rt.server
         val jumpEndpoint = server.jumpHostServerId?.let { byId[it]?.primaryHost }.orEmpty()

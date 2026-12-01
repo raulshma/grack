@@ -70,6 +70,9 @@ fun remotePathBreadcrumbs(path: String): List<RemotePathBreadcrumb> {
     return result
 }
 
+/** Pasted explorer queries are normalized once; an explicit query still finds dotfiles. */
+internal fun normalizeRemoteQuery(raw: String): String = raw.trim().lowercase()
+
 /** Directories stay above files; the selected sort applies within each group. */
 fun filterAndSortRemoteFiles(
     files: List<RemoteFileEntry>,
@@ -80,7 +83,7 @@ fun filterAndSortRemoteFiles(
     /** Known recursive on-disk sizes for folders; a folder with no value sorts last by size. */
     folderSizeBytes: (RemoteFileEntry) -> Long? = { null },
 ): List<RemoteFileEntry> {
-    val needle = query.trim().lowercase()
+    val needle = normalizeRemoteQuery(query)
     return files
         .filter {
             (showHidden || needle.isNotEmpty() || !it.name.startsWith(".")) &&

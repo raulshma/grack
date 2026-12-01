@@ -15,6 +15,16 @@ class TerminalHistoryPolicyTest {
     }
 
     @Test
+    fun pastedHistoryQueriesAreNormalizedOnce() {
+        assertEquals("docker ps", normalizeHistoryQuery("  DOCKER PS  "))
+        assertEquals("", normalizeHistoryQuery(" \t "))
+        assertEquals(
+            filterCommandHistory(history, "DOCKER"),
+            filterCommandHistory(history, " docker "),
+        )
+    }
+
+    @Test
     fun historyFooterCountsTheVisibleMatchesAndTheFullHistory() {
         assertEquals("0 commands", historyResultSummary(0, 0))
         assertEquals("1 command", historyResultSummary(1, 1))

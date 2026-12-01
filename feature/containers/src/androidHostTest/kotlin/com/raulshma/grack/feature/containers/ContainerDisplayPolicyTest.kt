@@ -73,6 +73,16 @@ class ContainerDisplayPolicyTest {
     }
 
     @Test
+    fun pastedContainerQueriesAreNormalizedOnce() {
+        assertEquals("nginx:1.27", normalizeContainerQuery("  NGINX:1.27  "))
+        assertEquals("", normalizeContainerQuery(" \t "))
+        assertEquals(
+            filterAndSortContainers(sample, "ALPHA", ContainerFilter.ALL),
+            filterAndSortContainers(sample, " alpha ", ContainerFilter.ALL),
+        )
+    }
+
+    @Test
     fun stateSummaryDoesNotHideTransitionalOrUnknownStates() {
         assertEquals("No containers", containerStateSummary(emptyList()))
         assertEquals("1 running", containerStateSummary(listOf(container("a"))))

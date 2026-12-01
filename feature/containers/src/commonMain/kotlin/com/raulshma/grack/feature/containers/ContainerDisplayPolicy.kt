@@ -25,9 +25,12 @@ fun containerStateSummary(containers: List<ContainerInfo>): String {
 /** Every implemented sort is offered in the pane's pill group. */
 fun visibleContainerSortOptions(): List<ContainerSortOption> = ContainerSortOption.entries.toList()
 
+/** Pasted queries are normalized once for containers, stacks and images alike. */
+internal fun normalizeContainerQuery(raw: String): String = raw.trim().lowercase()
+
 /** Images follow the same search field as containers, matched across every identifier. */
 fun filterImages(images: List<ContainerImageInfo>, query: String): List<ContainerImageInfo> {
-    val needle = query.trim().lowercase()
+    val needle = normalizeContainerQuery(query)
     if (needle.isEmpty()) return images
     return images.filter { image ->
         image.repoTag.lowercase().contains(needle) ||
@@ -71,7 +74,7 @@ fun filterAndSortContainers(
     filter: ContainerFilter,
     sort: ContainerSortOption = ContainerSortOption.NAME,
 ): List<ContainerInfo> {
-    val needle = query.trim().lowercase()
+    val needle = normalizeContainerQuery(query)
     val matching = containers.filter { container ->
         val textMatch = needle.isEmpty() ||
             container.name.lowercase().contains(needle) ||

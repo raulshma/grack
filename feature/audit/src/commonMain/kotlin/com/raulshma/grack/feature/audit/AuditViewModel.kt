@@ -277,6 +277,9 @@ data class AuditUiState(
  * Display filtering and scope-limited exporting share [AuditExportFilter.matches], so the
  * exported "current view" is by construction exactly what the admin sees on screen.
  */
+/** One normalization for display filtering and scoped export, including pasted queries. */
+internal fun normalizeAuditQuery(raw: String): String = raw.trim().lowercase()
+
 internal fun filterAuditEntries(
     entries: List<AuditEntry>,
     filter: AuditFilterChip,
@@ -286,7 +289,7 @@ internal fun filterAuditEntries(
     nowEpochMs: Long = currentTimeEpochMs(),
 ): List<AuditEntry> {
     val scope = AuditExportFilter(
-        searchQuery = query,
+        searchQuery = normalizeAuditQuery(query),
         category = filter.category,
         triggerSource = filter.triggerSource,
         outcome = outcome.outcome,
@@ -580,7 +583,7 @@ class AuditViewModel(
     private fun currentExportFilter(nowEpochMs: Long): AuditExportFilter {
         val range = _range.value
         return AuditExportFilter(
-            searchQuery = _search.value,
+            searchQuery = normalizeAuditQuery(_search.value),
             category = _filter.value.category,
             triggerSource = _filter.value.triggerSource,
             outcome = _outcome.value.outcome,

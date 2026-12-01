@@ -34,6 +34,17 @@ class RemoteExplorerPolicyTest {
     }
 
     @Test
+    fun pastedExplorerQueriesAreNormalizedOnce() {
+        assertEquals("notes.txt", normalizeRemoteQuery("  NOTES.TXT  "))
+        assertEquals("", normalizeRemoteQuery(" \t "))
+        val files = listOf(entry("notes.txt"), entry("app.log"))
+        assertEquals(
+            filterAndSortRemoteFiles(files, "NOTES", RemoteFileSort.NAME),
+            filterAndSortRemoteFiles(files, " notes ", RemoteFileSort.NAME),
+        )
+    }
+
+    @Test
     fun aBlankNameNeverRendersAsAnEmptyRow() {
         assertEquals("file.txt", remoteEntryDisplayName("file.txt", "/srv/file.txt"))
         assertEquals("file.txt", remoteEntryDisplayName("  ", "/srv/file.txt"))

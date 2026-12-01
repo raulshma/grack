@@ -9,12 +9,15 @@ fun snippetResultSummary(visible: Int, total: Int): String = if (visible == tota
     "$visible of $total runbooks"
 }
 
+/** Pasted library queries are normalized once for every searchable field. */
+internal fun normalizeLibraryQuery(raw: String): String = raw.trim().lowercase()
+
 /**
  * Searches the runbook library by name, description, command template and target tags. The
  * stored sort order is preserved; filtering never reorders or mutates saved snippets.
  */
 fun filterSnippets(snippets: List<Snippet>, query: String): List<Snippet> {
-    val needle = query.trim().lowercase()
+    val needle = normalizeLibraryQuery(query)
     if (needle.isEmpty()) return snippets
     return snippets.filter { snippet ->
         snippet.name.lowercase().contains(needle) ||

@@ -241,6 +241,9 @@ fun assembleOverviewUiState(
 )
 
 /** Shared by the builder and the ViewModel so a stale UI cannot bypass required fields. */
+/** Dashboard and tile titles are stored trimmed, so display and validation see one value. */
+internal fun normalizeDashboardTitle(raw: String): String = raw.trim()
+
 internal fun tileValidationError(
     tileType: TileType,
     serverId: String?,
@@ -852,7 +855,9 @@ class OverviewViewModel(
             mutationMutex.withLock {
                 val id = "dash-${Random.nextLong(Long.MIN_VALUE, Long.MAX_VALUE)}"
                 val nextOrder = repository.dashboards.first().size
-                repository.upsertDashboard(DashboardProfile(id = id, title = title.trim(), sortOrder = nextOrder))
+                repository.upsertDashboard(
+                    DashboardProfile(id = id, title = normalizeDashboardTitle(title), sortOrder = nextOrder),
+                )
                 _selectedDashboardId.value = id
                 _showNewDashboardDialog.value = false
             }
@@ -898,7 +903,7 @@ class OverviewViewModel(
                         serverId = if (tileType == TileType.CLUSTER_AGGREGATE) null else serverId,
                         tileType = tileType,
                         metricKind = metricKind,
-                        titleOverride = titleOverride.trim(),
+                        titleOverride = normalizeDashboardTitle(titleOverride),
                         containerName = normalizedContainer,
                         customCommand = normalizedCommand,
                         spanX = spanX.coerceIn(1, 2),

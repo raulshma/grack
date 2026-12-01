@@ -62,6 +62,12 @@ class OperationFeedbackTest {
     }
 
     @Test
+    fun detailBudgetHasOneNamedConstant() {
+        assertEquals(400, MAX_OPERATION_DETAIL_CHARS)
+        assertEquals(MAX_OPERATION_DETAIL_CHARS, operationDetail("a".repeat(1000)).length)
+    }
+
+    @Test
     fun announcementsNameTheOutcomeBeforeTheDetail() {
         assertEquals(
             "Blocked: Stop failed",

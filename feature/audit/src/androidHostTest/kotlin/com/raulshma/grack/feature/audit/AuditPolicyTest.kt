@@ -29,6 +29,12 @@ class AuditPolicyTest {
     }
 
     @Test
+    fun pastedQueriesAreNormalizedOnceForViewAndExport() {
+        assertEquals("backup.sh", normalizeAuditQuery("  BACKUP.SH  "))
+        assertEquals("", normalizeAuditQuery(" \t "))
+    }
+
+    @Test
     fun aFailedFollowUpCannotEraseASuccessfulPrune() {
         val prune = AuditActionFeedback(
             "Pruned 12 audit entries older than 90 days.",

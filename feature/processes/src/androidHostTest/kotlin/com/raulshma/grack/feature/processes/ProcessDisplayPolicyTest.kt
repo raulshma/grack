@@ -143,6 +143,16 @@ class ProcessDisplayPolicyTest {
     }
 
     @Test
+    fun pastedProcessQueriesAreNormalizedOnce() {
+        assertEquals("nginx.service", normalizeProcessQuery("  NGINX.SERVICE  "))
+        assertEquals("", normalizeProcessQuery(" \t "))
+        assertEquals(
+            filterAndSortProcesses(processes, "ROOT", ProcessSort.CPU),
+            filterAndSortProcesses(processes, " root ", ProcessSort.CPU),
+        )
+    }
+
+    @Test
     fun ascendingCpuSortDoesNotPromoteNonFiniteReadings() {
         val unknown = proc(101, Float.NEGATIVE_INFINITY, 1f, "unknown")
         val real = proc(102, 20f, 1f, "real")

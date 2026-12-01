@@ -54,6 +54,9 @@ fun processResultSummary(visible: Int, total: Int): String = if (visible == tota
     "$visible of $total processes"
 }
 
+/** Pasted process/service queries are normalized once for every table in the pane. */
+internal fun normalizeProcessQuery(raw: String): String = raw.trim().lowercase()
+
 /** Pure display rule shared by the ViewModel and the composable list. */
 fun filterAndSortProcesses(
     processes: List<ProcessInfo>,
@@ -61,7 +64,7 @@ fun filterAndSortProcesses(
     sort: ProcessSort,
     direction: ProcessSortDirection = ProcessSortDirection.DESCENDING,
 ): List<ProcessInfo> {
-    val needle = query.trim().lowercase()
+    val needle = normalizeProcessQuery(query)
     // Only the primary key follows the direction; the PID tiebreak stays ascending so equal
     // rows never swap when telemetry refreshes.
     // Non-finite readings are hidden as "—" in the table; they must not float to the top of
@@ -146,7 +149,7 @@ fun filterSystemdUnits(
     query: String,
     filter: ServiceStateFilter = ServiceStateFilter.ALL,
 ): List<SystemdUnit> {
-    val needle = query.trim().lowercase()
+    val needle = normalizeProcessQuery(query)
     return units.filter { unit ->
         val textMatch = needle.isEmpty() ||
             unit.name.lowercase().contains(needle) ||
@@ -180,7 +183,7 @@ fun shouldReuseJournalLogs(
 ): Boolean = cacheKey == next && logs.isNotBlank() && !isJournalLoadingPlaceholder(logs)
 
 fun filterCronEntries(crons: List<CronEntry>, query: String): List<CronEntry> {
-    val needle = query.trim().lowercase()
+    val needle = normalizeProcessQuery(query)
     return if (needle.isEmpty()) crons else crons.filter {
         it.command.lowercase().contains(needle) ||
             it.schedule.lowercase().contains(needle) ||

@@ -52,7 +52,9 @@ data class OperationFeedback(
  * actionable error in its *last* lines, so overflow keeps both the head and the tail with an
  * explicit ellipsis instead of silently truncating to the head.
  */
-fun operationDetail(raw: String, maxChars: Int = 400, headChars: Int = 200): String {
+const val MAX_OPERATION_DETAIL_CHARS = 400
+
+fun operationDetail(raw: String, maxChars: Int = MAX_OPERATION_DETAIL_CHARS, headChars: Int = 200): String {
     val normalized = CommandSanitizer.sanitize(raw)
         .lineSequence()
         .map(String::trim)

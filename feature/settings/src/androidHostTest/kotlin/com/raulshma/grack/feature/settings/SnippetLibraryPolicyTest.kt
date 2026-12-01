@@ -28,6 +28,16 @@ class SnippetLibraryPolicyTest {
     }
 
     @Test
+    fun pastedLibraryQueriesAreNormalizedOnce() {
+        assertEquals("journalctl", normalizeLibraryQuery("  JOURNALCTL  "))
+        assertEquals("", normalizeLibraryQuery(" \t "))
+        assertEquals(
+            filterSnippets(library, "NGINX"),
+            filterSnippets(library, " nginx "),
+        )
+    }
+
+    @Test
     fun libraryHeaderCountsTheVisibleSliceAndTheTotal() {
         assertEquals("0 runbooks", snippetResultSummary(0, 0))
         assertEquals("1 runbook", snippetResultSummary(1, 1))

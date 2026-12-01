@@ -110,6 +110,12 @@ class OverviewStateReducerTest {
     )
 
     @Test
+    fun dashboardAndTileTitlesAreStoredInOneNormalizedForm() {
+        assertEquals("Main Rack", normalizeDashboardTitle("  Main Rack \n"))
+        assertEquals("", normalizeDashboardTitle(" \t "))
+    }
+
+    @Test
     fun tilesWithEqualPositionsKeepAStableOrder() {
         val a = tiles[0].copy(id = "tile-a", positionIndex = 0)
         val b = tiles[1].copy(id = "tile-b", positionIndex = 0)
