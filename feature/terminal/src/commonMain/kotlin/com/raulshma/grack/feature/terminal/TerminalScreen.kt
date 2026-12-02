@@ -206,13 +206,14 @@ fun TerminalScreen(
         // Session Tab Strip
         if (state.tabs.isNotEmpty()) {
             val stripActiveTab = state.tabs.firstOrNull { it.tabId == state.activeTabId }
-            Row(
+            // Wrap the strip: the Capture/toggle controls used to be clipped at the phone
+            // edge, so they looked unavailable until the strip was scrolled by accident.
+            FlowRow(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 state.tabs.forEach { tab ->
                     val selected = tab.tabId == state.activeTabId
@@ -545,6 +546,11 @@ fun TerminalScreen(
             }
 
             else -> {
+                // The full notice used to occupy ~5 lines on a phone, squeezing the live
+                // terminal surface to zero height. Keep the essentials visible and put the
+                // detail behind a small toggle.
+                var showNoticeDetails by remember { mutableStateOf(false) }
+                var reviewExpanded by remember { mutableStateOf(false) }
                 ExpressiveCard(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -573,13 +579,25 @@ fun TerminalScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        Text(
-                            text = "History is memory-only. It covers commands submitted through GRack, " +
-                                "not everything typed in the terminal. The live terminal transcript is not " +
-                                "a persistent history and may be lost when a session closes.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        TextButton(
+                            onClick = { showNoticeDetails = !showNoticeDetails },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            modifier = Modifier.height(24.dp),
+                        ) {
+                            Text(
+                                text = if (showNoticeDetails) "Less" else "Details",
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                        if (showNoticeDetails) {
+                            Text(
+                                text = "History is memory-only. It covers commands submitted through GRack, " +
+                                    "not everything typed in the terminal. The live terminal transcript is not " +
+                                    "a persistent history and may be lost when a session closes.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
                 // Phase F pinch-to-zoom: the effective font size is the pinch override
@@ -651,36 +669,58 @@ fun TerminalScreen(
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "Review command · ${activeTab.title}",
-                            style = MaterialTheme.typography.titleSmall,
-                        )
-                        OutlinedTextField(
-                            value = activeTab.reviewCommand,
-                            onValueChange = viewModel::updateReviewCommand,
+                        val reviewOpen = reviewExpanded || activeTab.reviewCommand.isNotBlank()
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
-                            label = { Text("Command to review") },
-                            placeholder = { Text("Type or choose a history command") },
-                            minLines = 1,
-                            maxLines = 4,
-                            shape = RoundedCornerShape(14.dp),
-                        )
-                        Text(
-                            text = "Not sent yet. Reconnect never replays it; closing this tab clears it.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = viewModel::submitReviewCommand,
-                                enabled = activeTab.reviewCommand.isNotBlank() &&
-                                    activeTab.state == TerminalConnectionState.CONNECTED,
-                                shape = RoundedCornerShape(999.dp),
-                            ) { Text("Run") }
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Review command · ${activeTab.title}",
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.weight(1f),
+                            )
                             TextButton(
-                                onClick = viewModel::clearReviewCommand,
-                                enabled = activeTab.reviewCommand.isNotEmpty(),
-                            ) { Text("Clear") }
+                                onClick = { reviewExpanded = !reviewOpen },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.height(28.dp),
+                            ) {
+                                Text(if (reviewOpen) "Hide" else "Open", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        if (reviewOpen) {
+                            OutlinedTextField(
+                                value = activeTab.reviewCommand,
+                                onValueChange = viewModel::updateReviewCommand,
+                                modifier = Modifier.fillMaxWidth(),
+                                label = { Text("Command to review") },
+                                placeholder = { Text("Type or choose a history command") },
+                                minLines = 1,
+                                maxLines = 4,
+                                shape = RoundedCornerShape(14.dp),
+                            )
+                            Text(
+                                text = "Not sent yet. Reconnect never replays it; closing this tab clears it.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = viewModel::submitReviewCommand,
+                                    enabled = activeTab.reviewCommand.isNotBlank() &&
+                                        activeTab.state == TerminalConnectionState.CONNECTED,
+                                    shape = RoundedCornerShape(999.dp),
+                                ) { Text("Run") }
+                                TextButton(
+                                    onClick = viewModel::clearReviewCommand,
+                                    enabled = activeTab.reviewCommand.isNotEmpty(),
+                                ) { Text("Clear") }
+                            }
+                        } else {
+                            Text(
+                                text = "Nothing staged. Tap Open to review a command before it reaches the shell.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                     }
                 }
@@ -696,14 +736,15 @@ fun TerminalScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        // Wrap the key dock: arrow-right and Ctrl+A used to sit off-screen,
+                        // reachable only by scrolling a strip that looks like plain padding.
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             ExtraKeyButton("ESC") { viewModel.sendExtraKey(ExtraKeyCode.ESC) }
                             ExtraKeyButton("TAB") { viewModel.sendExtraKey(ExtraKeyCode.TAB) }
@@ -721,14 +762,8 @@ fun TerminalScreen(
                             ExtraKeyButton("↓") { viewModel.sendExtraKey(ExtraKeyCode.DOWN) }
                             ExtraKeyButton("←") { viewModel.sendExtraKey(ExtraKeyCode.LEFT) }
                             ExtraKeyButton("→") { viewModel.sendExtraKey(ExtraKeyCode.RIGHT) }
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
+                            // One continuous wrapping row packs all keys into as few lines as
+                            // fit; two separate rows wasted the leftover space after the arrows.
                             ExtraKeyButton("|") { viewModel.sendExtraKey(ExtraKeyCode.PIPE) }
                             ExtraKeyButton("~") { viewModel.sendExtraKey(ExtraKeyCode.TILDE) }
                             ExtraKeyButton("/") { viewModel.sendExtraKey(ExtraKeyCode.SLASH) }
@@ -748,7 +783,7 @@ fun TerminalScreen(
                                 contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
@@ -768,7 +803,7 @@ fun TerminalScreen(
                                 contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
@@ -1146,16 +1181,18 @@ private fun ExtraKeyButton(
     }
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(10.dp),
         color = containerColor,
         contentColor = contentColor,
     ) {
+        // Compact enough that all eight modifiers/symbols share a row on a phone. Roomy
+        // padding made the dock four rows tall and pushed its last keys under the nav bar.
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
             fontWeight = if (isActive) FontWeight.Bold else FontWeight.SemiBold,
             maxLines = 1,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
         )
     }
 }

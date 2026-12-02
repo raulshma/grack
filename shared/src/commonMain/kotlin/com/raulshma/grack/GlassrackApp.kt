@@ -207,8 +207,12 @@ internal val GlassrackRouteSavedStateConfiguration = SavedStateConfiguration {
  * Vertical space kept free above the floating toolbar on phone layouts. Without it the last
  * row of a list and the terminal key dock sit underneath the toolbar and cannot be read or
  * tapped; tablets use a navigation rail and need no clearance.
+ *
+ * Applied together with [navigationBarsPadding]: the inset keeps content out of the
+ * landscape nav bar (which sits on the right and used to cover the last pill of a row),
+ * and this extra space keeps the last row clear of the floating toolbar itself.
  */
-private val FloatingNavContentClearance = 48.dp
+private val FloatingNavContentClearance = 72.dp
 
 private interface NavDestination {
     val label: String
@@ -743,7 +747,10 @@ fun GlassrackApp(
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .statusBarsPadding(),
+                                    .statusBarsPadding()
+                                    // Landscape puts the nav bar on the right: without this inset
+                                    // it covered the last pill of a row (e.g. "Hidden off" in Files).
+                                    .navigationBarsPadding(),
                             ) {
                                 // The floating toolbar is an overlay: reserve its height so the last
                                 // row of every screen (and the terminal key dock) can scroll clear of it.

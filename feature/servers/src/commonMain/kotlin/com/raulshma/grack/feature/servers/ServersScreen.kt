@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -588,12 +589,14 @@ private fun ServersInventoryPane(
         }
 
         // AND-combined triage filters plus persisted named views. Every chip is 48dp tall.
-        Row(
+        // Wrap instead of scrolling: a half-visible last filter (e.g. CONNECTING) reads as
+        // clipped text on a phone and hides a real filter choice.
+        FlowRow(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             InventoryHealthOptions.forEach { value ->
                 FilterChoiceChip(value, state.inventoryFilters.health == value) {
@@ -1170,20 +1173,28 @@ private fun ServerDetailPane(
             }
         }
         if (showBack) {
+            // The whole row is the back target: tapping the label used to do nothing while
+            // only the icon worked. One merged node keeps TalkBack from announcing two
+            // separate back buttons for the same action.
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .clickable(onClick = onBack)
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = "Back to Nodes"
+                    },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 FilledTonalIconButton(
                     onClick = onBack,
+                    modifier = Modifier.clearAndSetSemantics { },
                     colors = IconButtonDefaults.filledTonalIconButtonColors(
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                     ),
                 ) {
-                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = null)
                 }
                 Text(
                     text = "Back to Nodes",
@@ -1313,13 +1324,14 @@ private fun ServerDetailPane(
             )
         }
 
-        Row(
+        // Wrap the section tabs: the last tab used to be cut off at the phone edge, so
+        // Services/Updates looked absent even though it was only a scroll away.
+        FlowRow(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             tabs.forEachIndexed { idx, title ->
                 val isSelected = selectedTab == idx
@@ -2782,6 +2794,10 @@ internal fun AddEditServerSheet(
     var saving by remember { mutableStateOf(false) }
     var saveError by remember { mutableStateOf<String?>(null) }
     var showDiscard by remember { mutableStateOf(false) }
+    // A pristine form must not shout validation errors at fields the user has not touched.
+    // Errors appear only after a Save/Test attempt, then stay visible while the user fixes
+    // them — the buttons are enabled so a tap can always reveal what is still missing.
+    var errorsRevealed by rememberSaveable(initial.id) { mutableStateOf(false) }
 
     fun currentDraft() = ServerEditorDraft(
         name = name,
@@ -2811,7 +2827,8 @@ internal fun AddEditServerSheet(
     val validation = validateServerEditorDraft(draft, sshKeys, hasStoredPassword, hasStoredSudoPassword)
     val validatedServer = buildValidatedServer(initial, draft, validation)
     val dirty = isServerEditorDirty(initial, draft)
-    fun errorFor(field: ServerEditorField): String? = validation.errors[field]
+    fun errorFor(field: ServerEditorField): String? =
+        if (errorsRevealed) validation.errors[field] else null
 
     fun clearPlaintextDrafts() {
         password = ""
@@ -2975,7 +2992,8 @@ internal fun AddEditServerSheet(
                         Text(
                             text = "No SSH keys in vault yet — create or import one in Settings.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
+                            // Guidance, not a failure: the user has not submitted anything yet.
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     } else {
                         Row(
@@ -3412,10 +3430,11 @@ internal fun AddEditServerSheet(
             ) {
                 FilledTonalButton(
                     onClick = {
+                        errorsRevealed = true
                         val server = validatedServer ?: return@FilledTonalButton
                         onTest(server, password.takeIf { it.isNotEmpty() })
                     },
-                    enabled = validatedServer != null && !isTesting && !saving,
+                    enabled = !isTesting && !saving,
                     shape = RoundedCornerShape(999.dp),
                     modifier = Modifier.weight(1f).testTag("server-editor-test"),
                 ) {
@@ -3425,6 +3444,7 @@ internal fun AddEditServerSheet(
                 }
                 Button(
                     onClick = {
+                        errorsRevealed = true
                         val server = validatedServer ?: return@Button
                         if (saving) return@Button
                         saving = true
@@ -3446,7 +3466,7 @@ internal fun AddEditServerSheet(
                             )
                         }
                     },
-                    enabled = validatedServer != null && !saving,
+                    enabled = !saving,
                     shape = RoundedCornerShape(999.dp),
                     modifier = Modifier.weight(1f).testTag("server-editor-save"),
                 ) {
