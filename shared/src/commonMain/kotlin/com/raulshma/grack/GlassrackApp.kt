@@ -216,7 +216,7 @@ private interface NavDestination {
     val route: GlassrackRoute
 }
 
-/** The three always-available destinations on the floating nav / rail. */
+/** The always-available destinations on the floating nav / rail. */
 private enum class TopTab(
     override val label: String,
     override val icon: ImageVector,
@@ -225,6 +225,7 @@ private enum class TopTab(
     OVERVIEW("Rack", Icons.Rounded.Dashboard, GlassrackRoute.Overview),
     SERVERS("Nodes", Icons.Rounded.Dns, GlassrackRoute.Servers(null)),
     TERMINAL("SSH", Icons.Rounded.Terminal, GlassrackRoute.Terminal(null)),
+    SETTINGS("Vault", Icons.Rounded.Settings, GlassrackRoute.Settings),
 }
 
 /** Secondary destinations live in the expressive navigation drawer, not on the floating nav. */
@@ -235,20 +236,19 @@ private enum class DrawerDestination(
 ) : NavDestination {
     FILES("Files", Icons.Rounded.Folder, GlassrackRoute.Files(null)),
     AUDIT("Audit", Icons.Rounded.History, GlassrackRoute.Audit(null)),
-    SETTINGS("Vault", Icons.Rounded.Settings, GlassrackRoute.Settings),
 }
 
 private fun topTabFor(route: GlassrackRoute?): TopTab? = when (route) {
     is GlassrackRoute.Overview -> TopTab.OVERVIEW
     is GlassrackRoute.Servers -> TopTab.SERVERS
     is GlassrackRoute.Terminal -> TopTab.TERMINAL
+    is GlassrackRoute.Settings -> TopTab.SETTINGS
     else -> null
 }
 
 private fun drawerDestinationFor(route: GlassrackRoute?): DrawerDestination? = when (route) {
     is GlassrackRoute.Files -> DrawerDestination.FILES
     is GlassrackRoute.Audit -> DrawerDestination.AUDIT
-    is GlassrackRoute.Settings -> DrawerDestination.SETTINGS
     else -> null
 }
 
