@@ -38,7 +38,7 @@ Claims from roadmap v5 (`6785f77..7d3d346`) that rest on code reading and hermet
 
 ## On-device UX (Phases 5/8)
 
-- [ ] Header collapse: fling feel and spring settle — seen failing on a running build (2026-11-27): the header never expanded again once collapsed, showed clipped content while collapsed, and the hero pills ignored taps when expanded. Fixed and pinned hermetically by `CollapsingDetailHeaderTest` (Robolectric layout, gestures and touch hit-testing); the fix itself still needs a device pass
+- [x] Header collapse: fling feel and spring settle — 2026-12-02, POCO F1 (LineageOS) on the final debug build: the hero collapsed on an upward swipe and expanded again from a downward swipe at the top, pills stayed tappable in both states, and no clipped content appeared. The earlier failure was pinned hermetically by `CollapsingDetailHeaderTest`. TalkBack and a true fling's spring settle were not separately measured
 - [ ] TalkBack across the collapsing header, compact row and pinned pills
 - [ ] Tablet re-measure on rotation/resize (840/780 dp breakpoints)
 - [ ] Widget destructive tap deep-links into node detail with the action staged; confirming audits the execution, dismissing audits `BLOCKED`
@@ -75,8 +75,8 @@ Claims from roadmap v5 (`6785f77..7d3d346`) that rest on code reading and hermet
 
 Hermetic coverage asserts the pure-black ramp, the dark-mode gate and the mode flip, but no OLED panel was available to confirm the visual result or power behaviour.
 
-- [ ] Android OLED device: root and cards read as true black (`#000000`), hairline borders keep same-tone cards legible, and stacked surfaces step to near-black only where needed
-- [ ] Android OLED device: selecting Obsidian switches to Dark immediately; choosing Light afterwards shows the inline hint and leaves the theme inert until Dark is restored
+- [x] Android OLED device: root and cards read as true black (`#000000`), hairline borders keep same-tone cards legible, and stacked surfaces step to near-black only where needed — 2026-12-02, POCO F1 with Obsidian selected: root true black, cards near-black with hairline borders, accent hero stays dark teal
+- [x] Android OLED device: selecting Obsidian switches to Dark immediately; choosing Light afterwards shows the inline hint and leaves the theme inert until Dark is restored — 2026-12-02, POCO F1: hint read "Obsidian needs Dark mode to take effect. Switch Theme Mode above to Dark, or use System while your device is in dark mode."
 - [ ] Android OLED device: widgets refresh to pure black on theme change, and the terminal honours the pure-black preset when "Follow App Theme" is selected while an explicit preset still wins
 - [ ] iOS device: preferred color scheme and status bar follow the in-app dark mode when Obsidian is selected
 
@@ -121,7 +121,7 @@ node confirms them.
 - [ ] Android device + node: compact path header's reveal panel shows the full path, path field navigation still works, and the up arrow reaches the parent
 - [ ] Android device: long press on files and folders opens the options sheet; the overflow icon still works and TalkBack announces both triggers
 - [ ] Android device: staged selection survives rotation, process death and node switches; "Copy here" targets the displayed directory on the new node; Clear/leave/dropped-node reset it
-- [ ] Android device + node(s): `du -sk -- '<path>'` returns oneKiB figure on the user's distros (including paths with spaces/quotes), and folder rows show the expected on-disk size in a large tree without delaying navigation; permission denials and missing `du` degrade to `—` without blocking browsing. The old `find … | wc -l` count probe was removed for performance (2026-12-01), so the descendant count is no longer exercised on hardware
+- [ ] Android device + node(s): `du -sk -- '<path>'` returns oneKiB figure on the user's distros (including paths with spaces/quotes), and folder rows show the expected on-disk size in a large tree without delaying navigation; permission denials and missing `du` degrade to `—` without blocking browsing. The old `find … | wc -l` count probe was removed for performance (2026-12-01), so the descendant count is no longer exercised on hardware. Partial pass 2026-12-02, POCO F1 + Debian 12 SSH test container: ordinary folder names reported real sizes (`boot` 4 KiB, `home` 36 KiB, `etc` `size unavailable…`) and browsing stayed fast; paths with spaces/quotes and permission denials remain open
 - [ ] Android device: fixed selection section remains readable at 200% font and in all three themes, with the primary CTA and destructive icon meeting contrast expectations
 - [ ] Android device + node: destination folder browser lists directories on a real node, "Use this folder" fills the typed path, and the typed path still works for manual entry
 

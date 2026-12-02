@@ -139,9 +139,10 @@ fun ProcessesPane(
                 placeholder = "Search PID, user, or command...",
             )
 
+            // Give the four sort pills the whole width: squeezing them next to the
+            // direction and refresh buttons truncated labels to "C..."/"M..." on phones.
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 ExpressiveSegmentedPillGroup(
@@ -156,8 +157,14 @@ fun ProcessesPane(
                             ProcessSort.COMMAND -> "CMD"
                         }
                     },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                 )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 FilledTonalButton(
                     onClick = {
                         viewModel.setSortDirection(

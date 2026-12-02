@@ -47,7 +47,9 @@ object TelemetryProbes {
             appendLine("tr -d '\\0' < /proc/device-tree/model 2>/dev/null || true")
         }
         appendLine("echo '===DISK==='")
-        appendLine("df -P -B1 2>/dev/null | tail -n +2 | grep -vE '^(tmpfs|devtmpfs|overlay|squashfs)' || true")
+        // Keep overlay rows: inside a container the root filesystem *is* an overlay.
+        // The parser drops duplicate overlays and container-injected bind mounts.
+        appendLine("df -P -B1 2>/dev/null | tail -n +2 | grep -vE '^(tmpfs|devtmpfs|squashfs)' || true")
         appendLine("echo '===NET==='")
         appendLine("tail -n +3 /proc/net/dev 2>/dev/null || true")
         if (capabilities.hasDocker || capabilities.hasPodman) {

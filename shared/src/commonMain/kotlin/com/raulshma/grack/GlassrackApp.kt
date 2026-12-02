@@ -203,6 +203,13 @@ internal val GlassrackRouteSavedStateConfiguration = SavedStateConfiguration {
     }
 }
 
+/**
+ * Vertical space kept free above the floating toolbar on phone layouts. Without it the last
+ * row of a list and the terminal key dock sit underneath the toolbar and cannot be read or
+ * tapped; tablets use a navigation rail and need no clearance.
+ */
+private val FloatingNavContentClearance = 48.dp
+
 private interface NavDestination {
     val label: String
     val icon: ImageVector
@@ -738,53 +745,61 @@ fun GlassrackApp(
                                     .fillMaxSize()
                                     .statusBarsPadding(),
                             ) {
-                                GlassrackNavDisplay(
-                                    onOpenDrawer = ::openDrawer,
-                                    backStack = backStack,
-                                    entryDecorator = navEntryDecorator,
-                                    servers = servers,
-                                    serversLoaded = serversLoaded,
-                                    onOpenNodes = { backStack.navigateTo(GlassrackRoute.Servers()) },
-                                    onChooseTerminalNode = {
-                                        pendingTermServerId = null
-                                        pendingTermCmd = null
-                                        backStack.navigateTo(GlassrackRoute.Terminal())
-                                    },
-                                    quickActionsOpen = fabMenuOpen,
-                                    onDismissQuickActions = { fabMenuOpen = false },
-                                    onOpenTerminal = ::openTerminal,
-                                    onAddNode = ::openAddNodeSheet,
-                                    onConsumedPendingTerminal = {
-                                        pendingTermServerId = null
-                                        pendingTermCmd = null
-                                    },
-                                    pendingTermServerId = pendingTermServerId,
-                                    pendingTermCmd = pendingTermCmd,
-                                    pendingAddNode = pendingAddNode,
-                                    onConsumedOpenAddSheet = { pendingAddNode = false },
-                                    pendingWidgetAction = stagedWidgetAction,
-                                    onConsumePendingWidgetAction = {
-                                        stagedWidgetAction = null
-                                    },
-                                    pendingUpdatesFocusServerId = pendingUpdatesFocusServerId,
-                                    onConsumeUpdatesFocus = { pendingUpdatesFocusServerId = null },
-                                    onOpenNodeFiles = { id -> backStack.navigateTo(GlassrackRoute.Files(selectedServerId = id)) },
-                                    onOpenNodeUpdates = { id ->
-                                        pendingUpdatesFocusServerId = id
-                                        backStack.navigateTo(GlassrackRoute.Overview)
-                                    },
-                                    onOpenNodeAudit = { name ->
-                                        backStack.navigateTo(GlassrackRoute.Audit(searchQuery = name))
-                                    },
-                                    scheduleHealth = scheduleHealth,
-                                    onResumeSchedule = onResumeSchedule,
-                                    onClearTerminalHistory = onClearTerminalHistory,
-                                    onQuickSsh = {
-                                        pendingTermServerId = null
-                                        pendingTermCmd = null
-                                        quickAction = QuickAction.SSH
-                                    },
-                                )
+                                // The floating toolbar is an overlay: reserve its height so the last
+                                // row of every screen (and the terminal key dock) can scroll clear of it.
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .padding(bottom = FloatingNavContentClearance),
+                                ) {
+                                    GlassrackNavDisplay(
+                                        onOpenDrawer = ::openDrawer,
+                                        backStack = backStack,
+                                        entryDecorator = navEntryDecorator,
+                                        servers = servers,
+                                        serversLoaded = serversLoaded,
+                                        onOpenNodes = { backStack.navigateTo(GlassrackRoute.Servers()) },
+                                        onChooseTerminalNode = {
+                                            pendingTermServerId = null
+                                            pendingTermCmd = null
+                                            backStack.navigateTo(GlassrackRoute.Terminal())
+                                        },
+                                        quickActionsOpen = fabMenuOpen,
+                                        onDismissQuickActions = { fabMenuOpen = false },
+                                        onOpenTerminal = ::openTerminal,
+                                        onAddNode = ::openAddNodeSheet,
+                                        onConsumedPendingTerminal = {
+                                            pendingTermServerId = null
+                                            pendingTermCmd = null
+                                        },
+                                        pendingTermServerId = pendingTermServerId,
+                                        pendingTermCmd = pendingTermCmd,
+                                        pendingAddNode = pendingAddNode,
+                                        onConsumedOpenAddSheet = { pendingAddNode = false },
+                                        pendingWidgetAction = stagedWidgetAction,
+                                        onConsumePendingWidgetAction = {
+                                            stagedWidgetAction = null
+                                        },
+                                        pendingUpdatesFocusServerId = pendingUpdatesFocusServerId,
+                                        onConsumeUpdatesFocus = { pendingUpdatesFocusServerId = null },
+                                        onOpenNodeFiles = { id -> backStack.navigateTo(GlassrackRoute.Files(selectedServerId = id)) },
+                                        onOpenNodeUpdates = { id ->
+                                            pendingUpdatesFocusServerId = id
+                                            backStack.navigateTo(GlassrackRoute.Overview)
+                                        },
+                                        onOpenNodeAudit = { name ->
+                                            backStack.navigateTo(GlassrackRoute.Audit(searchQuery = name))
+                                        },
+                                        scheduleHealth = scheduleHealth,
+                                        onResumeSchedule = onResumeSchedule,
+                                        onClearTerminalHistory = onClearTerminalHistory,
+                                        onQuickSsh = {
+                                            pendingTermServerId = null
+                                            pendingTermCmd = null
+                                            quickAction = QuickAction.SSH
+                                        },
+                                    )
+                                }
 
                                 SpeedDialScrim(
                                     visible = fabMenuOpen,

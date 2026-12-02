@@ -1,6 +1,7 @@
 package com.raulshma.grack.feature.servers
 
 import com.raulshma.grack.core.model.AuthType
+import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.model.SudoAuth
 import com.raulshma.grack.core.model.UpdatePolicy
 import kotlin.test.Test
@@ -32,6 +33,25 @@ class ServerEditorValidationTest {
         pollInterval = "30",
         notes = "",
     )
+
+    @Test
+    fun trustedFingerprintAcceptedDuringTestSurvivesSave() {
+        // A new node has no database row yet, so TOFU trust cannot be persisted by acceptChallenge.
+        // The wizard carries it in the draft; Save must not drop it and re-prompt on first poll.
+        val initial = Server(
+            id = "srv-new",
+            name = "",
+            primaryHost = "",
+            hostKeyFingerprint = "SHA256:trusted-during-test",
+        )
+        val fields = draft()
+        val validated = buildValidatedServer(
+            initial,
+            fields,
+            validateServerEditorDraft(fields, emptyList(), false, false),
+        )
+        assertEquals("SHA256:trusted-during-test", validated?.hostKeyFingerprint)
+    }
 
     @Test
     fun validMacFormsAreAcceptedAndBlankIsOptional() {

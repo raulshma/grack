@@ -186,9 +186,13 @@ fun ServersScreen(
     var showAllTunnels by remember { mutableStateOf(false) }
     var editorServerId by rememberSaveable { mutableStateOf<String?>(null) }
     var isNewWizard by rememberSaveable { mutableStateOf(false) }
+    // A fingerprint trusted during "Test SSH" has no database row to persist into yet.
+    // Keep it in the wizard draft so Save writes it instead of re-prompting on first poll.
+    var editorTrustedFingerprint by rememberSaveable { mutableStateOf<String?>(null) }
     val showAddEditWizard = remember(
         editorServerId,
         isNewWizard,
+        editorTrustedFingerprint,
         state.servers,
         state.preferences.globalPollIntervalSec,
     ) {
@@ -199,6 +203,7 @@ fun ServersScreen(
                 name = "",
                 primaryHost = "",
                 pollIntervalSec = state.preferences.globalPollIntervalSec,
+                hostKeyFingerprint = editorTrustedFingerprint,
             )
         } else {
             state.servers.firstOrNull { it.server.id == id }?.server
@@ -207,6 +212,7 @@ fun ServersScreen(
     fun openNewEditor() {
         editorServerId = "srv-${Random.nextInt(10000, 99999)}"
         isNewWizard = true
+        editorTrustedFingerprint = null
     }
 
     fun setInventoryFilter(dimension: String, value: String) {
@@ -376,6 +382,7 @@ fun ServersScreen(
             onDismiss = {
                 editorServerId = null
                 isNewWizard = false
+                editorTrustedFingerprint = null
             },
         )
     }
@@ -383,7 +390,12 @@ fun ServersScreen(
     state.hostKeyChallenge?.let { challenge ->
         HostKeyChallengeDialog(
             challenge = challenge,
-            onTrust = { viewModel.acceptChallenge(challenge) },
+            onTrust = {
+                if (isNewWizard && editorServerId == challenge.serverId) {
+                    editorTrustedFingerprint = challenge.fingerprintSha256
+                }
+                viewModel.acceptChallenge(challenge)
+            },
             onDismiss = { viewModel.dismissChallenge(challenge) },
         )
     }

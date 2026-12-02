@@ -575,7 +575,7 @@ fun TerminalScreen(
                         )
                         Text(
                             text = "History is memory-only. It covers commands submitted through GRack, " +
-                                "not everything typed in the emulator. The live terminal transcript is not " +
+                                "not everything typed in the terminal. The live terminal transcript is not " +
                                 "a persistent history and may be lost when a session closes.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,

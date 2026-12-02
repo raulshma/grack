@@ -177,7 +177,7 @@ object TelemetryParsers {
             tempC = rpiStats?.socTempC?.toFloat()
         }
 
-        val disks = sec["DISK"].orEmpty().lineSequence().mapNotNull { line ->
+        val parsedDisks = sec["DISK"].orEmpty().lineSequence().mapNotNull { line ->
             val cols = line.trim().split(Regex("\\s+"))
             if (cols.size >= 6) {
                 val total = cols[1].toLongOrNull() ?: return@mapNotNull null
@@ -192,6 +192,20 @@ object TelemetryParsers {
                 )
             } else null
         }.toList()
+        // A container's /etc/hosts, /etc/hostname and /etc/resolv.conf are bind mounts of
+        // the host's root device. Left in the list they replace "/" as the primary disk in
+        // the UI ("/etc/hosts · 241 GiB"). Overlay rows matter only when they are the root
+        // filesystem itself — on a Docker host they would duplicate every container layer.
+        val containerBindMounts = setOf("/etc/hosts", "/etc/hostname", "/etc/resolv.conf")
+        val pseudoFilesystems = setOf("tmpfs", "devtmpfs", "squashfs", "shm")
+        val namedDisks = parsedDisks.filterNot {
+            it.mountPoint in containerBindMounts || it.filesystem in pseudoFilesystems
+        }
+        val disks = if (namedDisks.any { it.filesystem != "overlay" && it.mountPoint == "/" }) {
+            namedDisks.filterNot { it.filesystem == "overlay" }
+        } else {
+            namedDisks.filter { it.filesystem != "overlay" || it.mountPoint == "/" }
+        }
 
         val (rxBps, txBps) = cache.computeNetDelta(serverId, sec["NET"].orEmpty(), timestampMs)
 

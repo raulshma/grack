@@ -168,9 +168,10 @@ fun ContainersPane(
                 placeholder = "Filter containers or Compose stacks...",
             )
 
+            // Filters get the full row: four equal pills beside two buttons truncated
+            // "Running"/"Stopped"/"Stacks" to "R..."/"St..." on phone widths.
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 ExpressiveSegmentedPillGroup(
@@ -185,8 +186,14 @@ fun ContainersPane(
                             ContainerFilter.STACKS_ONLY -> "Stacks"
                         }
                     },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                 )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Box {
                     FilledTonalButton(
                         onClick = { sortExpanded = true },

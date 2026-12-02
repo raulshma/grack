@@ -85,6 +85,53 @@ class TelemetryParsersTest {
     }
 
     @Test
+    fun diskMountsUseRootOverlayInContainersAndSkipDuplicateOverlaysOnHosts() {
+        val cache = TelemetrySampleCache()
+        fun snapshot(diskLines: String) = """
+            ===CPU===
+            cpu  100 0 100 800 0 0 0 0
+            ===MEM===
+            MemTotal:        8000000 kB
+            MemAvailable:    4000000 kB
+            ===LOAD===
+            0.52 0.44 0.39 1/312 1420
+            ===DISK===
+            $diskLines
+            ===NET===
+            eth0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        """.trimIndent()
+
+        // Captured from the Debian SSH test container: its root is an overlay and
+        // /etc/hosts is a bind mount of the host's disk with the same figures.
+        val container = TelemetryParsers.parseCompositeSnapshot(
+            "ctr", 1000L, 1, "10.0.0.2",
+            snapshot(
+                """
+                shm 67108864 0 67108864 0% /dev/shm
+                overlay 502392610816 259425087488 217372151808 55% /
+                /dev/sda2 502392610816 259425087488 217372151808 55% /etc/hosts
+                """.trimIndent(),
+            ),
+            cache, emptyList(),
+        )
+        assertEquals(listOf("/"), container.disks.map { it.mountPoint })
+
+        // On a Docker host the real root wins and per-container overlay rows are noise.
+        val host = TelemetryParsers.parseCompositeSnapshot(
+            "host", 1000L, 1, "10.0.0.3",
+            snapshot(
+                """
+                overlay 100 50 50 50% /var/lib/docker/overlay2/abc/merged
+                /dev/sda2 500 200 300 40% /
+                /dev/sda1 100 20 80 20% /boot
+                """.trimIndent(),
+            ),
+            cache, emptyList(),
+        )
+        assertEquals(listOf("/", "/boot"), host.disks.map { it.mountPoint })
+    }
+
+    @Test
     fun groupsDockerComposeStacksCleanly() {
         val raw = """
             ===PS===

@@ -335,8 +335,10 @@ fun FilesScreen(
                 Text(
                     text = if (requestedId != null) {
                         "That node is unavailable. It may have been removed or is offline."
-                    } else {
+                    } else if (uiState.servers.isEmpty()) {
                         "Add a node to browse its files."
+                    } else {
+                        "Choose a node above to browse its files."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
