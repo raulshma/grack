@@ -577,6 +577,11 @@ fun GlassrackApp(
                 val current = backStack.lastOrNull() as? GlassrackRoute ?: GlassrackRoute.Overview
                 val activeTopTab = topTabFor(current)
                 val activeDrawerDestination = drawerDestinationFor(current)
+                val showFloatingNav = current !is GlassrackRoute.Files
+
+                LaunchedEffect(showFloatingNav) {
+                    if (!showFloatingNav) fabMenuOpen = false
+                }
 
                 ModalNavigationDrawer(
                     drawerState = drawerState,
@@ -589,9 +594,6 @@ fun GlassrackApp(
                         )
                     },
                 ) {
-                    BackHandler(enabled = drawerState.isOpen) {
-                        scope.launch { drawerState.close() }
-                    }
                     BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxSize()
@@ -757,7 +759,7 @@ fun GlassrackApp(
                                 Box(
                                     modifier = Modifier
                                         .matchParentSize()
-                                        .padding(bottom = FloatingNavContentClearance),
+                                        .padding(bottom = if (showFloatingNav) FloatingNavContentClearance else 0.dp),
                                 ) {
                                     GlassrackNavDisplay(
                                         onOpenDrawer = ::openDrawer,
@@ -808,75 +810,81 @@ fun GlassrackApp(
                                     )
                                 }
 
-                                SpeedDialScrim(
-                                    visible = fabMenuOpen,
-                                    onDismiss = { fabMenuOpen = false },
-                                )
-
-                                Column(
-                                    modifier = Modifier
-                                        .align(Alignment.BottomCenter)
-                                        .navigationBarsPadding()
-                                        .padding(horizontal = 16.dp)
-                                        .fillMaxWidth(),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                ) {
-                                    AnimatedVisibility(
+                                if (showFloatingNav) {
+                                    SpeedDialScrim(
                                         visible = fabMenuOpen,
-                                        modifier = Modifier.align(Alignment.End),
-                                        enter = fadeIn(animationSpec = effectsSpec) +
-                                            slideInVertically(animationSpec = spatialSpec) { it / 3 },
-                                        exit = fadeOut(animationSpec = fastEffectsSpec) +
-                                            slideOutVertically(animationSpec = spatialSpec) { it / 3 },
-                                    ) {
-                                        SpeedDialActionsColumn(
-                                            onOpenWake = {
-                                                fabMenuOpen = false
-                                                quickAction = QuickAction.WAKE
-                                            },
-                                            onOpenQuickSsh = {
-                                                fabMenuOpen = false
-                                                quickAction = QuickAction.SSH
-                                            },
-                                            onAddNode = ::openAddNodeSheet,
-                                            horizontalAlignment = Alignment.End,
-                                            modifier = Modifier.padding(bottom = 12.dp),
-                                        )
-                                    }
+                                        onDismiss = { fabMenuOpen = false },
+                                    )
 
-                                    HorizontalFloatingToolbar(
-                                        expanded = true,
-                                        shape = RoundedCornerShape(32.dp),
-                                        expandedShadowElevation = 6.dp,
-                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
-                                        colors = FloatingToolbarDefaults.standardFloatingToolbarColors(
-                                            toolbarContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                        ),
-                                        floatingActionButton = {
-                                            FloatingToolbarDefaults.VibrantFloatingActionButton(
-                                                onClick = { fabMenuOpen = !fabMenuOpen },
-                                            ) {
-                                                MorphingFabIcon(fabMenuOpen = fabMenuOpen)
-                                            }
-                                        },
+                                    Column(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomCenter)
+                                            .navigationBarsPadding()
+                                            .padding(horizontal = 16.dp)
+                                            .fillMaxWidth(),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
                                     ) {
-                                        Row(
-                                            modifier = Modifier.width(toolbarContentWidth),
-                                            horizontalArrangement = Arrangement.Center,
-                                            verticalAlignment = Alignment.CenterVertically,
+                                        AnimatedVisibility(
+                                            visible = fabMenuOpen,
+                                            modifier = Modifier.align(Alignment.End),
+                                            enter = fadeIn(animationSpec = effectsSpec) +
+                                                slideInVertically(animationSpec = spatialSpec) { it / 3 },
+                                            exit = fadeOut(animationSpec = fastEffectsSpec) +
+                                                slideOutVertically(animationSpec = spatialSpec) { it / 3 },
                                         ) {
-                                            TopTab.entries.forEach { tab ->
-                                                FloatingToolbarTabPill(
-                                                    tab = tab,
-                                                    selected = tab == activeTopTab,
-                                                    onClick = { navigateTop(tab) },
-                                                )
+                                            SpeedDialActionsColumn(
+                                                onOpenWake = {
+                                                    fabMenuOpen = false
+                                                    quickAction = QuickAction.WAKE
+                                                },
+                                                onOpenQuickSsh = {
+                                                    fabMenuOpen = false
+                                                    quickAction = QuickAction.SSH
+                                                },
+                                                onAddNode = ::openAddNodeSheet,
+                                                horizontalAlignment = Alignment.End,
+                                                modifier = Modifier.padding(bottom = 12.dp),
+                                            )
+                                        }
+
+                                        HorizontalFloatingToolbar(
+                                            expanded = true,
+                                            shape = RoundedCornerShape(32.dp),
+                                            expandedShadowElevation = 6.dp,
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                            colors = FloatingToolbarDefaults.standardFloatingToolbarColors(
+                                                toolbarContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            ),
+                                            floatingActionButton = {
+                                                FloatingToolbarDefaults.VibrantFloatingActionButton(
+                                                    onClick = { fabMenuOpen = !fabMenuOpen },
+                                                ) {
+                                                    MorphingFabIcon(fabMenuOpen = fabMenuOpen)
+                                                }
+                                            },
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.width(toolbarContentWidth),
+                                                horizontalArrangement = Arrangement.Center,
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                TopTab.entries.forEach { tab ->
+                                                    FloatingToolbarTabPill(
+                                                        tab = tab,
+                                                        selected = tab == activeTopTab,
+                                                        onClick = { navigateTop(tab) },
+                                                    )
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
+                    }
+                    // Register drawer BackHandler after NavDisplay so an open drawer always closes first.
+                    BackHandler(enabled = drawerState.isOpen) {
+                        scope.launch { drawerState.close() }
                     }
                 }
 
@@ -1345,6 +1353,7 @@ private fun GlassrackNavDisplay(
                     NodeTargetStatus.NONE, NodeTargetStatus.AVAILABLE -> FilesScreen(
                         selectedServerId = route.selectedServerId,
                         onSelectServer = backStack::selectFilesNode,
+                        onBack = { backStack.popForBack() },
                         onOpenDrawer = onOpenDrawer,
                     )
                 }

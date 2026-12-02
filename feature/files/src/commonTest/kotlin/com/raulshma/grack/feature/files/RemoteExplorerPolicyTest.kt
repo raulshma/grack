@@ -5,6 +5,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class RemoteExplorerPolicyTest {
@@ -153,5 +154,39 @@ class RemoteExplorerPolicyTest {
         assertTrue(remoteEntryNameError("..") != null)
         assertTrue(remoteEntryNameError("a/b") != null)
         assertTrue(remoteEntryNameError("line\nbreak") != null)
+    }
+
+    @Test
+    fun pathBackHistoryTracksBrowsedPathsAndStopsAtStart() {
+        var history = listOf("/home/tester")
+        history = pushRemotePathHistory(history, "/home/tester/app")
+        history = pushRemotePathHistory(history, "/var/log")
+        // Repeating the current directory is a no-op.
+        history = pushRemotePathHistory(history, "/var/log")
+        assertEquals(listOf("/home/tester", "/home/tester/app", "/var/log"), history)
+
+        val step1 = popRemotePathHistory(history)
+        assertEquals("/home/tester/app", step1.navigateToPath)
+        history = step1.nextHistory
+
+        val step2 = popRemotePathHistory(history)
+        assertEquals("/home/tester", step2.navigateToPath)
+        history = step2.nextHistory
+
+        val atStart = popRemotePathHistory(history)
+        assertNull(atStart.navigateToPath)
+        assertEquals(listOf("/home/tester"), atStart.nextHistory)
+    }
+
+    @Test
+    fun parentStepCollapsesImmediateRoundTripBackToStart() {
+        var history = listOf("/")
+        history = pushRemotePathHistory(history, "/etc")
+        assertEquals(listOf("/", "/etc"), history)
+
+        // Using the Up arrow from /etc back to / lands back at the start stack without duplicating /.
+        history = pushRemotePathHistory(history, "/", isParentStep = true)
+        assertEquals(listOf("/"), history)
+        assertNull(popRemotePathHistory(history).navigateToPath)
     }
 }

@@ -138,6 +138,9 @@ internal data class HeroActionItem(
     val label: String,
     val icon: ImageVector,
     val isDestructive: Boolean = false,
+    val iconOnlyInHero: Boolean = false,
+    val isPrimaryInHero: Boolean = false,
+    val showInHero: Boolean = true,
     val onClick: () -> Unit,
 )
 
@@ -152,6 +155,7 @@ internal fun HeroActionPillRow(
     enabled: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    val visibleActions = actions.filter { it.showInHero }
     // Hero actions wrap on narrow screens. A horizontal scroll used to leave the last
     // pill ("Reconnect") half-cut at the edge, which reads as a disabled/missing action.
     FlowRow(
@@ -159,12 +163,12 @@ internal fun HeroActionPillRow(
         horizontalArrangement = Arrangement.spacedBy(3.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        actions.forEachIndexed { index, action ->
-            val shape = expressiveHorizontalGroupShape(index = index, count = actions.size)
-            val pillContainer = if (action.isDestructive) {
-                MaterialTheme.colorScheme.error.copy(alpha = 0.16f)
-            } else {
-                contentColor.copy(alpha = 0.14f)
+        visibleActions.forEachIndexed { index, action ->
+            val shape = expressiveHorizontalGroupShape(index = index, count = visibleActions.size)
+            val pillContainer = when {
+                action.isDestructive -> MaterialTheme.colorScheme.error.copy(alpha = 0.16f)
+                action.isPrimaryInHero -> contentColor.copy(alpha = 0.24f)
+                else -> contentColor.copy(alpha = 0.14f)
             }
             Surface(
                 onClick = action.onClick,
@@ -174,21 +178,26 @@ internal fun HeroActionPillRow(
                 contentColor = contentColor,
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                    modifier = Modifier.padding(
+                        horizontal = if (action.iconOnlyInHero) 8.dp else 9.dp,
+                        vertical = 7.dp,
+                    ),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Icon(
                         imageVector = action.icon,
-                        contentDescription = null,
+                        contentDescription = if (action.iconOnlyInHero) action.label else null,
                         modifier = Modifier.size(16.dp),
                     )
-                    Text(
-                        text = action.label,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                    )
+                    if (!action.iconOnlyInHero) {
+                        Text(
+                            text = action.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
@@ -241,7 +250,7 @@ internal fun CollapsingDetailHeader(
                 .wrapContentHeight(align = Alignment.Top, unbounded = true)
                 .onSizeChanged { state.expandedHeightPx = it.height.toFloat() }
                 .alpha(heroAlpha)
-                .padding(horizontal = 16.dp, vertical = 6.dp),
+                .padding(horizontal = 16.dp, vertical = 2.dp),
         ) {
             hero {
                 HeroActionPillRow(

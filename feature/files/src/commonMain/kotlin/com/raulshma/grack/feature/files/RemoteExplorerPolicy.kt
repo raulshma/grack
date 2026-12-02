@@ -108,3 +108,40 @@ fun isRemoteFilePermissionError(message: String?): Boolean {
     return "permission denied" in lower || "access denied" in lower || "eacces" in lower ||
         "operation not permitted" in lower
 }
+
+/** Time window (ms) during which a second system Back at the starting folder exits Files. */
+internal const val DOUBLE_BACK_EXIT_WINDOW_MS: Long = 2_000L
+
+/**
+ * In-session folder navigation stack for a single node inside Files.
+ * The first entry is the starting directory; browsing pushes visited paths, while tapping Up
+ * back to the immediately previous directory collapses the round-trip so reaching the start
+ * naturally hands off to double-back exit.
+ */
+internal fun pushRemotePathHistory(
+    history: List<String>,
+    targetPath: String,
+    isParentStep: Boolean = false,
+): List<String> {
+    val normalized = normalizeRemotePath(targetPath) ?: return history
+    if (history.isEmpty()) return listOf(normalized)
+    if (history.last() == normalized) return history
+    if (isParentStep && history.size >= 2 && history[history.lastIndex - 1] == normalized) {
+        return history.dropLast(1)
+    }
+    return history + normalized
+}
+
+internal data class RemotePathBackStep(
+    val nextHistory: List<String>,
+    val navigateToPath: String?,
+)
+
+/** Pops back to the previous browsed directory, or returns `navigateToPath = null` at the start. */
+internal fun popRemotePathHistory(history: List<String>): RemotePathBackStep =
+    if (history.size > 1) {
+        val popped = history.dropLast(1)
+        RemotePathBackStep(popped, popped.last())
+    } else {
+        RemotePathBackStep(history, null)
+    }

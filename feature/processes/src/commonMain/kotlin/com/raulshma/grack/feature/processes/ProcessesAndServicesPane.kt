@@ -250,13 +250,8 @@ fun ProcessesPane(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 104.dp),
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                item(key = "processes-header") {
-                    ExpressiveSectionHeader(
-                        title = "Processes",
-                        count = filtered.size,
-                        modifier = Modifier.padding(bottom = 6.dp),
-                    )
-                }
+                // The summary line above already states the count; a second "Processes 5"
+                // section header repeated it and pushed the first row behind the nav bar.
                 itemsIndexed(filtered, key = { _, proc -> proc.pid }) { index, proc ->
                     ProcessGroupedRow(
                         index = index,
@@ -276,6 +271,7 @@ fun ProcessesPane(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -642,6 +638,7 @@ fun ServicesAndCronPane(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {

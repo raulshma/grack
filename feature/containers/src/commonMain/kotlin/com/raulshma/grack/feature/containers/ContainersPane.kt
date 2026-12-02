@@ -165,7 +165,7 @@ fun ContainersPane(
             ExpressiveSearchField(
                 query = state.searchQuery,
                 onQueryChange = viewModel::setSearch,
-                placeholder = "Filter containers or Compose stacks...",
+                placeholder = "Filter containers, images, or Compose stacks...",
             )
 
             // Filters get the full row: four equal pills beside two buttons truncated
@@ -237,11 +237,10 @@ fun ContainersPane(
 
         val shownContainers = filteredStacks.sumOf { (_, containers) -> containers.size } + filteredStandalone.size
         Text(
-            text = "${
-                containerStateSummary(
-                    filteredStacks.flatMap { (_, containers) -> containers } + filteredStandalone,
-                )
-            } · showing $shownContainers of $totalContainers",
+            text = "${containerStateSummary(
+                filteredStacks.flatMap { (_, containers) -> containers } + filteredStandalone,
+            )} · $shownContainers of $totalContainers containers · " +
+                "${filteredImages.size} of ${state.images.size} images",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
@@ -295,7 +294,7 @@ fun ContainersPane(
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "No containers or stacks match the current filter criteria.",
+                            text = "No containers, images, or Compose stacks match the current search and filters.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

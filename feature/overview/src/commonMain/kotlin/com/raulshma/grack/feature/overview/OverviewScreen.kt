@@ -210,14 +210,14 @@ fun OverviewScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 16.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Row(
                 modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 NavigationMenuButton(onClick = onOpenDrawer)
                 NodeStatusHeaderPill(
@@ -227,9 +227,29 @@ fun OverviewScreen(
                 )
             }
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (state.servers.isNotEmpty()) {
+                    FilledTonalIconButton(
+                        onClick = viewModel::refreshAll,
+                        enabled = !state.pollProgress.isRunning,
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        ),
+                    ) {
+                        if (state.pollProgress.isRunning) {
+                            LoadingIndicator(modifier = Modifier.size(18.dp))
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Poll all nodes",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
                 SafeModeBadge(
                     isSafeMode = state.preferences.safeReadOnlyMode,
                     onToggle = viewModel::toggleSafeMode,
@@ -257,150 +277,118 @@ fun OverviewScreen(
             }
         }
 
-        // Status Strip
+        // Unified Dashboard Profile Switcher + Live Jobs / Alerts Strip
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
+                .padding(horizontal = 16.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ActiveJobsPill(
-                runningCount = runningJobsCount,
-                latestTitle = state.activeJobs.firstOrNull()?.title,
-                onClick = { viewModel.setShowActiveJobsSheet(true) },
-            )
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                contentColor = MaterialTheme.colorScheme.onSurface,
-                enabled = !state.pollProgress.isRunning,
-                onClick = viewModel::refreshAll,
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (state.pollProgress.isRunning) {
-                        LoadingIndicator(modifier = Modifier.size(15.dp))
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp),
-                        )
-                    }
-                    Text(
-                        text = if (state.pollProgress.isRunning) {
-                            "Polling ${state.pollProgress.completed}/${state.pollProgress.total}"
-                        } else {
-                            "Poll Now"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
+                state.dashboards.forEach { dash ->
+                    val selected = dash.id == state.selectedDashboardId
+                    DashboardPillChip(
+                        label = dash.title,
+                        selected = selected,
+                        onClick = { viewModel.selectDashboard(dash.id) },
                     )
                 }
-            }
-            if (state.alerts.isNotEmpty()) {
-                val hasCritical = state.alerts.any { it.severity == ServerHealth.OFFLINE }
-                val alertBg = if (hasCritical) design.statusFaultContainer else design.statusWarnContainer
-                val alertFg = if (hasCritical) design.onStatusFaultContainer else design.onStatusWarnContainer
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = alertBg,
-                    contentColor = alertFg,
-                    onClick = { showAlertsSheet = true },
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                DashboardPillChip(
+                    label = "+ Profile",
+                    selected = false,
+                    onClick = { viewModel.setShowNewDashboardDialog(true) },
+                )
+                if (state.isEditMode) {
+                    FilledTonalIconButton(
+                        onClick = { viewModel.deleteDashboard(state.selectedDashboardId) },
+                        enabled = state.dashboards.size > 1,
+                        modifier = Modifier.size(36.dp),
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        ),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Warning,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp),
-                            tint = alertFg,
+                            imageVector = Icons.Rounded.Delete,
+                            contentDescription = "Delete dashboard profile",
+                            modifier = Modifier.size(16.dp),
                         )
-                        Text(
-                            text = "${state.alerts.size} Alert${if (state.alerts.size == 1) "" else "s"}",
-                            style = MaterialTheme.typography.labelMedium.merge(design.monoNumericStyle),
-                            fontWeight = FontWeight.SemiBold,
-                            color = alertFg,
-                        )
+                    }
+                    Surface(
+                        onClick = { viewModel.setShowTilePicker(true) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Text(
+                                text = "Tile",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ActiveJobsPill(
+                    runningCount = runningJobsCount,
+                    latestTitle = state.activeJobs.firstOrNull()?.title,
+                    onClick = { viewModel.setShowActiveJobsSheet(true) },
+                )
+                if (state.alerts.isNotEmpty()) {
+                    val hasCritical = state.alerts.any { it.severity == ServerHealth.OFFLINE }
+                    val alertBg = if (hasCritical) design.statusFaultContainer else design.statusWarnContainer
+                    val alertFg = if (hasCritical) design.onStatusFaultContainer else design.onStatusWarnContainer
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = alertBg,
+                        contentColor = alertFg,
+                        onClick = { showAlertsSheet = true },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Warning,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp),
+                                tint = alertFg,
+                            )
+                            Text(
+                                text = "${state.alerts.size}",
+                                style = MaterialTheme.typography.labelMedium.merge(design.monoNumericStyle),
+                                fontWeight = FontWeight.SemiBold,
+                                color = alertFg,
+                            )
+                        }
                     }
                 }
             }
         }
 
         PollProgressStrip(progress = state.pollProgress)
-
-        Spacer(Modifier.height(10.dp))
-
-        // Dashboard Profile Switcher
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            state.dashboards.forEach { dash ->
-                val selected = dash.id == state.selectedDashboardId
-                DashboardPillChip(
-                    label = dash.title,
-                    selected = selected,
-                    onClick = { viewModel.selectDashboard(dash.id) },
-                )
-            }
-            DashboardPillChip(
-                label = "+ Profile",
-                selected = false,
-                onClick = { viewModel.setShowNewDashboardDialog(true) },
-            )
-            if (state.isEditMode) {
-                FilledTonalIconButton(
-                    onClick = { viewModel.deleteDashboard(state.selectedDashboardId) },
-                    enabled = state.dashboards.size > 1,
-                    modifier = Modifier.size(48.dp),
-                    colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.errorContainer,
-                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                    ),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Delete,
-                        contentDescription = "Delete dashboard profile",
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                Surface(
-                    onClick = { viewModel.setShowTilePicker(true) },
-                    shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.tertiaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = "Tile",
-                            style = MaterialTheme.typography.labelLarge,
-                        )
-                    }
-                }
-            }
-        }
 
         AnimatedVisibility(visible = state.statusBanner != null) {
             Surface(
@@ -449,7 +437,7 @@ fun OverviewScreen(
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(columnCount),
                     state = gridState,
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 104.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 28.dp),
                     horizontalArrangement = Arrangement.spacedBy(design.cardSpacing),
                     verticalArrangement = Arrangement.spacedBy(design.cardSpacing),
                     modifier = Modifier.fillMaxSize(),
@@ -495,6 +483,7 @@ fun OverviewScreen(
                                     description = "Pin live gauges, Raspberry Pi health tiles, or container controls to this view.",
                                     actionLabel = "Add Dashboard Tile",
                                     onAction = { viewModel.setShowTilePicker(true) },
+                                    compact = true,
                                 )
                             }
                         } else {
@@ -756,9 +745,10 @@ private fun DashboardPillChip(
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.labelLarge,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
         )
     }
 }
@@ -841,7 +831,7 @@ private fun PollProgressStrip(progress: ClusterPollProgress) {
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun ClusterHeroCard(
+internal fun ClusterHeroCard(
     servers: Map<String, ServerRuntimeState>,
     onlineCount: Int,
     offlineCount: Int,
@@ -882,23 +872,18 @@ private fun ClusterHeroCard(
     val summary = "$onlineCount/${servers.size} online · $reportingCount/${servers.size} reporting · $alertCount ${if (alertCount == 1) "alert" else "alerts"}"
 
     val actionCount = if (onQuickSsh != null) 2 else 1
+    val freshnessText = freshnessSummary.summaryText(servers.size)
     ExpressiveHeroCard(
-        eyebrow = "LIVE CLUSTER PULSE",
+        eyebrow = "LIVE CLUSTER PULSE · $freshnessText",
         headline = headline,
         subtitle = summary,
         containerColor = containerColor,
         contentColor = contentColor,
         badgeIcon = badgeIcon,
         badgeShape = ExpressiveBadgeShape.Cookie9Sided,
-        body = {
-            Text(
-                text = "Freshness · ${freshnessSummary.summaryText(servers.size)}",
-                style = MaterialTheme.typography.labelMedium,
-                color = contentColor.copy(alpha = 0.78f),
-                modifier = Modifier.semantics(mergeDescendants = true) {
-                    contentDescription = "Node freshness: ${freshnessSummary.summaryText(servers.size)}"
-                },
-            )
+        compact = true,
+        modifier = Modifier.semantics(mergeDescendants = false) {
+            contentDescription = "$headline. $summary. Node freshness: $freshnessText"
         },
         actions = {
             Button(
@@ -909,15 +894,15 @@ private fun ClusterHeroCard(
                     containerColor = contentColor,
                     contentColor = containerColor,
                 ),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
             ) {
                 if (isPolling) {
-                    LoadingIndicator(modifier = Modifier.size(16.dp))
+                    LoadingIndicator(modifier = Modifier.size(15.dp))
                 } else {
-                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
                 }
                 Spacer(Modifier.width(6.dp))
-                Text(if (isPolling) "Polling…" else "Poll Cluster", style = MaterialTheme.typography.labelLarge)
+                Text(if (isPolling) "Polling…" else "Poll Cluster", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
             }
             if (onQuickSsh != null) {
                 FilledTonalButton(
@@ -927,11 +912,11 @@ private fun ClusterHeroCard(
                         containerColor = contentColor.copy(alpha = 0.14f),
                         contentColor = contentColor,
                     ),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                 ) {
-                    Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Quick SSH", style = MaterialTheme.typography.labelLarge)
+                    Text("Quick SSH", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                 }
             }
         },

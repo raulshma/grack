@@ -567,20 +567,25 @@ fun ExpressiveHeroCard(
     badgeIcon: ImageVector? = null,
     badgeText: String? = null,
     badgeShape: ExpressiveBadgeShape = ExpressiveBadgeShape.Cookie9Sided,
+    compact: Boolean = false,
     actions: (@Composable RowScope.() -> Unit)? = null,
     body: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
+    val outerPadding = if (compact) PaddingValues(horizontal = 16.dp, vertical = 14.dp) else PaddingValues(20.dp)
+    val verticalGap = if (compact) 10.dp else 14.dp
+    val outerBadgeSize = if (compact) 48.dp else 64.dp
+    val innerBadgeSize = if (compact) 36.dp else 46.dp
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(28.dp),
+        shape = RoundedCornerShape(if (compact) 24.dp else 28.dp),
         color = containerColor,
         contentColor = contentColor,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .padding(outerPadding),
+            verticalArrangement = Arrangement.spacedBy(verticalGap),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -589,12 +594,12 @@ fun ExpressiveHeroCard(
             ) {
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (compact) 2.dp else 4.dp),
                 ) {
                     if (eyebrow != null) {
                         Text(
                             text = eyebrow,
-                            style = MaterialTheme.typography.labelMedium,
+                            style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
                             color = contentColor.copy(alpha = 0.78f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -602,13 +607,15 @@ fun ExpressiveHeroCard(
                     }
                     Text(
                         text = headline,
-                        style = MaterialTheme.typography.headlineMedium,
+                        style = if (compact) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.headlineMedium,
                         color = contentColor,
+                        maxLines = if (compact) 2 else Int.MAX_VALUE,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     if (subtitle != null) {
                         Text(
                             text = subtitle,
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
                             color = contentColor.copy(alpha = 0.84f),
                         )
                     }
@@ -622,13 +629,13 @@ fun ExpressiveHeroCard(
                             shape = ExpressiveBadgeShape.Cookie12Sided,
                             containerColor = contentColor.copy(alpha = 0.12f),
                             contentColor = contentColor,
-                            size = 64.dp,
+                            size = outerBadgeSize,
                         )
                         ExpressiveShapeBadge(
                             shape = badgeShape,
                             containerColor = contentColor.copy(alpha = 0.18f),
                             contentColor = contentColor,
-                            size = 46.dp,
+                            size = innerBadgeSize,
                             icon = badgeIcon,
                             text = badgeText,
                         )
@@ -908,45 +915,53 @@ fun ExpressiveEmptyState(
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
     outerShape: ExpressiveBadgeShape = ExpressiveBadgeShape.Cookie12Sided,
+    compact: Boolean = false,
 ) {
+    val contentPad = if (compact) {
+        PaddingValues(horizontal = 20.dp, vertical = 18.dp)
+    } else {
+        PaddingValues(horizontal = 24.dp, vertical = 28.dp)
+    }
+    val outerBadgeSize = if (compact) 60.dp else 80.dp
+    val innerBadgeSize = if (compact) 40.dp else 54.dp
     ExpressiveCard(
         modifier = modifier.fillMaxWidth(),
         tonalContainerColor = LocalGlassrackDesign.current.rackSurface,
-        contentPadding = PaddingValues(horizontal = 24.dp, vertical = 28.dp),
+        contentPadding = contentPad,
     ) {
         Column(
             modifier = Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
         ) {
             Box(contentAlignment = Alignment.Center) {
                 ExpressiveShapeBadge(
                     shape = outerShape,
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
                     contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    size = 80.dp,
+                    size = outerBadgeSize,
                 )
                 ExpressiveShapeBadge(
                     shape = ExpressiveBadgeShape.SoftBurst,
                     containerColor = MaterialTheme.colorScheme.secondaryContainer,
                     contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                    size = 54.dp,
+                    size = innerBadgeSize,
                     icon = icon,
                 )
             }
             Text(
                 text = title,
-                style = MaterialTheme.typography.titleLarge,
+                style = if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
                 textAlign = TextAlign.Center,
             )
             Text(
                 text = description,
-                style = MaterialTheme.typography.bodyMedium,
+                style = if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
             if (actionLabel != null && onAction != null) {
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(if (compact) 2.dp else 4.dp))
                 Button(
                     onClick = onAction,
                     shape = RoundedCornerShape(999.dp),

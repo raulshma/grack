@@ -7,21 +7,25 @@ implementation follows; deviations are called out below, not made silently.
 
 ### Navigation and path
 
-1. **Back exits Files in one press.** System Back and the in-app Back both leave the Files
-   destination from any folder depth. The text editor's existing `BackHandler` still takes
-   precedence and closes the editor (asking to discard dirty text first).
-2. **Compact path header.** The full breadcrumb chain and the always-visible absolute-path
-   field are replaced by one line: folder icon, current folder name, an up arrow to the parent,
-   and one icon button that expands an inline panel. The panel contains the absolute remote path
-   as selectable text and the existing editable path field + Go, so arbitrary-path navigation
-   remains available but is hidden by default.
+1. **Back exits Files in one press (amended 2026-12-02).** Top header Back returns to the
+   previous screen immediately in one tap. System/device Back rewinds through the in-session
+   browsed path history until the user reaches the directory where they entered Files, where a
+   double Back press within 2 s exits the Files destination. The text editor's `BackHandler` and
+   open sheets/dialogs still take precedence first. The phone floating nav is hidden on Files and
+   replaced by a sticky footer bar holding Upload, New Folder, Sort, Hidden, and Transfer Receipts.
+2. **Sticky compact path and search header (amended 2026-12-02).** The compact path bar
+   (folder icon, current folder name, parent up arrow, and inline absolute-path reveal button)
+   and the full-width `Search this folder` field live in a fixed sticky container above the
+   scrollable listing, so scrolling a directory keeps navigation and filtering pinned on screen.
 
 ### Row interactions and selection
 
-3. **Long press opens the options sheet** on every row (files and folders), using the same
-   `FileActionsOverflow` sheet as the 48 dp overflow icon, which stays for discoverability and
-   keyboard access. Folders keep their reduced action set: node-copy selection remains a files-only
-   action because node-to-node directory copy is not implemented.
+3. **Long press opens the options sheet (amended 2026-12-02)** on every row (files and
+   folders), using the same `FileActionsOverflow` sheet as the 48 dp overflow icon, which stays
+   for discoverability and keyboard access. Both files and folders expose "Select for node copy":
+   directory node copies recursively create subdirectories on the destination node, copy all
+   descendant files with per-file collision preflight/receipts, and create empty leaf directories.
+   Download and text edit remain file-only actions.
 4. **Selection is staged app state.** `selectedPaths` moves out of `FilesScreen` into
    `FilesViewModel`, keyed by its source node. It survives directory navigation and node switches.
    It is cleared by Clear, by a completed copy, by leaving Files, or when the source node no
@@ -35,11 +39,14 @@ implementation follows; deviations are called out below, not made silently.
    the staged source node. It copies the staged paths into `netFiles.currentPath` on the current
    node and runs the same collision/100 MB preflight as the dialog. The dialog remains available
    for choosing another target node or directory.
-7. **Compact, contrast-correct selection section.** One dense row with an explicit selection
-   icon, a `N selected` label, compact icon actions (Clear, Rename, Move, Delete) and the copy CTA.
-   Container/text/button colors use explicit Material 3 roles (`surfaceContainerHigh`,
-   `onSurface`, `onSurfaceVariant`, `primary`/`onPrimary` for the CTA); error actions use the
-   theme's `error` role. No default-content color is left implicit.
+7. **Two-row contextual selection card (amended 2026-12-02).** When items are staged, a fixed
+   bordered card above the path bar renders a dedicated header row (`N selected · name` / staged
+   source + `Clear` pill) above the action row (tonal Rename, Move, Delete icon buttons on the
+   left and a single-line `Copy to node` / `Copy here` CTA pill on the right) so neither the
+   selection label nor the CTA crushes or wraps on compact phone widths. Container/text/button
+   colors use explicit Material 3 roles (`surfaceContainerHigh`, `onSurface`, `onSurfaceVariant`,
+   `primary`/`onPrimary` for the CTA); error actions use the theme's `error` role. No
+   default-content color is left implicit.
 
 ### Folder size
 

@@ -78,6 +78,17 @@ fun UpdatesCard(
 ) {
     val design = LocalGlassrackDesign.current
     val scanning = state.isScanning || state.busyServerIds.isNotEmpty()
+    val unscannedCount = state.servers.count { (state.reports[it.id]?.scannedAtEpochMs ?: 0L) == 0L }
+    val showNodeRows = state.servers.isNotEmpty() && (
+        state.hasAnyUpdates ||
+            state.hasUnreliableCounts ||
+            state.rebootRecommended.values.any { it } ||
+            state.reports.values.any {
+                it.os?.status == OsScanStatus.FAILED ||
+                    it.os?.status == OsScanStatus.STALE ||
+                    unfinishedContainerText(it) != null
+            }
+        )
     ExpressiveCard(
         modifier = modifier,
         tonalContainerColor = if (state.hasAnyUpdates) {
@@ -85,6 +96,7 @@ fun UpdatesCard(
         } else {
             MaterialTheme.colorScheme.surfaceContainerLow
         },
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         onClick = onOpenSheet,
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -102,13 +114,13 @@ fun UpdatesCard(
                         shape = ExpressiveBadgeShape.SoftBurst,
                         containerColor = MaterialTheme.colorScheme.secondaryContainer,
                         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                        size = 36.dp,
+                        size = 34.dp,
                         icon = Icons.Rounded.SystemUpdateAlt,
                     )
                     Column {
                         Text(
                             text = "Updates",
-                            style = MaterialTheme.typography.titleMedium,
+                            style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
@@ -118,10 +130,16 @@ fun UpdatesCard(
                                     "${state.totalOsUpdates} OS · ${state.totalContainerUpdates} containers"
                                 state.hasUnreliableCounts ->
                                     "No updates found — some nodes could not be checked fully"
+                                state.servers.isNotEmpty() && unscannedCount == state.servers.size ->
+                                    "Not scanned yet · ${state.servers.size} ${if (state.servers.size == 1) "node" else "nodes"}"
+                                unscannedCount > 0 ->
+                                    "No pending updates · $unscannedCount not scanned"
                                 else -> "No pending updates found"
                             },
                             style = MaterialTheme.typography.labelMedium.merge(design.monoNumericStyle),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -154,7 +172,7 @@ fun UpdatesCard(
                 }
             }
 
-            if (state.servers.isNotEmpty()) {
+            if (showNodeRows) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     state.servers.take(3).forEach { server ->
                         val report = state.reports[server.id] ?: return@forEach

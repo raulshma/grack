@@ -358,6 +358,12 @@ class FilesViewModel(
         val target: Server,
         val targetDirectory: String,
         val targets: List<TransferTarget>,
+        val emptyDirectoryCopies: List<Pair<String, String>> = emptyList(),
+    )
+
+    private data class NodeCopyPlan(
+        val targets: List<TransferTarget>,
+        val emptyDirectoryCopies: List<Pair<String, String>> = emptyList(),
     )
 
     /** Stashed picks waiting on the size/collision confirmation dialog, keyed by server. */
@@ -972,6 +978,7 @@ class FilesViewModel(
                             pick.target,
                             pick.targetDirectory,
                             pick.targets,
+                            pick.emptyDirectoryCopies,
                             sizeConfirmed = true,
                             consentedCollisionPaths = consentedCollisionPaths.intersect(pending.collisionTargetPaths),
                         )
@@ -999,9 +1006,9 @@ class FilesViewModel(
     }
 
     /**
-     * Copies selected files to another node as a queued sequence. Destination metadata is
-     * refreshed before dispatch; collisions default to SKIP and individual failures do not
-     * stop later files. Cancelling any row stops the queue and skips undispatched rows.
+     * Copies selected files and directories (recursively) to another node as a queued sequence.
+     * Destination metadata is refreshed before dispatch; collisions default to SKIP and individual
+     * failures do not stop later files. Cancelling any row stops the queue and skips undispatched rows.
      */
     fun copyFilesToNode(
         source: Server,
@@ -1016,20 +1023,151 @@ class FilesViewModel(
             setFilesMessage(source.id, "Copy needs an absolute destination directory beginning with /")
             return
         }
-        val targets = sourcePaths.distinct().map { sourcePath ->
-            val name = safeTransferFileName(sourcePath.substringAfterLast('/'))
-            TransferTarget(
-                targetPath = remotePathForUpload(directory, name),
-                sourcePath = sourcePath,
-                localName = name,
-                sizeBytes = sourceSizes[sourcePath]
-                    ?: filesState(source.id).files.firstOrNull { it.fullPath == sourcePath }?.sizeBytes
-                    ?: -1L,
-            )
+        val distinctSources = sourcePaths.distinct()
+        if (source.id == target.id) {
+            val selfTarget = distinctSources.firstOrNull { path ->
+                val clean = normalizeRemotePath(path) ?: path
+                directory == clean || directory.startsWith("$clean/")
+            }
+            if (selfTarget != null) {
+                setFilesMessage(source.id, "Cannot copy $selfTarget into itself")
+                return
+            }
         }
         viewModelScope.launch {
-            preflightNodeCopy(source, target, directory, targets)
+            val started = currentTimeEpochMs()
+            val plan = try {
+                expandNodeCopyPlan(source, distinctSources, directory, sourceSizes)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failed: Throwable) {
+                distinctSources.forEach { sourcePath ->
+                    val name = safeTransferFileName(sourcePath.substringAfterLast('/'))
+                    val fallbackTarget = TransferTarget(
+                        targetPath = remotePathForUpload(directory, name),
+                        sourcePath = sourcePath,
+                        localName = name,
+                        sizeBytes = sourceSizes[sourcePath] ?: -1L,
+                    )
+                    retainTransferReceipt(
+                        FileTransferReceipt(
+                            id = newTransferId(),
+                            direction = FileTransferDirection.NODE_TO_NODE,
+                            serverId = source.id,
+                            serverName = source.name,
+                            remotePath = sourcePath,
+                            localFileName = name,
+                            outcome = FileTransferOutcome.FAILED,
+                            error = "Copy source inspection failed: ${failed.message}",
+                            durationMs = (currentTimeEpochMs() - started).coerceAtLeast(0L),
+                            completedAtEpochMs = currentTimeEpochMs(),
+                            targetServerId = target.id,
+                            targetServerName = target.name,
+                            targetPath = fallbackTarget.targetPath,
+                            retry = nodeCopyRetry(source, target, fallbackTarget),
+                        ),
+                    )
+                }
+                setFilesMessage(source.id, "Copy preflight failed: ${failed.message}")
+                return@launch
+            }
+            if (plan.targets.isEmpty() && plan.emptyDirectoryCopies.isEmpty()) {
+                setFilesMessage(source.id, "Nothing selected to copy")
+                return@launch
+            }
+            preflightNodeCopy(source, target, directory, plan.targets, plan.emptyDirectoryCopies)
         }
+    }
+
+    private suspend fun expandNodeCopyPlan(
+        source: Server,
+        sourcePaths: List<String>,
+        destinationRoot: String,
+        sourceSizes: Map<String, Long>,
+    ): NodeCopyPlan {
+        val inMemoryEntries = filesState(source.id).files.associateBy { it.fullPath }
+        val parentCache = mutableMapOf<String, List<RemoteFileEntry>>()
+        val targets = mutableListOf<TransferTarget>()
+        val emptyDirectoryCopies = mutableListOf<Pair<String, String>>()
+        val visitedDirs = mutableSetOf<String>()
+
+        suspend fun lookupEntry(path: String): RemoteFileEntry? {
+            inMemoryEntries[path]?.let { return it }
+            val parent = parentRemotePath(path)
+            val siblings = parentCache.getOrPut(parent) { controller.listFiles(source, parent) }
+            return siblings.firstOrNull { it.fullPath == path }
+        }
+
+        suspend fun walkDirectory(sourceDir: String, targetDir: String) {
+            if (!visitedDirs.add(sourceDir)) return
+            val children = controller.listFiles(source, sourceDir)
+            if (children.isEmpty()) {
+                emptyDirectoryCopies += sourceDir to targetDir
+                return
+            }
+            children.forEach { child ->
+                val childName = safeTransferFileName(child.name)
+                val childTarget = remotePathForUpload(targetDir, childName)
+                if (child.isDirectory) {
+                    walkDirectory(child.fullPath, childTarget)
+                } else {
+                    targets += TransferTarget(
+                        targetPath = childTarget,
+                        sourcePath = child.fullPath,
+                        localName = childName,
+                        sizeBytes = child.sizeBytes,
+                    )
+                }
+            }
+        }
+
+        sourcePaths.forEach { sourcePath ->
+            val name = safeTransferFileName(sourcePath.substringAfterLast('/'))
+            val destPath = remotePathForUpload(destinationRoot, name)
+            val entry = lookupEntry(sourcePath)
+            if (entry?.isDirectory == true) {
+                walkDirectory(entry.fullPath, destPath)
+            } else {
+                targets += TransferTarget(
+                    targetPath = destPath,
+                    sourcePath = sourcePath,
+                    localName = name,
+                    sizeBytes = sourceSizes[sourcePath] ?: entry?.sizeBytes ?: -1L,
+                )
+            }
+        }
+
+        return NodeCopyPlan(
+            targets = targets,
+            emptyDirectoryCopies = emptyDirectoryCopies,
+        )
+    }
+
+    private suspend fun collectExistingTargetPaths(
+        target: Server,
+        directory: String,
+        targets: List<TransferTarget>,
+    ): Set<String> {
+        val rootEntries = controller.listFiles(target, directory)
+        val existing = rootEntries.mapTo(mutableSetOf()) { it.fullPath }
+        val neededParents = targets.mapTo(mutableSetOf()) { parentRemotePath(it.targetPath) } - directory
+        if (neededParents.isEmpty()) return existing
+
+        // Walk only subdirectories that already exist on the target node so new folder trees
+        // avoid extra SFTP round trips while existing trees catch every nested collision.
+        val listedDirs = mutableMapOf<String, List<RemoteFileEntry>>(directory to rootEntries)
+        suspend fun ensureListed(dirPath: String): List<RemoteFileEntry> {
+            listedDirs[dirPath]?.let { return it }
+            val parent = parentRemotePath(dirPath)
+            val parentEntries = if (parent == dirPath) emptyList() else ensureListed(parent)
+            val dirEntry = parentEntries.firstOrNull { it.fullPath == dirPath && it.isDirectory }
+            val entries = if (dirEntry != null) controller.listFiles(target, dirPath) else emptyList()
+            listedDirs[dirPath] = entries
+            existing.addAll(entries.map { it.fullPath })
+            return entries
+        }
+        neededParents.forEach { ensureListed(it) }
+        return existing
     }
 
     private suspend fun preflightNodeCopy(
@@ -1037,12 +1175,17 @@ class FilesViewModel(
         target: Server,
         directory: String,
         targets: List<TransferTarget>,
+        emptyDirectoryCopies: List<Pair<String, String>> = emptyList(),
         sizeConfirmed: Boolean = false,
         consentedCollisionPaths: Set<String> = emptySet(),
     ) {
         val started = currentTimeEpochMs()
         try {
-            val existing = controller.listFiles(target, directory).mapTo(mutableSetOf()) { it.fullPath }
+            val existing = if (targets.isEmpty()) {
+                emptySet()
+            } else {
+                collectExistingTargetPaths(target, directory, targets)
+            }
             val decisions = planTransferTargets(targets, existing, consentedCollisionPaths)
             val hasCollision = decisions.any { it.disposition != TransferDisposition.NEW }
             val totalBytes = targets.sumOf { it.sizeBytes.coerceAtLeast(0L) }
@@ -1050,7 +1193,13 @@ class FilesViewModel(
             // become a "large transfer" merely because their combined size crosses it.
             val requiresSizeConfirmation = targets.any { requiresTransferConfirmation(it.sizeBytes) }
             if (!sizeConfirmed && (hasCollision || requiresSizeConfirmation)) {
-                pendingNodeCopies[source.id] = PendingNodeCopyPick(source, target, directory, targets)
+                pendingNodeCopies[source.id] = PendingNodeCopyPick(
+                    source = source,
+                    target = target,
+                    targetDirectory = directory,
+                    targets = targets,
+                    emptyDirectoryCopies = emptyDirectoryCopies,
+                )
                 updateFiles(source.id) {
                     it.copy(
                         pendingTransferConfirmation = PendingTransferConfirmation(
@@ -1067,7 +1216,7 @@ class FilesViewModel(
                 }
                 return
             }
-            startNodeCopyBatch(source, target, decisions)
+            startNodeCopyBatch(source, target, directory, decisions, emptyDirectoryCopies)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failed: Throwable) {
@@ -1098,7 +1247,9 @@ class FilesViewModel(
     private fun startNodeCopyBatch(
         source: Server,
         target: Server,
+        destinationRoot: String,
         decisions: List<TransferTargetDecision>,
+        emptyDirectoryCopies: List<Pair<String, String>> = emptyList(),
     ) {
         val skipped = decisions.filterNot { it.willTransfer }
         skipped.forEach { decision ->
@@ -1122,8 +1273,74 @@ class FilesViewModel(
             )
         }
         val transferDecisions = decisions.filter { it.willTransfer }
-        if (transferDecisions.isEmpty()) {
+        if (transferDecisions.isEmpty() && emptyDirectoryCopies.isEmpty()) {
             setFilesMessage(source.id, "Copy skipped ${skipped.size} existing target(s); nothing was dispatched")
+            return
+        }
+        if (transferDecisions.isEmpty() && emptyDirectoryCopies.isNotEmpty()) {
+            viewModelScope.launch {
+                var dirsSucceeded = 0
+                var dirsFailed = 0
+                emptyDirectoryCopies.forEach { (sourceDir, targetDir) ->
+                    val name = safeTransferFileName(sourceDir.substringAfterLast('/'))
+                    val started = currentTimeEpochMs()
+                    val targetRef = TransferTarget(targetDir, sourcePath = sourceDir, localName = name, sizeBytes = 0L)
+                    try {
+                        controller.createRemoteDirectory(target, targetDir)
+                        retainTransferReceipt(
+                            FileTransferReceipt(
+                                id = newTransferId(),
+                                direction = FileTransferDirection.NODE_TO_NODE,
+                                serverId = source.id,
+                                serverName = source.name,
+                                remotePath = sourceDir,
+                                localFileName = name,
+                                outcome = FileTransferOutcome.SUCCESS,
+                                error = null,
+                                durationMs = (currentTimeEpochMs() - started).coerceAtLeast(0L),
+                                completedAtEpochMs = currentTimeEpochMs(),
+                                targetServerId = target.id,
+                                targetServerName = target.name,
+                                targetPath = targetDir,
+                                retry = nodeCopyRetry(source, target, targetRef),
+                            ),
+                        )
+                        dirsSucceeded++
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failed: Throwable) {
+                        val blocked = failed.message?.contains("Safe Read-Only", ignoreCase = true) == true
+                        retainTransferReceipt(
+                            FileTransferReceipt(
+                                id = newTransferId(),
+                                direction = FileTransferDirection.NODE_TO_NODE,
+                                serverId = source.id,
+                                serverName = source.name,
+                                remotePath = sourceDir,
+                                localFileName = name,
+                                outcome = if (blocked) FileTransferOutcome.BLOCKED else FileTransferOutcome.FAILED,
+                                error = failed.message ?: "Folder copy failed",
+                                durationMs = (currentTimeEpochMs() - started).coerceAtLeast(0L),
+                                completedAtEpochMs = currentTimeEpochMs(),
+                                targetServerId = target.id,
+                                targetServerName = target.name,
+                                targetPath = targetDir,
+                                retry = nodeCopyRetry(source, target, targetRef),
+                            ),
+                        )
+                        dirsFailed++
+                    }
+                }
+                if (dirsFailed == 0) {
+                    setFilesMessage(
+                        source.id,
+                        if (dirsSucceeded == 1) "Copied folder ${emptyDirectoryCopies.single().first.substringAfterLast('/')} to ${target.name}"
+                        else "Copied $dirsSucceeded empty folder(s) to ${target.name}",
+                    )
+                } else {
+                    setFilesMessage(source.id, "Folder copy finished: $dirsSucceeded succeeded, $dirsFailed failed")
+                }
+            }
             return
         }
         val rows = transferDecisions.map { decision ->
@@ -1143,12 +1360,19 @@ class FilesViewModel(
         val job = viewModelScope.launch {
             var succeeded = 0
             var failureCount = 0
+            val createdDirs = mutableSetOf<String>()
+            val readOnly = repository.preferences.first().safeReadOnlyMode
             rows.forEachIndexed { index, row ->
                 val decision = transferDecisions[index]
                 val targetPath = row.targetPath ?: return@forEachIndexed
                 val started = currentTimeEpochMs()
                 var audit: FileTransferAuditReceipt? = null
                 try {
+                    val parentDir = parentRemotePath(targetPath)
+                    if (parentDir != destinationRoot && parentDir !in createdDirs && !readOnly) {
+                        controller.createRemoteDirectory(target, parentDir)
+                        createdDirs += parentDir
+                    }
                     val bytes = controller.copyFileBetweenNodes(
                         source,
                         target,
@@ -1270,6 +1494,41 @@ class FilesViewModel(
                     removeActiveTransfer(source.id, row.id)
                     failureCount++
                     setFilesMessage(source.id, "Copy failed: ${row.localFileName} — ${failed.message}; continuing batch")
+                }
+            }
+            if (!readOnly && emptyDirectoryCopies.isNotEmpty()) {
+                emptyDirectoryCopies.forEach { (sourceDir, targetDir) ->
+                    if (targetDir !in createdDirs) {
+                        val started = currentTimeEpochMs()
+                        val name = safeTransferFileName(sourceDir.substringAfterLast('/'))
+                        val targetRef = TransferTarget(targetDir, sourcePath = sourceDir, localName = name, sizeBytes = 0L)
+                        try {
+                            controller.createRemoteDirectory(target, targetDir)
+                            createdDirs += targetDir
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failed: Throwable) {
+                            failureCount++
+                            retainTransferReceipt(
+                                FileTransferReceipt(
+                                    id = newTransferId(),
+                                    direction = FileTransferDirection.NODE_TO_NODE,
+                                    serverId = source.id,
+                                    serverName = source.name,
+                                    remotePath = sourceDir,
+                                    localFileName = name,
+                                    outcome = FileTransferOutcome.FAILED,
+                                    error = "Folder copy failed: ${failed.message}",
+                                    durationMs = (currentTimeEpochMs() - started).coerceAtLeast(0L),
+                                    completedAtEpochMs = currentTimeEpochMs(),
+                                    targetServerId = target.id,
+                                    targetServerName = target.name,
+                                    targetPath = targetDir,
+                                    retry = nodeCopyRetry(source, target, targetRef),
+                                ),
+                            )
+                        }
+                    }
                 }
             }
             if (failureCount == 0) {

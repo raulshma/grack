@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -39,6 +41,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeveloperBoard
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.SystemUpdate
@@ -105,6 +108,9 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
@@ -415,8 +421,9 @@ fun ServersScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ServersInventoryPane(
+internal fun ServersInventoryPane(
     state: ServersUiState,
     selectedId: String?,
     onSearch: (String) -> Unit,
@@ -442,8 +449,24 @@ private fun ServersInventoryPane(
 ) {
     val design = LocalGlassrackDesign.current
     var viewsExpanded by remember { mutableStateOf(false) }
+    var showFilters by remember { mutableStateOf(false) }
+    var showSaveViewDialog by rememberSaveable { mutableStateOf(false) }
+    var newViewName by rememberSaveable { mutableStateOf("") }
     var activeViewId by remember { mutableStateOf<String?>(null) }
-    val activeViewName = state.preferences.savedInventoryViews.firstOrNull { it.id == activeViewId }?.name.orEmpty()
+    var selectionMode by remember { mutableStateOf(false) }
+    LaunchedEffect(state.selectedNodeIds.isNotEmpty()) {
+        if (state.selectedNodeIds.isNotEmpty()) selectionMode = true
+    }
+    // Search and tag live in their own controls; the sheet only counts the three triage
+    // dimensions it owns so its badge never claims a filter the sheet cannot clear.
+    val activeFilterCount = listOf(
+        state.inventoryFilters.health != "ALL",
+        state.inventoryFilters.freshness != "ALL",
+        state.inventoryFilters.updateState != "ALL",
+    ).count { it }
+    val activeSavedView = state.preferences.savedInventoryViews.firstOrNull { it.id == activeViewId }
+    val activeViewName = activeSavedView?.name.orEmpty()
+    val activeViewWasEdited = activeSavedView?.toFilters()?.let { it != state.inventoryFilters } == true
     val allTags = remember(state.servers) {
         listOf("All") + state.servers.flatMap { listOf(it.server.groupTag) + it.server.tags }
             .filter { it.isNotBlank() }
@@ -471,13 +494,13 @@ private fun ServersInventoryPane(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.weight(1f),
             ) {
                 NavigationMenuButton(onClick = onOpenDrawer)
@@ -494,7 +517,7 @@ private fun ServersInventoryPane(
                         ),
                         style = MaterialTheme.typography.labelMedium.merge(design.monoNumericStyle),
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
                     )
                 }
             }
@@ -502,16 +525,18 @@ private fun ServersInventoryPane(
                 FilledTonalButton(
                     onClick = onOpenAllTunnels,
                     shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) { Text("Tunnels") }
-                FilledTonalButton(
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.heightIn(min = 38.dp),
+                ) { Text("Tunnels", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold) }
+                Button(
                     onClick = onAddClick,
                     shape = RoundedCornerShape(999.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.heightIn(min = 38.dp),
                 ) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Add Node")
+                    Text("Add Node", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -523,13 +548,12 @@ private fun ServersInventoryPane(
             modifier = Modifier.padding(horizontal = 16.dp),
         )
 
-        // Sort (Phase E) and tag filter share one scrollable pill row: the sort pill leads
-        // with its icon so it reads as a control, never as another tag value.
+        // Unified utility bar: Sort, Filters, Views, Select, and Clear share one compact scrollable row.
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 16.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -537,93 +561,95 @@ private fun ServersInventoryPane(
                 selected = state.sortOption,
                 onSelected = onSort,
             )
-            Surface(
-                onClick = {
-                    onSortDirection(
-                        if (state.sortDirection == ServersSortDirection.NATURAL) {
-                            ServersSortDirection.REVERSED
-                        } else {
-                            ServersSortDirection.NATURAL
-                        },
-                    )
-                },
-                shape = RoundedCornerShape(999.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.semantics {
-                    contentDescription = "Inventory sort direction, currently ${state.sortDirection.label}"
-                },
-            ) {
-                Text(
-                    text = state.sortDirection.label,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                )
-            }
-            allTags.forEach { tag ->
-                val selected = state.selectedTag == tag
+            if (state.sortOption != ServersSortOption.CUSTOM) {
                 Surface(
-                    onClick = { onTag(tag) },
+                    onClick = {
+                        onSortDirection(
+                            if (state.sortDirection == ServersSortDirection.NATURAL) {
+                                ServersSortDirection.REVERSED
+                            } else {
+                                ServersSortDirection.NATURAL
+                            },
+                        )
+                    },
                     shape = RoundedCornerShape(999.dp),
-                    color = if (selected) {
-                        MaterialTheme.colorScheme.primary
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.semantics {
+                        contentDescription = "${state.sortOption.label} sort order, " +
+                            if (state.sortDirection == ServersSortDirection.NATURAL) "default" else "reversed"
+                    },
+                ) {
+                    Text(
+                        text = if (state.sortDirection == ServersSortDirection.NATURAL) "Default" else "Reverse",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    )
+                }
+            }
+            Surface(
+                onClick = { showFilters = true },
+                shape = RoundedCornerShape(999.dp),
+                color = if (activeFilterCount > 0) {
+                    MaterialTheme.colorScheme.primaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                contentColor = if (activeFilterCount > 0) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                modifier = Modifier.testTag("inventory-filters-open"),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.FilterList,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = if (activeFilterCount == 0) "Filters" else "Filters ($activeFilterCount)",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+            }
+            Box {
+                Surface(
+                    onClick = { viewsExpanded = true },
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (activeSavedView != null) {
+                        MaterialTheme.colorScheme.primaryContainer
                     } else {
                         MaterialTheme.colorScheme.surfaceContainerHigh
                     },
-                    contentColor = if (selected) {
-                        MaterialTheme.colorScheme.onPrimary
+                    contentColor = if (activeSavedView != null) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
                     },
                 ) {
                     Text(
-                        text = tag,
+                        text = if (activeSavedView == null) {
+                            "Views"
+                        } else {
+                            "$activeViewName${if (activeViewWasEdited) " · Edited" else ""}"
+                        },
                         style = MaterialTheme.typography.labelMedium,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                     )
                 }
-            }
-        }
-
-        // AND-combined triage filters plus persisted named views. Every chip is 48dp tall.
-        // Wrap instead of scrolling: a half-visible last filter (e.g. CONNECTING) reads as
-        // clipped text on a phone and hides a real filter choice.
-        FlowRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            InventoryHealthOptions.forEach { value ->
-                FilterChoiceChip(value, state.inventoryFilters.health == value) {
-                    onSetFilter("health", value)
-                }
-            }
-            InventoryFreshnessOptions.forEach { value ->
-                FilterChoiceChip("F:$value", state.inventoryFilters.freshness == value) {
-                    onSetFilter("freshness", value)
-                }
-            }
-            InventoryUpdateOptions.forEach { value ->
-                FilterChoiceChip("U:$value", state.inventoryFilters.updateState == value) {
-                    onSetFilter("update", value)
-                }
-            }
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Box {
-                FilledTonalButton(
-                    onClick = { viewsExpanded = true },
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) { Text(if (activeViewId == null) "Views" else "View: $activeViewName") }
                 DropdownMenu(expanded = viewsExpanded, onDismissRequest = { viewsExpanded = false }) {
                     state.preferences.savedInventoryViews.forEach { view ->
                         DropdownMenuItem(
@@ -639,7 +665,8 @@ private fun ServersInventoryPane(
                         text = { Text("Save current view") },
                         onClick = {
                             viewsExpanded = false
-                            onSaveView("View ${state.preferences.savedInventoryViews.size + 1}")
+                            newViewName = ""
+                            showSaveViewDialog = true
                         },
                     )
                     activeViewId?.let { id ->
@@ -650,11 +677,92 @@ private fun ServersInventoryPane(
                     }
                 }
             }
-            TextButton(onClick = onClearSelection, modifier = Modifier.heightIn(min = 48.dp)) {
-                Text(if (state.selectedNodeIds.isEmpty()) "Select nodes" else "Done (${state.selectedNodeIds.size})")
+            Surface(
+                onClick = {
+                    if (selectionMode) {
+                        onClearSelection()
+                        selectionMode = false
+                    } else {
+                        selectionMode = true
+                    }
+                },
+                shape = RoundedCornerShape(999.dp),
+                color = if (selectionMode) {
+                    MaterialTheme.colorScheme.primaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                contentColor = if (selectionMode) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            ) {
+                Text(
+                    text = if (selectionMode) "Done (${state.selectedNodeIds.size})" else "Select nodes",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                )
+            }
+            if (activeFilterCount > 0 || state.searchQuery.isNotBlank() || state.selectedTag != "All") {
+                Surface(
+                    onClick = onClearFilters,
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                ) {
+                    Text(
+                        text = "Clear",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    )
+                }
             }
         }
 
+        if (allTags.size > 1) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(start = 16.dp, end = 16.dp, bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                allTags.forEach { tag ->
+                    val selected = state.selectedTag == tag
+                    Surface(
+                        onClick = { onTag(tag) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (selected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        contentColor = if (selected) {
+                            MaterialTheme.colorScheme.onPrimary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    ) {
+                        Text(
+                            text = tag,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        // The list owns the remaining height so the selection bar below can never be pushed
+        // off screen by a fillMaxSize() list when a node is selected.
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
         when {
             state.servers.isEmpty() -> {
                 Box(
@@ -708,12 +816,14 @@ private fun ServersInventoryPane(
                     modifier = Modifier.testTag(ServersInventoryPullToRefreshTag),
                 ) {
                     LazyColumn(
-                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 104.dp),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 28.dp),
                         verticalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
                         itemsIndexed(filtered, key = { _, rt -> rt.server.id }) { index, rt ->
                             val metric = rt.latestMetric
-                            val isSelected = rt.server.id == selectedId
+                            val isPinned = rt.server.id in state.preferences.pinnedServerIds
+                            val isNodeChecked = rt.server.id in state.selectedNodeIds
+                            val isSelected = rt.server.id == selectedId || (selectionMode && isNodeChecked)
                             val containerColor = if (isSelected) {
                                 MaterialTheme.colorScheme.primaryContainer
                             } else {
@@ -729,19 +839,26 @@ private fun ServersInventoryPane(
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
                             }
+                            val primaryDisk = remember(metric?.disks) {
+                                metric?.disks?.firstOrNull { it.mountPoint == "/" }
+                                    ?: metric?.disks?.maxByOrNull { it.usedPercent }
+                            }
 
                             ExpressiveGroupedItem(
                                 index = index,
                                 count = filtered.size,
                                 containerColor = containerColor,
-                                onClick = { onSelect(rt.server.id) },
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                                onClick = {
+                                    if (selectionMode) onToggleSelected(rt.server.id) else onSelect(rt.server.id)
+                                },
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    StatusBeacon(health = rt.health, size = 12.dp)
+                                    StatusBeacon(health = rt.health, size = 10.dp)
                                     ExpressiveIconTile(
                                         icon = if (rt.server.capabilities.isRaspberryPi) {
                                             Icons.Rounded.DeveloperBoard
@@ -758,8 +875,8 @@ private fun ServersInventoryPane(
                                         } else {
                                             MaterialTheme.colorScheme.onSecondaryContainer
                                         },
-                                        size = 38.dp,
-                                        iconSize = 19.dp,
+                                        size = 36.dp,
+                                        iconSize = 18.dp,
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
@@ -806,11 +923,11 @@ private fun ServersInventoryPane(
                                             )
                                         }
                                     }
-                                    if (metric != null) {
-                                        Column(
-                                            horizontalAlignment = Alignment.End,
-                                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        if (metric != null && !selectionMode) {
                                             MetricPillBadge(
                                                 text = TelemetryDisplayPolicy.latencyOrDash(metric.latencyMs),
                                                 containerColor = if (isSelected) {
@@ -820,118 +937,170 @@ private fun ServersInventoryPane(
                                                 },
                                                 contentColor = contentColor,
                                             )
-                                            MetricPillBadge(
-                                                text = "CPU ${Formatters.formatPercent(metric.cpuPct)}",
-                                                containerColor = if (isSelected) {
-                                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+                                        }
+                                        IconButton(
+                                            onClick = { onTogglePinned(rt.server.id) },
+                                            modifier = Modifier.size(48.dp).testTag("inventory-pin-${rt.server.id}"),
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.PushPin,
+                                                contentDescription = if (isPinned) {
+                                                    "Unpin ${rt.server.name}"
                                                 } else {
-                                                    MaterialTheme.colorScheme.secondaryContainer
+                                                    "Pin ${rt.server.name}"
                                                 },
-                                                contentColor = if (isSelected) {
-                                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                                tint = if (isPinned) {
+                                                    if (isSelected) contentColor else MaterialTheme.colorScheme.primary
                                                 } else {
-                                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                                    mutedColor.copy(alpha = 0.65f)
                                                 },
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                        if (selectionMode) {
+                                            IconButton(
+                                                onClick = { onToggleSelected(rt.server.id) },
+                                                modifier = Modifier.size(48.dp).testTag("inventory-select-${rt.server.id}")
+                                                    .semantics {
+                                                        stateDescription = if (isNodeChecked) {
+                                                            "Selected"
+                                                        } else {
+                                                            "Not selected"
+                                                        }
+                                                    },
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.Check,
+                                                    contentDescription = if (isNodeChecked) {
+                                                        "Deselect ${rt.server.name}"
+                                                    } else {
+                                                        "Select ${rt.server.name}"
+                                                    },
+                                                    tint = if (isNodeChecked) {
+                                                        if (isSelected) contentColor else MaterialTheme.colorScheme.primary
+                                                    } else {
+                                                        mutedColor
+                                                    },
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Compact inline telemetry + sparkline row: keeps CPU, RAM, Disk, and
+                                // recent CPU trend scannable on one line without blank trailing space.
+                                if (metric != null || rt.history.size >= 2) {
+                                    Spacer(Modifier.height(8.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        if (metric != null) {
+                                            val pillBg = if (isSelected) {
+                                                MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
+                                            } else {
+                                                MaterialTheme.colorScheme.surfaceContainerHigh
+                                            }
+                                            val cpuBg = if (isSelected) {
+                                                MaterialTheme.colorScheme.primary.copy(alpha = 0.24f)
+                                            } else {
+                                                MaterialTheme.colorScheme.secondaryContainer
+                                            }
+                                            val cpuFg = if (isSelected) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSecondaryContainer
+                                            }
+                                            FlowRow(
+                                                modifier = Modifier.weight(1f),
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                MetricPillBadge(
+                                                    text = "CPU ${Formatters.formatPercent(metric.cpuPct)}",
+                                                    containerColor = cpuBg,
+                                                    contentColor = cpuFg,
+                                                )
+                                                MetricPillBadge(
+                                                    text = "RAM ${Formatters.formatPercent(metric.memPct)}",
+                                                    containerColor = pillBg,
+                                                    contentColor = contentColor,
+                                                )
+                                                if (primaryDisk != null) {
+                                                    MetricPillBadge(
+                                                        text = "Disk ${primaryDisk.usedPercent}%",
+                                                        containerColor = pillBg,
+                                                        contentColor = contentColor,
+                                                    )
+                                                }
+                                                if (selectionMode) {
+                                                    MetricPillBadge(
+                                                        text = TelemetryDisplayPolicy.latencyOrDash(metric.latencyMs),
+                                                        containerColor = pillBg,
+                                                        contentColor = contentColor,
+                                                    )
+                                                } else if (metric.tempC != null) {
+                                                    MetricPillBadge(
+                                                        text = Formatters.formatTemperature(metric.tempC, state.preferences.temperatureUnit),
+                                                        containerColor = pillBg,
+                                                        contentColor = contentColor,
+                                                    )
+                                                } else if (metric.totalContainers > 0) {
+                                                    MetricPillBadge(
+                                                        text = "Ctrs ${metric.runningContainers}/${metric.totalContainers}",
+                                                        containerColor = pillBg,
+                                                        contentColor = contentColor,
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            Spacer(Modifier.weight(1f))
+                                        }
+                                        if (rt.history.size >= 2) {
+                                            VicoSparkline(
+                                                values = rt.history.map { it.cpuPct },
+                                                lineColor = when (rt.health) {
+                                                    ServerHealth.ONLINE -> design.statusOk
+                                                    ServerHealth.WARNING -> design.statusWarn
+                                                    ServerHealth.OFFLINE -> design.statusFault
+                                                    ServerHealth.CONNECTING, ServerHealth.UNKNOWN -> design.statusActive
+                                                },
+                                                modifier = Modifier
+                                                    .width(84.dp)
+                                                    .height(22.dp)
+                                                    .clearAndSetSemantics { },
                                             )
                                         }
                                     }
                                 }
 
-                                // Phase E: compact per-Node CPU trend from the recorded recent
-                                // samples (rt.history is fed from the repository's
-                                // recentMetricsByServer). Hidden entirely below two samples —
-                                // a single point is not a trend, and no flat line is faked.
-                                // The chart stays decorative (cleared semantics): the row's
-                                // text already carries name, state and the current CPU %, and
-                                // a trend summary would be fabricated wording.
-                                if (rt.history.size >= 2) {
+                                val freshness = state.nodeFreshness[rt.server.id]
+                                val showError = rt.lastError != null &&
+                                    freshness?.status != com.raulshma.grack.core.ssh.NodeFreshness.PAUSED
+                                val bulkReceipt = state.bulkReceipts[rt.server.id]
+                                if (showError || bulkReceipt != null) {
                                     Spacer(Modifier.height(6.dp))
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.End,
-                                    ) {
-                                        VicoSparkline(
-                                            values = rt.history.map { it.cpuPct },
-                                            lineColor = when (rt.health) {
-                                                ServerHealth.ONLINE -> design.statusOk
-                                                ServerHealth.WARNING -> design.statusWarn
-                                                ServerHealth.OFFLINE -> design.statusFault
-                                                ServerHealth.CONNECTING, ServerHealth.UNKNOWN -> design.statusActive
-                                            },
-                                            modifier = Modifier
-                                                .width(112.dp)
-                                                .height(20.dp)
-                                                .clearAndSetSemantics { },
+                                    if (showError) {
+                                        Text(
+                                            text = "Last attempt failed: ${rt.lastError}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (isSelected) contentColor else design.statusFault,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
-                                }
-                                val freshness = state.nodeFreshness[rt.server.id]
-                                if (rt.lastError != null &&
-                                    freshness?.status != com.raulshma.grack.core.ssh.NodeFreshness.PAUSED
-                                ) {
-                                    Spacer(Modifier.height(6.dp))
-                                    Text(
-                                        text = "Last attempt failed: ${rt.lastError}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = if (isSelected) contentColor else design.statusFault,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                                    horizontalArrangement = Arrangement.End,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    state.bulkReceipts[rt.server.id]?.let { receipt ->
+                                    if (bulkReceipt != null) {
                                         Text(
-                                            text = receipt,
+                                            text = bulkReceipt,
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = if (receipt.startsWith("Blocked") || receipt.startsWith("Failed")) {
+                                            color = if (bulkReceipt.startsWith("Blocked") || bulkReceipt.startsWith("Failed")) {
                                                 design.statusFault
                                             } else {
                                                 mutedColor
                                             },
-                                            modifier = Modifier.weight(1f),
                                             maxLines = 2,
-                                        )
-                                    }
-                                    IconButton(
-                                        onClick = { onTogglePinned(rt.server.id) },
-                                        modifier = Modifier.size(48.dp).testTag("inventory-pin-${rt.server.id}"),
-                                    ) {
-                                        Icon(
-                                            Icons.Rounded.PushPin,
-                                            contentDescription = if (rt.server.id in state.preferences.pinnedServerIds) {
-                                                "Unpin ${rt.server.name}"
-                                            } else {
-                                                "Pin ${rt.server.name}"
-                                            },
-                                        )
-                                    }
-                                    IconButton(
-                                        onClick = { onToggleSelected(rt.server.id) },
-                                        modifier = Modifier.size(48.dp).testTag("inventory-select-${rt.server.id}")
-                                            .semantics {
-                                                stateDescription = if (rt.server.id in state.selectedNodeIds) {
-                                                    "Selected"
-                                                } else {
-                                                    "Not selected"
-                                                }
-                                            },
-                                    ) {
-                                        Icon(
-                                            Icons.Rounded.Check,
-                                            contentDescription = if (rt.server.id in state.selectedNodeIds) {
-                                                "Deselect ${rt.server.name}"
-                                            } else {
-                                                "Select ${rt.server.name}"
-                                            },
-                                            tint = if (rt.server.id in state.selectedNodeIds) {
-                                                MaterialTheme.colorScheme.primary
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurfaceVariant
-                                            },
                                         )
                                     }
                                 }
@@ -940,6 +1109,7 @@ private fun ServersInventoryPane(
                     }
                 }
             }
+        }
         }
 
         if (state.selectedNodeIds.isNotEmpty()) {
@@ -969,6 +1139,125 @@ private fun ServersInventoryPane(
                 }
             }
         }
+
+        if (showFilters) {
+            ModalBottomSheet(onDismissRequest = { showFilters = false }) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Filter nodes", style = MaterialTheme.typography.titleLarge)
+                        TextButton(onClick = onClearFilters) { Text("Clear all") }
+                    }
+                    FilterSection(
+                        title = "Health",
+                        options = InventoryHealthOptions,
+                        selected = state.inventoryFilters.health,
+                        tagPrefix = "",
+                        onSelected = { onSetFilter("health", it) },
+                    )
+                    FilterSection(
+                        title = "Freshness",
+                        options = InventoryFreshnessOptions,
+                        selected = state.inventoryFilters.freshness,
+                        tagPrefix = "F:",
+                        onSelected = { onSetFilter("freshness", it) },
+                    )
+                    FilterSection(
+                        title = "Updates",
+                        options = InventoryUpdateOptions,
+                        selected = state.inventoryFilters.updateState,
+                        tagPrefix = "U:",
+                        onSelected = { onSetFilter("update", it) },
+                    )
+                    FilledTonalButton(
+                        onClick = { showFilters = false },
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    ) {
+                        Text("Show ${filtered.size} ${if (filtered.size == 1) "node" else "nodes"}")
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+            }
+        }
+
+        if (showSaveViewDialog) {
+            AlertDialog(
+                onDismissRequest = { showSaveViewDialog = false },
+                title = { Text("Save inventory view") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Save the current search, tag, health, freshness, and update filters for quick access.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        OutlinedTextField(
+                            value = newViewName,
+                            onValueChange = { newViewName = it.take(80) },
+                            label = { Text("View name") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = newViewName.isNotBlank(),
+                        onClick = {
+                            onSaveView(newViewName.trim())
+                            showSaveViewDialog = false
+                        },
+                    ) { Text("Save view") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showSaveViewDialog = false }) { Text("Cancel") }
+                },
+            )
+        }
+    }
+}
+
+/** One named triage dimension of the filter sheet. Raw values stay in the view state; only
+ * the visible label is humanized, so saved views and TalkBack never see an F:/U: prefix. */
+@Composable
+private fun FilterSection(
+    title: String,
+    options: List<String>,
+    selected: String,
+    tagPrefix: String,
+    onSelected: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            options.forEach { value ->
+                FilterChoiceChip(
+                    label = value.lowercase().replaceFirstChar { it.uppercaseChar() },
+                    selected = selected == value,
+                    onClick = { onSelected(value) },
+                    tag = "inventory-filter-$tagPrefix$value",
+                )
+            }
+        }
     }
 }
 
@@ -978,13 +1267,18 @@ private fun ServersInventoryPane(
  * the check column is reserved in every item so opening the menu never shifts label text.
  */
 @Composable
-private fun FilterChoiceChip(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun FilterChoiceChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    tag: String? = null,
+) {
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(999.dp),
         color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.heightIn(min = 48.dp).testTag("inventory-filter-$label"),
+        modifier = Modifier.heightIn(min = 48.dp).testTag(tag ?: "inventory-filter-$label"),
     ) {
         Text(
             text = label,
@@ -1081,6 +1375,11 @@ private fun ServerDetailPane(
     var confirmPowerAction by remember { mutableStateOf<Boolean?>(null) }
     var confirmDeleteNode by remember { mutableStateOf(false) }
     var showNodeActions by rememberSaveable(server.id) { mutableStateOf(false) }
+    val tabScrollState = rememberScrollState()
+    val tabBringIntoViewRequesters = remember(tabs.size) { List(tabs.size) { BringIntoViewRequester() } }
+    LaunchedEffect(selectedTab) {
+        tabBringIntoViewRequesters.getOrNull(selectedTab)?.bringIntoView()
+    }
 
     // Phase 5 (request #4): collapsing detail header. One state + one connection cover all
     // five detail tabs; showing a different node resets the header to expanded.
@@ -1113,19 +1412,20 @@ private fun ServerDetailPane(
         ).joinToString(" · ")
     }
     val heroActions = buildList {
-        add(HeroActionItem("SSH", Icons.Rounded.Terminal) { onOpenTerminal(server.id, null) })
-        add(HeroActionItem("Actions", Icons.Rounded.MoreVert) { showNodeActions = true })
+        add(HeroActionItem("SSH", Icons.Rounded.Terminal, isPrimaryInHero = true) { onOpenTerminal(server.id, null) })
         add(HeroActionItem("Poll", Icons.Rounded.Refresh) { viewModel.pollServer(server) })
-        add(HeroActionItem("Reconnect", Icons.Rounded.RestartAlt) { viewModel.reconnectServer(server) })
+        add(HeroActionItem("Actions", Icons.Rounded.MoreVert) { showNodeActions = true })
+        add(HeroActionItem("Reconnect", Icons.Rounded.RestartAlt, showInHero = false) { viewModel.reconnectServer(server) })
         if (server.macAddress.isNotBlank()) {
-            add(HeroActionItem("Wake", Icons.Rounded.Bolt) { viewModel.wakeServer(server) })
+            add(HeroActionItem("Wake", Icons.Rounded.Bolt, showInHero = false) { viewModel.wakeServer(server) })
         }
-        add(HeroActionItem("Edit", Icons.Rounded.Edit, onClick = onEdit))
+        add(HeroActionItem("Edit", Icons.Rounded.Edit, iconOnlyInHero = true, onClick = onEdit))
         add(
             HeroActionItem(
                 label = "Delete",
                 icon = Icons.Rounded.Delete,
                 isDestructive = true,
+                iconOnlyInHero = true,
                 onClick = {
                     if (requiresConfirmation(actionIsDestructive = true, prefs = allState.preferences)) {
                         confirmDeleteNode = true
@@ -1179,28 +1479,46 @@ private fun ServerDetailPane(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp)
-                    .clickable(onClick = onBack)
-                    .semantics(mergeDescendants = true) {
-                        contentDescription = "Back to Nodes"
-                    },
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                FilledTonalIconButton(
-                    onClick = onBack,
-                    modifier = Modifier.clearAndSetSemantics { },
-                    colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    ),
+                Row(
+                    modifier = Modifier
+                        .clickable(onClick = onBack)
+                        .padding(vertical = 2.dp, horizontal = 2.dp)
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = "Back to Nodes"
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = null)
+                    FilledTonalIconButton(
+                        onClick = onBack,
+                        modifier = Modifier.size(36.dp).clearAndSetSemantics { },
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        ),
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Text(
+                        text = "Back to Nodes",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-                Text(
-                    text = "Back to Nodes",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                runtime.latestMetric?.latencyMs?.let { latencyMs ->
+                    MetricPillBadge(
+                        text = TelemetryDisplayPolicy.latencyOrDash(latencyMs),
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
 
@@ -1223,13 +1541,22 @@ private fun ServerDetailPane(
                         append(server.groupTag)
                         append(" · ")
                         append(runtime.health.name)
-                        runtime.latestMetric?.let { append(" · ${it.latencyMs}ms") }
                         allState.nodeFreshness[server.id]?.let { append(" · ${it.label()}") }
                     },
                     containerColor = heroContainerColor,
                     contentColor = heroContentColor,
                     badgeIcon = heroBadgeIcon,
                     badgeShape = ExpressiveBadgeShape.Cookie9Sided,
+                    compact = true,
+                    body = allState.nodeFreshness[server.id]?.let { freshness ->
+                        {
+                            Text(
+                                text = "Last successful sample: ${freshness.lastSuccessfulSampleLabel()}",
+                                style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),
+                                color = heroContentColor.copy(alpha = 0.78f),
+                            )
+                        }
+                    },
                     actions = actions,
                 )
             },
@@ -1278,15 +1605,6 @@ private fun ServerDetailPane(
             }
         }
 
-        allState.nodeFreshness[server.id]?.let { freshness ->
-            Text(
-                text = "Last successful sample: ${freshness.lastSuccessfulSampleLabel()}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
-            )
-        }
-
         com.raulshma.grack.core.model.NodeUpdateReport.fromJson(server.updateReportJson)?.maintenance?.let { maintenance ->
             Surface(
                 shape = RoundedCornerShape(16.dp),
@@ -1324,14 +1642,15 @@ private fun ServerDetailPane(
             )
         }
 
-        // Wrap the section tabs: the last tab used to be cut off at the phone edge, so
-        // Services/Updates looked absent even though it was only a scroll away.
-        FlowRow(
+        // One scrollable row: compact pill height keeps all five detail tabs easy to scan
+        // while maximizing vertical room for live telemetry below.
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .horizontalScroll(tabScrollState)
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             tabs.forEachIndexed { idx, title ->
                 val isSelected = selectedTab == idx
@@ -1352,12 +1671,19 @@ private fun ServerDetailPane(
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
                     },
+                    modifier = Modifier
+                        .bringIntoViewRequester(tabBringIntoViewRequesters[idx])
+                        .heightIn(min = 38.dp)
+                        .semantics {
+                            selected = isSelected
+                            role = Role.Tab
+                        },
                 ) {
                     Text(
                         text = title,
-                        style = MaterialTheme.typography.labelLarge,
+                        style = MaterialTheme.typography.labelMedium,
                         fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     )
                 }
             }
@@ -1651,20 +1977,25 @@ private fun ServerOverviewTab(
     val metric = runtime.latestMetric
     val server = runtime.server
     val accent = Color(server.accentColorHex)
+    val memorySummary = metric?.let {
+        "${Formatters.formatBytes(it.memUsedBytes, prefs.storageUnit)} / " +
+            Formatters.formatBytes(it.memTotalBytes, prefs.storageUnit)
+    } ?: "—"
+    val uptimeSummary = metric?.let { "Up ${Formatters.formatUptime(it.uptimeSec)}" } ?: "Uptime —"
     val primaryDisk = remember(metric?.disks) {
         metric?.disks?.firstOrNull { it.mountPoint == "/" } ?: metric?.disks?.maxByOrNull { it.usedPercent }
     }
 
     LazyColumn(
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         // Paired 2-column tonal stat cards
         item {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OverviewStatTile(
                         label = "CPU",
@@ -1674,22 +2005,24 @@ private fun ServerOverviewTab(
                         badgeShape = ExpressiveBadgeShape.Cookie9Sided,
                         containerColor = MaterialTheme.colorScheme.primaryContainer,
                         contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        progress = metric?.let { TelemetryDisplayPolicy.fractionForBar(it.cpuPct) },
                         modifier = Modifier.weight(1f),
                     )
                     OverviewStatTile(
                         label = "Memory",
                         value = TelemetryDisplayPolicy.percentOrDash(metric?.memPct),
-                        subtitle = "${Formatters.formatBytes(metric?.memUsedBytes ?: 0L, prefs.storageUnit)} / ${Formatters.formatBytes(metric?.memTotalBytes ?: 0L, prefs.storageUnit)}",
+                        subtitle = memorySummary,
                         icon = Icons.Rounded.Memory,
                         badgeShape = ExpressiveBadgeShape.Cookie7Sided,
                         containerColor = MaterialTheme.colorScheme.secondaryContainer,
                         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        progress = metric?.let { TelemetryDisplayPolicy.fractionForBar(it.memPct) },
                         modifier = Modifier.weight(1f),
                     )
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OverviewStatTile(
                         label = "Disk",
@@ -1701,12 +2034,13 @@ private fun ServerOverviewTab(
                         badgeShape = ExpressiveBadgeShape.SoftBurst,
                         containerColor = MaterialTheme.colorScheme.tertiaryContainer,
                         contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                        progress = primaryDisk?.let { (it.usedPercent / 100f).coerceIn(0f, 1f) },
                         modifier = Modifier.weight(1f),
                     )
                     OverviewStatTile(
                         label = "Temp",
                         value = Formatters.formatTemperature(metric?.tempC, prefs.temperatureUnit),
-                        subtitle = "Up ${Formatters.formatUptime(metric?.uptimeSec ?: 0L)}",
+                        subtitle = uptimeSummary,
                         icon = Icons.Rounded.Thermostat,
                         badgeShape = ExpressiveBadgeShape.Sunny,
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -1731,7 +2065,7 @@ private fun ServerOverviewTab(
                     Spacer(Modifier.height(10.dp))
                     WavyMetricBar(
                         label = "Memory",
-                        valueText = "${Formatters.formatBytes(metric?.memUsedBytes ?: 0L, prefs.storageUnit)} / ${Formatters.formatBytes(metric?.memTotalBytes ?: 0L, prefs.storageUnit)}",
+                        valueText = memorySummary,
                         fraction = TelemetryDisplayPolicy.fractionForBar(metric?.memPct),
                         accentColor = design.statusActive,
                     )
@@ -1802,11 +2136,12 @@ private fun ServerOverviewTab(
                     val rpiRows = buildList<Pair<String, String>> {
                         if (rpi.boardModel.isNotBlank()) add("Board Model" to rpi.boardModel)
                         add("SoC Temperature" to Formatters.formatTemperature(rpi.socTempC?.toFloat(), prefs.temperatureUnit))
-                        add("ARM Clock" to "${rpi.cpuFreqMhz ?: 0} MHz")
+                        add("ARM Clock" to (rpi.cpuFreqMhz?.let { "$it MHz" } ?: "—"))
                         rpi.fanRpm?.let { add("Fan Speed" to "$it RPM") }
                         add(
-                            "Power & Thermal Flags" to
-                                "${rpi.throttledRaw ?: "0x0"} · UV: ${rpi.underVoltageDetected} · Throttled: ${rpi.currentlyThrottled}",
+                            "Power & Thermal Flags" to (rpi.throttledRaw?.let { raw ->
+                                "$raw · UV: ${rpi.underVoltageDetected} · Throttled: ${rpi.currentlyThrottled}"
+                            } ?: "Not reported"),
                         )
                     }
                     ExpressiveGroupedCard {
@@ -2122,6 +2457,7 @@ private fun MetricHistorySection(
                 title = "No History Yet",
                 description = "History builds as Glassrack polls this Node. Leave the app connected and this chart fills in.",
                 outerShape = ExpressiveBadgeShape.Cookie9Sided,
+                compact = true,
             )
         } else {
             ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
@@ -2139,8 +2475,11 @@ private fun MetricHistorySection(
                     axisLabelStyle = design.monoNumericStyle,
                     modifier = Modifier.fillMaxWidth().height(190.dp),
                 )
-                Spacer(Modifier.height(12.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Spacer(Modifier.height(10.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     HistoryLegendRow(accent, "CPU")
                     HistoryLegendRow(design.statusActive, "Memory")
                     if (series.tempC != null) {
@@ -2186,7 +2525,7 @@ private fun HistoryLegendRow(color: Color, label: String) {
 }
 
 @Composable
-private fun OverviewStatTile(
+internal fun OverviewStatTile(
     label: String,
     value: String,
     subtitle: String,
@@ -2195,41 +2534,66 @@ private fun OverviewStatTile(
     containerColor: Color,
     contentColor: Color,
     modifier: Modifier = Modifier,
+    progress: Float? = null,
 ) {
     val design = LocalGlassrackDesign.current
     ExpressiveCard(
         modifier = modifier,
         tonalContainerColor = containerColor,
-        contentPadding = PaddingValues(14.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Top,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelLarge,
-                color = contentColor.copy(alpha = 0.84f),
-            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(1.dp),
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = contentColor.copy(alpha = 0.84f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.headlineSmall.merge(design.monoNumericStyle),
+                    fontWeight = FontWeight.Bold,
+                    color = contentColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             ExpressiveShapeBadge(
                 shape = badgeShape,
                 containerColor = contentColor.copy(alpha = 0.14f),
                 contentColor = contentColor,
-                size = 36.dp,
+                size = 32.dp,
                 icon = icon,
             )
         }
-        Spacer(Modifier.height(8.dp))
-        Text(
-            text = value,
-            style = MaterialTheme.typography.headlineMedium.merge(design.monoNumericStyle),
-            fontWeight = FontWeight.Bold,
-            color = contentColor,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(Modifier.height(2.dp))
+        if (progress != null) {
+            Spacer(Modifier.height(6.dp))
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = contentColor.copy(alpha = 0.14f),
+                modifier = Modifier.fillMaxWidth().height(4.dp),
+            ) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = contentColor.copy(alpha = 0.72f),
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(progress.coerceIn(0f, 1f)),
+                    ) {}
+                }
+            }
+        }
+        Spacer(Modifier.height(5.dp))
         Text(
             text = subtitle,
             style = MaterialTheme.typography.labelSmall.merge(design.monoNumericStyle),

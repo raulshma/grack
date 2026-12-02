@@ -104,8 +104,19 @@ class FilesViewModelTransferTest {
         var moveInvoked = false
         var moveHandler: (String, String) -> Boolean = { _, _ -> false }
         val deletedPaths = mutableListOf<String>()
+        val createdDirs = mutableListOf<String>()
         val listRequests = mutableListOf<Pair<String, String>>()
         var listHandler: (remotePath: String) -> List<RemoteFileEntry> = { emptyList() }
+        var listHandlerByServer: ((serverId: String, remotePath: String) -> List<RemoteFileEntry>)? = null
+
+        override suspend fun createRemoteDirectory(
+            server: Server,
+            allServers: List<Server>,
+            remotePath: String,
+            timeoutMs: Long,
+        ) {
+            createdDirs += remotePath
+        }
 
         override suspend fun copyBetweenServers(
             source: Server,
@@ -205,7 +216,7 @@ class FilesViewModelTransferTest {
             timeoutMs: Long,
         ): List<RemoteFileEntry> {
             listRequests += server.id to remotePath
-            return listHandler(remotePath)
+            return listHandlerByServer?.invoke(server.id, remotePath) ?: listHandler(remotePath)
         }
 
         override suspend fun readFileText(server: Server, allServers: List<Server>, remotePath: String, timeoutMs: Long): String = ""
@@ -343,6 +354,15 @@ class FilesViewModelTransferTest {
         isDirectory = false,
         sizeBytes = sizeBytes,
         permissions = "-rw-r--r--",
+        modifiedEpochSec = 0L,
+    )
+
+    private fun dirEntry(fullPath: String) = RemoteFileEntry(
+        name = fullPath.substringAfterLast('/'),
+        fullPath = fullPath,
+        isDirectory = true,
+        sizeBytes = 4096L,
+        permissions = "drwxr-xr-x",
         modifiedEpochSec = 0L,
     )
 
@@ -738,6 +758,119 @@ class FilesViewModelTransferTest {
 
             assertEquals(count, h.fake.uploadRequests.size)
             assertEquals(MAX_RETAINED_TRANSFER_RECEIPTS, h.transferReceipts().size)
+        }
+    }
+
+    @Test
+    fun directoryCopyWalksNestedFilesCreatesSubdirectoriesAndCopiesEmptySubfolders() = runTest {
+        withHarness(this) { h ->
+            h.fake.listHandlerByServer = { serverId, remotePath ->
+                if (serverId == server.id) {
+                    when (remotePath) {
+                        "/srv" -> listOf(dirEntry("/srv/config"))
+                        "/srv/config" -> listOf(
+                            entry("/srv/config/app.env", 64L),
+                            dirEntry("/srv/config/sub"),
+                            dirEntry("/srv/config/empty"),
+                        )
+                        "/srv/config/sub" -> listOf(entry("/srv/config/sub/db.yml", 128L))
+                        "/srv/config/empty" -> emptyList()
+                        else -> emptyList()
+                    }
+                } else {
+                    emptyList()
+                }
+            }
+            h.fake.nodeCopyHandler = { request ->
+                if (request.sourcePath.endsWith("app.env")) 64L else 128L
+            }
+
+            h.viewModel.copyFilesToNode(server, listOf("/srv/config"), target, "/backup")
+            testScheduler.runCurrent()
+
+            assertEquals(
+                listOf("/srv/config/app.env", "/srv/config/sub/db.yml"),
+                h.fake.nodeCopyRequests.map { it.sourcePath },
+            )
+            assertTrue(
+                h.fake.nodeCopyRequests[0].targetTempPath.startsWith("/backup/config/app.env.glassrack-part-"),
+            )
+            assertTrue(
+                h.fake.nodeCopyRequests[1].targetTempPath.startsWith("/backup/config/sub/db.yml.glassrack-part-"),
+            )
+            assertTrue("/backup/config" in h.fake.createdDirs, h.fake.createdDirs.toString())
+            assertTrue("/backup/config/sub" in h.fake.createdDirs, h.fake.createdDirs.toString())
+            assertTrue("/backup/config/empty" in h.fake.createdDirs, h.fake.createdDirs.toString())
+            assertEquals(2, h.copyAudits().size)
+            assertTrue(h.status().contains("Copied 2 file(s) to node-b"), h.status())
+        }
+    }
+
+    @Test
+    fun emptyDirectoryCopyCreatesTargetFolderAndRetainsReceipt() = runTest {
+        withHarness(this) { h ->
+            h.fake.listHandlerByServer = { serverId, remotePath ->
+                if (serverId == server.id && remotePath == "/srv") listOf(dirEntry("/srv/empty")) else emptyList()
+            }
+
+            h.viewModel.copyFilesToNode(server, listOf("/srv/empty"), target, "/backup")
+            testScheduler.runCurrent()
+
+            assertTrue(h.fake.nodeCopyRequests.isEmpty())
+            assertEquals(listOf("/backup/empty"), h.fake.createdDirs)
+            val receipt = h.transferReceipts().single()
+            assertEquals(FileTransferOutcome.SUCCESS, receipt.outcome)
+            assertEquals("/srv/empty", receipt.remotePath)
+            assertEquals("/backup/empty", receipt.targetPath)
+            assertTrue(h.status().contains("Copied folder empty to node-b"), h.status())
+        }
+    }
+
+    @Test
+    fun directoryCopyDetectsNestedCollisionAndSkipsUnlessConsented() = runTest {
+        withHarness(this) { h ->
+            h.fake.listHandlerByServer = { serverId, remotePath ->
+                when (serverId to remotePath) {
+                    server.id to "/srv" -> listOf(dirEntry("/srv/config"))
+                    server.id to "/srv/config" -> listOf(
+                        entry("/srv/config/app.env", 64L),
+                        entry("/srv/config/new.yml", 32L),
+                    )
+                    target.id to "/backup" -> listOf(dirEntry("/backup/config"))
+                    target.id to "/backup/config" -> listOf(entry("/backup/config/app.env", 10L))
+                    else -> emptyList()
+                }
+            }
+            h.fake.nodeCopyHandler = { 32L }
+
+            h.viewModel.copyFilesToNode(server, listOf("/srv/config"), target, "/backup")
+            testScheduler.runCurrent()
+
+            val pending = h.viewModel.filesState(server.id).pendingTransferConfirmation
+            assertNotNull(pending)
+            assertEquals(setOf("/backup/config/app.env"), pending.collisionTargetPaths)
+
+            h.viewModel.confirmPendingTransfer(server.id)
+            testScheduler.runCurrent()
+
+            assertEquals(listOf("/srv/config/new.yml"), h.fake.nodeCopyRequests.map { it.sourcePath })
+            val receipts = h.transferReceipts()
+            assertEquals(FileTransferOutcome.SKIPPED, receipts.first { it.localFileName == "app.env" }.outcome)
+            assertEquals(FileTransferOutcome.SUCCESS, receipts.first { it.localFileName == "new.yml" }.outcome)
+        }
+    }
+
+    @Test
+    fun sameNodeSelfCopyIntoSubdirectoryIsRejected() = runTest {
+        withHarness(this) { h ->
+            h.fake.listHandler = { path -> if (path == "/srv") listOf(dirEntry("/srv/config")) else emptyList() }
+
+            h.viewModel.copyFilesToNode(server, listOf("/srv/config"), server, "/srv/config/sub")
+            testScheduler.runCurrent()
+
+            assertTrue(h.fake.nodeCopyRequests.isEmpty())
+            assertTrue(h.fake.createdDirs.isEmpty())
+            assertTrue(h.status().contains("Cannot copy /srv/config into itself"), h.status())
         }
     }
 }
