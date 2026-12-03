@@ -8,12 +8,21 @@ import com.raulshma.grack.core.database.GlassrackRepository
 import com.raulshma.grack.core.model.AuditCategory
 import com.raulshma.grack.core.model.ComposeStack
 import com.raulshma.grack.core.model.ContainerInfo
+import com.raulshma.grack.core.model.NodeUpdateConfig
 import com.raulshma.grack.core.model.NodeUpdateReport
 import com.raulshma.grack.core.model.OsScanStatus
 import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.model.ServerHealth
 import com.raulshma.grack.core.model.TriggerSource
+import com.raulshma.grack.core.model.UpdateBatchAction
+import com.raulshma.grack.core.model.UpdateLogEntry
+import com.raulshma.grack.core.model.UpdateLogKind
+import com.raulshma.grack.core.model.UpdatePolicy
 import com.raulshma.grack.core.model.UserPreferences
+import com.raulshma.grack.core.model.eligibleContainerUpdateCount
+import com.raulshma.grack.core.model.eligibleOsCount
+import com.raulshma.grack.core.model.nodeUpdateConfig
+import com.raulshma.grack.core.model.resolveBatchTargets
 import com.raulshma.grack.core.ssh.UpdateParsers
 import com.raulshma.grack.core.security.BiometricGate
 import com.raulshma.grack.core.security.SecureVault
@@ -33,20 +42,42 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+/** Tabs inside [UpdatesSheet]. */
+enum class UpdatesSheetTab(val label: String) {
+    PENDING("Pending"),
+    NODES("Nodes"),
+    BATCH("Batch"),
+    LOGS("Logs"),
+}
+
+/** Category filter inside the Logs tab. */
+enum class UpdatesLogFilterKind(val label: String) {
+    ALL("All"),
+    SCANS("Scans"),
+    OS("OS"),
+    CONTAINERS("Containers"),
+    BATCH("Batch"),
+}
+
 /** Ephemeral, session-local state of the Updates card (persisted reports live on the server rows). */
 private data class UpdatesEphemeral(
     val showSheet: Boolean = false,
     /** Node-scoped launch from the inventory; the sheet focuses this node until cleared. */
     val focusedServerId: String? = null,
+    val activeTab: UpdatesSheetTab = UpdatesSheetTab.PENDING,
     val statusBanner: String? = null,
     val statusKind: OperationFeedbackKind = OperationFeedbackKind.INFO,
     /** A failed apply has no safe automatic retry here; scanning again would misrepresent it. */
     val statusRetryLabel: String? = "Retry scan",
     val scanning: Boolean = false,
     val busyServerIds: Set<String> = emptySet(),
+    val runningBatchIds: Set<String> = emptySet(),
     val rebootRecommended: Map<String, Boolean> = emptyMap(),
     val pendingConfirmation: PendingActionConfirmation? = null,
     val isAuthenticating: Boolean = false,
+    val logFilterKind: UpdatesLogFilterKind = UpdatesLogFilterKind.ALL,
+    val logFilterServerId: String? = null,
+    val selectedLogId: String? = null,
 )
 
 /** One node's line in the banner a finished scan wave composes; a problem line needs the user's attention. */
@@ -73,6 +104,16 @@ internal fun scanNote(server: Server, report: NodeUpdateReport): ScanNote {
             "OS updates unsupported (${os.detail})" + foundText(report).let { if (it.isEmpty()) "" else " · $it" },
             kind = OperationFeedbackKind.UNAVAILABLE,
         )
+        OsScanStatus.DISABLED -> {
+            val found = foundText(report)
+            if (found.isNotEmpty()) {
+                line(found + unfinishedContainerText(report)?.let { " — $it" }.orEmpty())
+            } else {
+                unfinishedContainerText(report)?.let {
+                    line("OS updates disabled — $it", problem = true, kind = OperationFeedbackKind.STALE)
+                } ?: line("OS updates disabled")
+            }
+        }
         null -> line("no OS result", problem = true)
         OsScanStatus.OK -> {
             val found = foundText(report)
@@ -116,27 +157,81 @@ data class UpdatesUiState(
     /** Per-server report: the latest scan when one ran this session, else the persisted one. */
     val reports: Map<String, NodeUpdateReport> = emptyMap(),
     val preferences: UserPreferences = UserPreferences(),
+    val updateLogs: List<UpdateLogEntry> = emptyList(),
     val isScanning: Boolean = false,
     val busyServerIds: Set<String> = emptySet(),
+    val runningBatchIds: Set<String> = emptySet(),
     val rebootRecommended: Map<String, Boolean> = emptyMap(),
     val showSheet: Boolean = false,
     val focusedServerId: String? = null,
+    val activeTab: UpdatesSheetTab = UpdatesSheetTab.PENDING,
     val statusBanner: String? = null,
     val statusKind: OperationFeedbackKind = OperationFeedbackKind.INFO,
     val statusRetryLabel: String? = "Retry scan",
     val pendingConfirmation: PendingActionConfirmation? = null,
     val isAuthenticating: Boolean = false,
+    val logFilterKind: UpdatesLogFilterKind = UpdatesLogFilterKind.ALL,
+    val logFilterServerId: String? = null,
+    val selectedLogId: String? = null,
 ) {
-    val totalOsUpdates: Int get() = reports.values.sumOf { it.osUpdateCount }
-    val totalContainerUpdates: Int get() = reports.values.sumOf { it.containerUpdateCount }
+    fun nodeConfig(serverId: String): NodeUpdateConfig = preferences.nodeUpdateConfig(serverId)
+
+    val participatingServers: List<Server>
+        get() = servers.filter { nodeConfig(it.id).enabled }
+
+    val excludedServerCount: Int
+        get() = servers.size - participatingServers.size
+
+    val batchActions: List<UpdateBatchAction>
+        get() = preferences.updateBatchActions
+
+    val totalOsUpdates: Int
+        get() = participatingServers.sumOf { srv ->
+            reports[srv.id]?.eligibleOsCount(nodeConfig(srv.id)) ?: 0
+        }
+
+    val totalContainerUpdates: Int
+        get() = participatingServers.sumOf { srv ->
+            reports[srv.id]?.eligibleContainerUpdateCount(nodeConfig(srv.id)) ?: 0
+        }
+
     val hasAnyUpdates: Boolean get() = totalOsUpdates > 0 || totalContainerUpdates > 0
 
-    /** Some node's counts are not trustworthy: index not refreshed, scan failed, or the registry left containers undetermined. */
+    /** Some participating node's counts are not trustworthy: index not refreshed, scan failed, or the registry left containers undetermined. */
     val hasUnreliableCounts: Boolean
-        get() = reports.values.any {
-            val status = it.os?.status
-            status == OsScanStatus.STALE || status == OsScanStatus.FAILED || unfinishedContainerText(it) != null
+        get() {
+            val targetIds = if (servers.isEmpty()) reports.keys else participatingServers.map { it.id }
+            return targetIds.any { id ->
+                val cfg = nodeConfig(id)
+                val report = reports[id] ?: return@any false
+                val status = report.os?.status
+                val osBad = cfg.includeOsUpdates && (status == OsScanStatus.STALE || status == OsScanStatus.FAILED)
+                val ctrBad = cfg.includeContainerUpdates && unfinishedContainerText(report) != null
+                osBad || ctrBad
+            }
         }
+
+    val runningLogCount: Int
+        get() = updateLogs.count { it.isRunning }
+
+    val filteredLogs: List<UpdateLogEntry>
+        get() = updateLogs.filter { entry ->
+            val kindOk = when (logFilterKind) {
+                UpdatesLogFilterKind.ALL -> true
+                UpdatesLogFilterKind.SCANS -> entry.kind == UpdateLogKind.SCAN
+                UpdatesLogFilterKind.OS -> entry.kind == UpdateLogKind.OS_APPLY
+                UpdatesLogFilterKind.CONTAINERS ->
+                    entry.kind == UpdateLogKind.STACK_UPDATE ||
+                        entry.kind == UpdateLogKind.CONTAINER_PULL ||
+                        entry.kind == UpdateLogKind.IMAGE_PRUNE
+                UpdatesLogFilterKind.BATCH -> entry.kind == UpdateLogKind.BATCH_RUN
+            }
+            val serverOk = logFilterServerId == null || entry.serverId == logFilterServerId
+            kindOk && serverOk
+        }
+
+    val selectedLog: UpdateLogEntry?
+        get() = selectedLogId?.let { id -> updateLogs.firstOrNull { it.id == id } }
 }
 
 /**
@@ -210,12 +305,9 @@ class UpdatesViewModel private constructor(
     )
 
     val uiState: StateFlow<UpdatesUiState> = combine(
-        serversState,
-        preferences,
-        controller.runtimeStates,
-        scannedReports,
-        _ephemeral,
-    ) { servers, prefs, runtimeStates, scanned, eph ->
+        combine(serversState, preferences, controller.runtimeStates) { s, p, r -> Triple(s, p, r) },
+        combine(scannedReports, repository.updateLogs, _ephemeral) { sr, logs, eph -> Triple(sr, logs, eph) },
+    ) { (servers, prefs, runtimeStates), (scanned, logs, eph) ->
         UpdatesUiState(
             servers = servers.sortedBy { it.sortOrder },
             serverHealth = runtimeStates.mapValues { it.value.health },
@@ -223,21 +315,45 @@ class UpdatesViewModel private constructor(
                 server.id to (scanned[server.id] ?: NodeUpdateReport.fromJson(server.updateReportJson) ?: NEVER_SCANNED)
             },
             preferences = prefs,
+            updateLogs = logs,
             isScanning = eph.scanning,
             busyServerIds = eph.busyServerIds,
+            runningBatchIds = eph.runningBatchIds,
             rebootRecommended = eph.rebootRecommended,
             showSheet = eph.showSheet,
             focusedServerId = eph.focusedServerId,
+            activeTab = eph.activeTab,
             statusBanner = eph.statusBanner,
             statusKind = eph.statusKind,
             statusRetryLabel = eph.statusRetryLabel,
             pendingConfirmation = eph.pendingConfirmation,
             isAuthenticating = eph.isAuthenticating,
+            logFilterKind = eph.logFilterKind,
+            logFilterServerId = eph.logFilterServerId,
+            selectedLogId = eph.selectedLogId,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UpdatesUiState())
 
     fun scanNow() {
-        scanServers(serversState.value)
+        val all = serversState.value
+        if (all.isEmpty()) {
+            scanServers(emptyList())
+            return
+        }
+        val prefs = preferences.value
+        val participating = all.filter { prefs.nodeUpdateConfig(it.id).enabled }
+        if (participating.isEmpty()) {
+            _ephemeral.update {
+                it.copy(
+                    scanning = it.busyServerIds.isNotEmpty(),
+                    statusBanner = "All nodes are excluded from updates — enable nodes in the Nodes tab",
+                    statusKind = OperationFeedbackKind.INFO,
+                    statusRetryLabel = null,
+                )
+            }
+            return
+        }
+        scanServers(participating)
     }
 
     fun retryScan(server: Server) {
@@ -333,7 +449,177 @@ class UpdatesViewModel private constructor(
             it.copy(
                 showSheet = show,
                 focusedServerId = if (show) focusServerId else null,
+                activeTab = if (show && focusServerId != null) UpdatesSheetTab.PENDING else it.activeTab,
+                selectedLogId = if (show) it.selectedLogId else null,
             )
+        }
+    }
+
+    fun setActiveTab(tab: UpdatesSheetTab) {
+        _ephemeral.update { it.copy(activeTab = tab) }
+    }
+
+    fun openLogsForServer(serverId: String?) {
+        _ephemeral.update {
+            it.copy(
+                showSheet = true,
+                activeTab = UpdatesSheetTab.LOGS,
+                logFilterServerId = serverId,
+                logFilterKind = UpdatesLogFilterKind.ALL,
+            )
+        }
+    }
+
+    fun setLogFilterKind(kind: UpdatesLogFilterKind) {
+        _ephemeral.update { it.copy(logFilterKind = kind) }
+    }
+
+    fun setLogFilterServerId(serverId: String?) {
+        _ephemeral.update { it.copy(logFilterServerId = serverId) }
+    }
+
+    fun selectLog(logId: String?) {
+        _ephemeral.update { it.copy(selectedLogId = logId) }
+    }
+
+    fun clearCompletedLogs() {
+        viewModelScope.launch {
+            runCatching { repository.clearCompletedUpdateLogs() }
+                .onFailure { Logger.w(it) { "Clearing update logs failed" } }
+        }
+    }
+
+    fun setNodeParticipating(serverId: String, participating: Boolean) {
+        viewModelScope.launch {
+            val current = preferences.value.nodeUpdateConfig(serverId)
+            repository.updateNodeUpdateConfig(serverId, current.copy(enabled = participating))
+        }
+    }
+
+    fun setAllNodesParticipating(participating: Boolean) {
+        viewModelScope.launch {
+            val servers = serversState.value
+            val prefs = preferences.value
+            servers.forEach { server ->
+                val current = prefs.nodeUpdateConfig(server.id)
+                if (current.enabled != participating) {
+                    repository.updateNodeUpdateConfig(server.id, current.copy(enabled = participating))
+                }
+            }
+        }
+    }
+
+    fun saveNodeUpdateConfig(
+        server: Server,
+        config: NodeUpdateConfig,
+        updatePolicy: UpdatePolicy,
+        autoOs: Boolean,
+        autoContainers: Boolean,
+    ) {
+        viewModelScope.launch {
+            repository.updateNodeUpdateConfig(server.id, config)
+            val effectiveAutoOs = autoOs && config.includeOsUpdates
+            val effectiveAutoContainers = autoContainers && config.includeContainerUpdates
+            if (server.updatePolicy != updatePolicy ||
+                server.updateOs != effectiveAutoOs ||
+                server.updateContainers != effectiveAutoContainers
+            ) {
+                repository.upsertServer(
+                    server.copy(
+                        updatePolicy = updatePolicy,
+                        updateOs = effectiveAutoOs,
+                        updateContainers = effectiveAutoContainers,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun saveBatchAction(action: UpdateBatchAction) {
+        viewModelScope.launch {
+            repository.upsertUpdateBatchAction(action)
+        }
+    }
+
+    fun deleteBatchAction(actionId: String) {
+        viewModelScope.launch {
+            repository.deleteUpdateBatchAction(actionId)
+        }
+    }
+
+    fun toggleBatchActionEnabled(action: UpdateBatchAction, enabled: Boolean) {
+        viewModelScope.launch {
+            repository.upsertUpdateBatchAction(action.copy(enabled = enabled))
+        }
+    }
+
+    fun requestRunBatchAction(action: UpdateBatchAction) {
+        if (action.id in _ephemeral.value.runningBatchIds) return
+        val targets = resolveBatchTargets(serversState.value, preferences.value.nodeUpdateConfigs, action)
+        if (targets.isEmpty()) {
+            _ephemeral.update {
+                it.copy(
+                    statusBanner = "${action.name}: no participating target nodes match this batch",
+                    statusKind = OperationFeedbackKind.INFO,
+                    statusRetryLabel = null,
+                )
+            }
+            return
+        }
+        val targetNames = targets.joinToString(", ") { it.name }
+        val steps = action.stepLabels().joinToString(" → ")
+        if (!action.hasMutatingSteps) {
+            executeBatchAction(action)
+            return
+        }
+        gate.submit(
+            PendingActionConfirmation(
+                server = targets.first(),
+                category = AuditCategory.SYSTEM,
+                actionTitle = "Run batch: ${action.name}",
+                command = "batch(${action.id}): $steps on [$targetNames]",
+                dialogTitle = "Run '${action.name}'?",
+                dialogDescription = "Runs [$steps] across ${targets.size} participating node(s) ($targetNames), " +
+                    "respecting each node's update settings and exclusions.",
+                execute = { executeBatchAction(action) },
+            ),
+            destructive = true,
+        )
+    }
+
+    private fun executeBatchAction(action: UpdateBatchAction) {
+        viewModelScope.launch {
+            _ephemeral.update { it.copy(runningBatchIds = it.runningBatchIds + action.id) }
+            try {
+                val summary = controller.launchDetached {
+                    controller.runUpdateBatchAction(action, vault, TriggerSource.UI)
+                }.await()
+                val kind = when {
+                    summary.blockedCount > 0 && summary.succeededCount == 0 -> OperationFeedbackKind.BLOCKED
+                    summary.hasFailures -> OperationFeedbackKind.RETRYABLE_FAILURE
+                    else -> OperationFeedbackKind.SUCCESS
+                }
+                _ephemeral.update {
+                    it.copy(
+                        statusBanner = summary.toHeadline(),
+                        statusKind = kind,
+                        statusRetryLabel = null,
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (t: Throwable) {
+                Logger.w(t) { "Batch run failed for ${action.name}" }
+                _ephemeral.update {
+                    it.copy(
+                        statusBanner = "Batch '${action.name}' failed: ${t.message}",
+                        statusKind = OperationFeedbackKind.RETRYABLE_FAILURE,
+                        statusRetryLabel = null,
+                    )
+                }
+            } finally {
+                _ephemeral.update { it.copy(runningBatchIds = it.runningBatchIds - action.id) }
+            }
         }
     }
 
@@ -352,8 +638,17 @@ class UpdatesViewModel private constructor(
     // Every refusal reaches the ledger as BLOCKED. ActionGate owns the decision, the
     // cancellable biometric job and the refusal bookkeeping; these are thin adapters.
 
-    private fun osApplyCommand(server: Server): String =
-        CommandResolver.resolve(server, OperationIntent.ApplyOsUpdates).command
+    private fun osApplyCommand(server: Server): String {
+        val config = preferences.value.nodeUpdateConfig(server.id)
+        if (config.excludedOsPackages.isEmpty()) {
+            return CommandResolver.resolve(server, OperationIntent.ApplyOsUpdates).command
+        }
+        val pending = uiState.value.reports[server.id]?.os?.packages.orEmpty()
+        return CommandResolver.resolve(
+            server,
+            OperationIntent.ApplyFilteredOsUpdates(config.excludedOsPackages, pending),
+        ).command
+    }
 
     private fun stackUpdateCommand(server: Server, stack: ComposeStack): String =
         CommandResolver.resolve(
@@ -461,10 +756,25 @@ class UpdatesViewModel private constructor(
         viewModelScope.launch {
             _ephemeral.update { it.copy(busyServerIds = it.busyServerIds + server.id) }
             try {
+                val config = preferences.value.nodeUpdateConfig(server.id)
+                val pending = uiState.value.reports[server.id]?.os?.packages.orEmpty()
                 // Detached: an upgrade interrupted at the half-way mark is worse than one that
                 // finishes unseen — the apply keeps running in the controller's scope even if
                 // the user leaves this screen.
-                val result = controller.launchDetached { controller.applyOsUpdates(server, vault) }.await()
+                val opResult = controller.launchDetached {
+                    controller.applyOsUpdatesOperation(
+                        server = server,
+                        vault = vault,
+                        triggerSource = TriggerSource.UI,
+                        excludedPackages = config.excludedOsPackages,
+                        pendingPackages = pending,
+                    )
+                }.await()
+                val result = com.raulshma.grack.core.ssh.OsApplyResult(
+                    opResult.receipt.exec,
+                    opResult.rebootRecommended,
+                    opResult.family,
+                )
                 val succeeded = result.exec.exitCode == 0
                 val banner = if (succeeded) {
                     buildString {

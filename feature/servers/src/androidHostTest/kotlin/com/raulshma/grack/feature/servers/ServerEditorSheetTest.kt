@@ -42,7 +42,7 @@ class ServerEditorSheetTest {
                     testStatus = null,
                     isTesting = false,
                     onTest = { _, _ -> },
-                    onSave = { _, _, _ -> },
+                    onSave = { _, _, _, _ -> },
                     onDismiss = {},
                 )
             }

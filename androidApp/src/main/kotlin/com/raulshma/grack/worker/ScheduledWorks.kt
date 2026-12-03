@@ -12,7 +12,10 @@ import androidx.work.workDataOf
 import com.raulshma.grack.core.model.DesiredSchedule
 import com.raulshma.grack.core.model.ScheduledWorkKind
 import com.raulshma.grack.core.model.ScheduleSpec
+import com.raulshma.grack.core.model.currentTimeEpochMs
+import com.raulshma.grack.core.model.nextAlignedRunDelayMs
 import com.raulshma.grack.core.model.scheduledAutoUpdateWorkName
+import com.raulshma.grack.core.model.scheduledBatchUpdateWorkName
 import com.raulshma.grack.core.model.scheduledSnippetWorkName
 import java.util.concurrent.TimeUnit
 
@@ -29,6 +32,7 @@ object ScheduledWorks {
     const val KEY_WORK_NAME = "sched_work_name"
     const val KIND_SNIPPET = "SNIPPET"
     const val KIND_AUTO_UPDATE = "AUTO_UPDATE"
+    const val KIND_UPDATE_BATCH = "UPDATE_BATCH"
 
     /** A "daily" schedule is a one-time request re-armed this long after each run. */
     const val DAILY_REARM_DELAY_MS: Long = 24L * 60L * 60L * 1000L
@@ -52,7 +56,7 @@ object ScheduledWorks {
      * running daily chain is never reset by a reconcile, so a process restart or flow
      * churn cannot make a daily schedule run more often than once a day.
      */
-    fun enqueue(workManager: WorkManager, desired: DesiredSchedule, initialDelayMs: Long = 0L) {
+    fun enqueue(workManager: WorkManager, desired: DesiredSchedule, initialDelayMs: Long? = null) {
         val data = inputData(desired.kind, desired.refId)
         when (val spec = desired.spec) {
             is ScheduleSpec.Interval -> workManager.enqueueUniquePeriodicWork(
@@ -69,11 +73,26 @@ object ScheduledWorks {
                 ExistingWorkPolicy.KEEP,
                 OneTimeWorkRequestBuilder<ScheduledRunWorker>()
                     .setConstraints(constraints())
-                    .setInitialDelay(initialDelayMs, TimeUnit.MILLISECONDS)
+                    .setInitialDelay(initialDelayMs ?: 0L, TimeUnit.MILLISECONDS)
                     .setInputData(data)
                     .addTag(desired.workName)
                     .build(),
             )
+            is ScheduleSpec.AlignedDaily,
+            is ScheduleSpec.Weekly,
+            -> {
+                val delayMs = initialDelayMs ?: nextAlignedRunDelayMs(spec, currentTimeEpochMs())
+                workManager.enqueueUniqueWork(
+                    desired.workName,
+                    ExistingWorkPolicy.REPLACE,
+                    OneTimeWorkRequestBuilder<ScheduledRunWorker>()
+                        .setConstraints(constraints())
+                        .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
+                        .setInputData(data)
+                        .addTag(desired.workName)
+                        .build(),
+                )
+            }
         }
     }
 
@@ -89,5 +108,6 @@ object ScheduledWorks {
     fun workNameFor(kind: ScheduledWorkKind, refId: String): String = when (kind) {
         ScheduledWorkKind.SNIPPET -> scheduledSnippetWorkName(refId)
         ScheduledWorkKind.AUTO_UPDATE -> scheduledAutoUpdateWorkName(refId)
+        ScheduledWorkKind.UPDATE_BATCH -> scheduledBatchUpdateWorkName(refId)
     }
 }

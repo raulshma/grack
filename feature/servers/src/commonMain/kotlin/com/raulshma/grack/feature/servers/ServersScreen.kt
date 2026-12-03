@@ -144,6 +144,7 @@ import com.raulshma.grack.core.designsystem.monoNumericStyle
 import com.raulshma.grack.core.model.AuthType
 import com.raulshma.grack.core.model.Formatters
 import com.raulshma.grack.core.model.HostKeyChallenge
+import com.raulshma.grack.core.model.NodeUpdateConfig
 import com.raulshma.grack.core.model.NodeUpdateReport
 import com.raulshma.grack.core.model.requiresRepair
 import com.raulshma.grack.core.ssh.isPending
@@ -157,6 +158,7 @@ import com.raulshma.grack.core.model.SudoAuth
 import com.raulshma.grack.core.model.TemperatureUnit
 import com.raulshma.grack.core.model.UpdatePolicy
 import com.raulshma.grack.core.model.UserPreferences
+import com.raulshma.grack.core.model.nodeUpdateConfig
 import com.raulshma.grack.core.model.requiresConfirmation
 import com.raulshma.grack.core.security.ObserveAppBackground
 import com.raulshma.grack.feature.containers.ContainersPane
@@ -382,10 +384,13 @@ fun ServersScreen(
             allServers = state.servers.map { it.server },
             sshKeys = state.sshKeys,
             sudoSecretServerIds = state.sudoSecretServerIds,
+            initialUpdateConfig = state.preferences.nodeUpdateConfig(draft.id),
             testStatus = state.serverStatusMessages[draft.id],
             isTesting = draft.id in state.testingServerIds,
             onTest = { srv, pw -> viewModel.testConnection(srv, pw, trustFirst = false) },
-            onSave = { srv, secrets, onResult -> viewModel.saveServer(srv, secrets, onResult) },
+            onSave = { srv, secrets, updateCfg, onResult ->
+                viewModel.saveServer(srv, secrets, onResult, nodeUpdateConfig = updateCfg)
+            },
             onDismiss = {
                 editorServerId = null
                 isNewWizard = false
@@ -3112,10 +3117,11 @@ internal fun AddEditServerSheet(
     allServers: List<Server>,
     sshKeys: List<SshKeyRecord>,
     sudoSecretServerIds: Set<String>,
+    initialUpdateConfig: NodeUpdateConfig = NodeUpdateConfig(),
     testStatus: String?,
     isTesting: Boolean,
     onTest: (Server, String?) -> Unit,
-    onSave: (Server, ServerSecretEdits, (Result<Unit>) -> Unit) -> Unit,
+    onSave: (Server, ServerSecretEdits, NodeUpdateConfig, (Result<Unit>) -> Unit) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var name by rememberSaveable(initial.id) { mutableStateOf(initial.name) }
@@ -3143,6 +3149,12 @@ internal fun AddEditServerSheet(
     var updateOsDraft by rememberSaveable(initial.id) { mutableStateOf(initial.updateOs) }
     var updateContainersDraft by rememberSaveable(initial.id) { mutableStateOf(initial.updateContainers) }
     var pendingAutoConsent by remember { mutableStateOf(false) }
+    var participatesInUpdates by rememberSaveable(initial.id) { mutableStateOf(initialUpdateConfig.enabled) }
+    var includeOsUpdatesDraft by rememberSaveable(initial.id) { mutableStateOf(initialUpdateConfig.includeOsUpdates) }
+    var includeContainerUpdatesDraft by rememberSaveable(initial.id) { mutableStateOf(initialUpdateConfig.includeContainerUpdates) }
+    var includeComposeStacksDraft by rememberSaveable(initial.id) { mutableStateOf(initialUpdateConfig.includeComposeStacks) }
+    var includeStandaloneDraft by rememberSaveable(initial.id) { mutableStateOf(initialUpdateConfig.includeStandaloneContainers) }
+    var pruneImagesDraft by rememberSaveable(initial.id) { mutableStateOf(initialUpdateConfig.pruneImagesAfterUpdate) }
     var macAddress by rememberSaveable(initial.id) { mutableStateOf(initial.macAddress) }
     var jumpHostId by rememberSaveable(initial.id) { mutableStateOf(initial.jumpHostServerId) }
     var pollInterval by rememberSaveable(initial.id) { mutableStateOf(initial.pollIntervalSec.toString()) }
@@ -3190,7 +3202,13 @@ internal fun AddEditServerSheet(
     val draft = currentDraft()
     val validation = validateServerEditorDraft(draft, sshKeys, hasStoredPassword, hasStoredSudoPassword)
     val validatedServer = buildValidatedServer(initial, draft, validation)
-    val dirty = isServerEditorDirty(initial, draft)
+    val updateConfigDirty = participatesInUpdates != initialUpdateConfig.enabled ||
+        includeOsUpdatesDraft != initialUpdateConfig.includeOsUpdates ||
+        includeContainerUpdatesDraft != initialUpdateConfig.includeContainerUpdates ||
+        includeComposeStacksDraft != initialUpdateConfig.includeComposeStacks ||
+        includeStandaloneDraft != initialUpdateConfig.includeStandaloneContainers ||
+        pruneImagesDraft != initialUpdateConfig.pruneImagesAfterUpdate
+    val dirty = isServerEditorDirty(initial, draft) || updateConfigDirty
     fun errorFor(field: ServerEditorField): String? =
         if (errorsRevealed) validation.errors[field] else null
 
@@ -3547,93 +3565,207 @@ internal fun AddEditServerSheet(
 
             ExpressiveCard(tonalContainerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Text(
-                    text = "Automatic Updates",
+                    text = "Updates & Participation",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Spacer(Modifier.height(10.dp))
-                ExpressiveSegmentedPillGroup(
-                    options = listOf(UpdatePolicy.MANUAL, UpdatePolicy.AUTO),
-                    selected = updatePolicyDraft,
-                    onSelected = { selected ->
-                        if (!saving) {
-                            when (selected) {
-                                UpdatePolicy.MANUAL -> {
-                                    updatePolicyDraft = UpdatePolicy.MANUAL
-                                    pendingAutoConsent = false
-                                }
-                                UpdatePolicy.AUTO -> pendingAutoConsent = true
-                            }
-                        }
-                    },
-                    label = {
-                        when (it) {
-                            UpdatePolicy.MANUAL -> "Manual"
-                            UpdatePolicy.AUTO -> "AUTO"
-                        }
-                    },
-                )
-                if (pendingAutoConsent || updatePolicyDraft == UpdatePolicy.AUTO) {
-                    Spacer(Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "OS updates (apt/dnf/pacman/apk upgrade)",
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Switch(
-                            checked = updateOsDraft,
-                            onCheckedChange = { updateOsDraft = it },
-                            enabled = !saving && (updatePolicyDraft == UpdatePolicy.AUTO || pendingAutoConsent),
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "Container updates (stack update / pull)",
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Switch(
-                            checked = updateContainersDraft,
-                            onCheckedChange = { updateContainersDraft = it },
-                            enabled = !saving && (updatePolicyDraft == UpdatePolicy.AUTO || pendingAutoConsent),
-                        )
-                    }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Participate in updates (scans, batches & schedules)",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(
+                        checked = participatesInUpdates,
+                        onCheckedChange = { participatesInUpdates = it },
+                        enabled = !saving,
+                    )
                 }
-                if (pendingAutoConsent) {
+                if (participatesInUpdates) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Scan & include OS updates",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Switch(
+                            checked = includeOsUpdatesDraft,
+                            onCheckedChange = { includeOsUpdatesDraft = it },
+                            enabled = !saving,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Scan & include container updates",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Switch(
+                            checked = includeContainerUpdatesDraft,
+                            onCheckedChange = { includeContainerUpdatesDraft = it },
+                            enabled = !saving,
+                        )
+                    }
+                    if (includeContainerUpdatesDraft) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Include Compose stacks",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Switch(
+                                checked = includeComposeStacksDraft,
+                                onCheckedChange = { includeComposeStacksDraft = it },
+                                enabled = !saving,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Include standalone containers",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Switch(
+                                checked = includeStandaloneDraft,
+                                onCheckedChange = { includeStandaloneDraft = it },
+                                enabled = !saving,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Prune dangling images after container updates",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Switch(
+                                checked = pruneImagesDraft,
+                                onCheckedChange = { pruneImagesDraft = it },
+                                enabled = !saving,
+                            )
+                        }
+                    }
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = "AUTO applies updates unattended on a daily schedule — no prompt " +
-                            "at run time, whatever the global confirmation level is. Holding " +
-                            "below is the consent.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        text = "Automatic Updates Policy",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
                     )
-                    Spacer(Modifier.height(8.dp))
-                    HoldToConfirmPill(
-                        label = "Enable AUTO updates",
-                        onConfirmed = {
+                    Spacer(Modifier.height(6.dp))
+                    ExpressiveSegmentedPillGroup(
+                        options = listOf(UpdatePolicy.MANUAL, UpdatePolicy.AUTO),
+                        selected = updatePolicyDraft,
+                        onSelected = { selected ->
                             if (!saving) {
-                                updatePolicyDraft = UpdatePolicy.AUTO
-                                pendingAutoConsent = false
+                                when (selected) {
+                                    UpdatePolicy.MANUAL -> {
+                                        updatePolicyDraft = UpdatePolicy.MANUAL
+                                        pendingAutoConsent = false
+                                    }
+                                    UpdatePolicy.AUTO -> pendingAutoConsent = true
+                                }
                             }
                         },
-                        modifier = Modifier.fillMaxWidth(),
+                        label = {
+                            when (it) {
+                                UpdatePolicy.MANUAL -> "Manual"
+                                UpdatePolicy.AUTO -> "AUTO"
+                            }
+                        },
                     )
-                } else if (updatePolicyDraft == UpdatePolicy.AUTO) {
-                    Spacer(Modifier.height(8.dp))
+                    if (pendingAutoConsent || updatePolicyDraft == UpdatePolicy.AUTO) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Auto-apply OS updates (apt/dnf/pacman/apk upgrade)",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Switch(
+                                checked = updateOsDraft && includeOsUpdatesDraft,
+                                onCheckedChange = { updateOsDraft = it },
+                                enabled = !saving && includeOsUpdatesDraft && (updatePolicyDraft == UpdatePolicy.AUTO || pendingAutoConsent),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Auto-apply container updates (stack update / pull)",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Switch(
+                                checked = updateContainersDraft && includeContainerUpdatesDraft,
+                                onCheckedChange = { updateContainersDraft = it },
+                                enabled = !saving && includeContainerUpdatesDraft && (updatePolicyDraft == UpdatePolicy.AUTO || pendingAutoConsent),
+                            )
+                        }
+                    }
+                    if (pendingAutoConsent) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "AUTO applies updates unattended on a daily schedule — no prompt " +
+                                "at run time, whatever the global confirmation level is. Holding " +
+                                "below is the consent.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        HoldToConfirmPill(
+                            label = "Enable AUTO updates",
+                            onConfirmed = {
+                                if (!saving) {
+                                    updatePolicyDraft = UpdatePolicy.AUTO
+                                    pendingAutoConsent = false
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else if (updatePolicyDraft == UpdatePolicy.AUTO) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = "AUTO is armed: the scheduler scans this node daily and applies " +
+                                "the enabled categories (audited as SCHEDULED, a summary notification " +
+                                "is posted). Never reboots.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else {
+                    Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "AUTO is armed: the scheduler scans this node daily and applies " +
-                            "the enabled categories (audited as SCHEDULED, a summary notification " +
-                            "is posted). Never reboots.",
+                        text = "This node will not take part in cluster scans, batch actions, or scheduled updates.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -3819,7 +3951,15 @@ internal fun AddEditServerSheet(
                             sudoPassword = sudoPassword.takeIf { it.isNotEmpty() },
                             clearSudoPassword = clearSudoPassword,
                         )
-                        onSave(server, edits) { result ->
+                        val updatedNodeConfig = initialUpdateConfig.copy(
+                            enabled = participatesInUpdates,
+                            includeOsUpdates = includeOsUpdatesDraft,
+                            includeContainerUpdates = includeContainerUpdatesDraft,
+                            includeComposeStacks = includeComposeStacksDraft,
+                            includeStandaloneContainers = includeStandaloneDraft,
+                            pruneImagesAfterUpdate = pruneImagesDraft,
+                        )
+                        onSave(server, edits, updatedNodeConfig) { result ->
                             saving = false
                             result.fold(
                                 onSuccess = {

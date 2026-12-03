@@ -13,6 +13,8 @@ import com.raulshma.grack.core.model.deriveCredentialReadiness
 import com.raulshma.grack.core.model.requiresRepair
 import com.raulshma.grack.core.model.MAX_PINNED_NODES
 import com.raulshma.grack.core.model.MAX_SAVED_INVENTORY_VIEWS
+import com.raulshma.grack.core.model.MAX_SCHEDULE_INTERVAL_MIN
+import com.raulshma.grack.core.model.MIN_SCHEDULE_INTERVAL_MIN
 import com.raulshma.grack.core.model.TERMINAL_FONT_MAX_SP
 import com.raulshma.grack.core.model.TERMINAL_FONT_MIN_SP
 import com.raulshma.grack.core.model.CustomProbeDefinition
@@ -24,6 +26,7 @@ import com.raulshma.grack.core.model.GlassrackBackupPayload
 import com.raulshma.grack.core.model.JobPhase
 import com.raulshma.grack.core.model.MetricKind
 import com.raulshma.grack.core.model.MetricSnapshot
+import com.raulshma.grack.core.model.NodeUpdateConfig
 import com.raulshma.grack.core.model.OsCapabilities
 import com.raulshma.grack.core.model.PortForwardTunnel
 import com.raulshma.grack.core.model.Server
@@ -33,6 +36,11 @@ import com.raulshma.grack.core.model.SshKeyRecord
 import com.raulshma.grack.core.model.SudoAuth
 import com.raulshma.grack.core.model.TileType
 import com.raulshma.grack.core.model.TriggerSource
+import com.raulshma.grack.core.model.UpdateBatchAction
+import com.raulshma.grack.core.model.UpdateBatchScheduleCadence
+import com.raulshma.grack.core.model.UpdateLogEntry
+import com.raulshma.grack.core.model.UpdateLogKind
+import com.raulshma.grack.core.model.UpdateLogStatus
 import com.raulshma.grack.core.model.UpdatePolicy
 import com.raulshma.grack.core.model.UserPreferences
 import com.raulshma.grack.core.model.currentTimeEpochMs
@@ -42,14 +50,17 @@ import com.raulshma.grack.core.security.CommandSanitizer
 import com.raulshma.grack.core.security.SecureVault
 import androidx.room3.withWriteTransaction
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlin.random.Random
@@ -209,6 +220,22 @@ class GlassrackRepository(
 
     private val _activeJobs = MutableStateFlow<List<ActiveJob>>(emptyList())
     val activeJobs: StateFlow<List<ActiveJob>> = _activeJobs.asStateFlow()
+
+    /** In-flight update/scan logs streamed chunk-by-chunk before final Room persistence. */
+    private val _liveUpdateLogs = MutableStateFlow<Map<String, UpdateLogEntry>>(emptyMap())
+
+    /** Live + persisted complete logs for update scans, applies, and batch runs (newest first). */
+    val updateLogs: Flow<List<UpdateLogEntry>> = combine(
+        _liveUpdateLogs,
+        db.updateLogDao().observeRecent(MAX_PERSISTED_UPDATE_LOGS),
+    ) { live, persisted ->
+        val merged = LinkedHashMap<String, UpdateLogEntry>()
+        live.values.forEach { merged[it.id] = it }
+        persisted.forEach { entity ->
+            if (entity.id !in merged) merged[entity.id] = entity.toDomain()
+        }
+        merged.values.sortedByDescending { it.startedEpochMs }
+    }
 
     val preferences: Flow<UserPreferences> = preferencesStore.preferences
     val preferencesReadIssue: StateFlow<PreferencesReadIssue?> = preferencesStore.readIssue
@@ -950,7 +977,20 @@ class GlassrackRepository(
             prefs.savedInventoryViews.any { it.id.isBlank() || it.name.isBlank() || it.name.length > 80 } ||
             prefs.savedInventoryViews.distinctBy { it.id }.size != prefs.savedInventoryViews.size ||
             prefs.pinnedServerIds.size > MAX_PINNED_NODES ||
-            prefs.pinnedServerIds.any { it.isBlank() }
+            prefs.pinnedServerIds.any { it.isBlank() } ||
+            prefs.nodeUpdateConfigs.keys.any { it.isBlank() } ||
+            prefs.updateBatchActions.any { batch ->
+                val sched = batch.schedule
+                batch.id.isBlank() || batch.name.isBlank() || batch.name.length > 80 ||
+                    batch.maxConcurrency !in 1..8 ||
+                    (sched != null && (
+                        sched.intervalMinutes !in MIN_SCHEDULE_INTERVAL_MIN..MAX_SCHEDULE_INTERVAL_MIN ||
+                            sched.hourOfDay !in 0..23 ||
+                            sched.minuteOfHour !in 0..59 ||
+                            sched.weekdayIso !in 1..7
+                        ))
+            } ||
+            prefs.updateBatchActions.distinctBy { it.id }.size != prefs.updateBatchActions.size
         ) {
             throw BackupValidationException("Backup preferences contain out-of-range values.")
         }
@@ -1057,6 +1097,134 @@ class GlassrackRepository(
         _activeJobs.update { list ->
             list.filter { it.phase == JobPhase.QUEUED || it.phase == JobPhase.CONNECTING || it.phase == JobPhase.RUNNING }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Per-node update config, batch actions, and live/complete update logs
+    // ------------------------------------------------------------------
+
+    suspend fun updateNodeUpdateConfig(serverId: String, config: NodeUpdateConfig) {
+        preferencesStore.update { current ->
+            current.copy(nodeUpdateConfigs = current.nodeUpdateConfigs + (serverId to config))
+        }
+    }
+
+    suspend fun upsertUpdateBatchAction(action: UpdateBatchAction) {
+        val normalized = action.copy(
+            id = action.id.ifBlank { generateId("ubatch") },
+            name = action.name.trim().ifBlank { "Update Batch" }.take(80),
+            maxConcurrency = action.maxConcurrency.coerceIn(1, 8),
+        )
+        preferencesStore.update { current ->
+            val updated = current.updateBatchActions
+                .filterNot { it.id == normalized.id } + normalized
+            current.copy(updateBatchActions = updated)
+        }
+    }
+
+    suspend fun deleteUpdateBatchAction(actionId: String) {
+        preferencesStore.update { current ->
+            current.copy(updateBatchActions = current.updateBatchActions.filterNot { it.id == actionId })
+        }
+    }
+
+    suspend fun recordBatchRunResult(
+        actionId: String,
+        runEpochMs: Long,
+        status: String,
+        summary: String,
+    ) {
+        preferencesStore.update { current ->
+            val updated = current.updateBatchActions.map { batch ->
+                if (batch.id == actionId) {
+                    batch.copy(
+                        lastRunEpochMs = runEpochMs,
+                        lastRunStatus = status,
+                        lastRunSummary = summary,
+                    )
+                } else {
+                    batch
+                }
+            }
+            current.copy(updateBatchActions = updated)
+        }
+    }
+
+    fun startUpdateLog(
+        kind: UpdateLogKind,
+        triggerSource: TriggerSource,
+        serverId: String?,
+        serverName: String,
+        title: String,
+        batchId: String? = null,
+        startedEpochMs: Long = currentTimeEpochMs(),
+        initialText: String = "",
+    ): String {
+        val logId = generateId("ulog")
+        val entry = UpdateLogEntry(
+            id = logId,
+            kind = kind,
+            status = UpdateLogStatus.RUNNING,
+            triggerSource = triggerSource,
+            serverId = serverId,
+            serverName = serverName,
+            title = title,
+            batchId = batchId,
+            startedEpochMs = startedEpochMs,
+            logText = CommandSanitizer.sanitize(initialText).takeLast(MAX_UPDATE_LOG_CHARS),
+        )
+        _liveUpdateLogs.update { it + (logId to entry) }
+        return logId
+    }
+
+    fun appendUpdateLog(logId: String, chunk: String, elapsedMs: Long? = null) {
+        if (chunk.isEmpty()) return
+        val sanitized = CommandSanitizer.sanitize(chunk)
+        _liveUpdateLogs.update { current ->
+            val existing = current[logId] ?: return@update current
+            val combined = existing.logText + sanitized
+            val trimmed = if (combined.length > MAX_UPDATE_LOG_CHARS) {
+                "... (truncated earlier output)\n" + combined.takeLast(MAX_UPDATE_LOG_CHARS)
+            } else {
+                combined
+            }
+            current + (logId to existing.copy(
+                logText = trimmed,
+                durationMs = elapsedMs ?: existing.durationMs,
+            ))
+        }
+    }
+
+    suspend fun finishUpdateLog(
+        logId: String,
+        status: UpdateLogStatus,
+        summary: String,
+        exitCode: Int?,
+        durationMs: Long,
+        finishedEpochMs: Long = currentTimeEpochMs(),
+    ) {
+        val live = _liveUpdateLogs.value[logId] ?: return
+        val completed = live.copy(
+            status = status,
+            summary = CommandSanitizer.sanitize(summary).take(500),
+            exitCode = exitCode,
+            durationMs = durationMs,
+            finishedEpochMs = finishedEpochMs,
+        )
+        withContext(NonCancellable) {
+            runCatching {
+                db.updateLogDao().upsert(completed.toEntity())
+                db.updateLogDao().trimToLatest(MAX_PERSISTED_UPDATE_LOGS)
+            }
+            _liveUpdateLogs.update { it - logId }
+        }
+    }
+
+    suspend fun getUpdateLogById(logId: String): UpdateLogEntry? =
+        _liveUpdateLogs.value[logId] ?: db.updateLogDao().getById(logId)?.toDomain()
+
+    suspend fun clearCompletedUpdateLogs() {
+        db.updateLogDao().deleteAll()
     }
 
     private fun generateId(prefix: String): String {
@@ -1256,4 +1424,43 @@ class GlassrackRepository(
         threshold = threshold,
         enabled = enabled,
     )
+
+    private fun UpdateLogEntity.toDomain(): UpdateLogEntry = UpdateLogEntry(
+        id = id,
+        kind = runCatching { UpdateLogKind.valueOf(kind) }.getOrDefault(UpdateLogKind.SCAN),
+        status = runCatching { UpdateLogStatus.valueOf(status) }.getOrDefault(UpdateLogStatus.FAILED),
+        triggerSource = runCatching { TriggerSource.valueOf(triggerSource) }.getOrDefault(TriggerSource.UI),
+        serverId = serverId,
+        serverName = serverName,
+        title = title,
+        summary = summary,
+        batchId = batchId,
+        startedEpochMs = startedEpochMs,
+        finishedEpochMs = finishedEpochMs,
+        durationMs = durationMs,
+        exitCode = exitCode,
+        logText = logText,
+    )
+
+    private fun UpdateLogEntry.toEntity(): UpdateLogEntity = UpdateLogEntity(
+        id = id,
+        kind = kind.name,
+        status = status.name,
+        triggerSource = triggerSource.name,
+        serverId = serverId,
+        serverName = serverName,
+        title = title,
+        summary = summary,
+        batchId = batchId,
+        startedEpochMs = startedEpochMs,
+        finishedEpochMs = finishedEpochMs,
+        durationMs = durationMs,
+        exitCode = exitCode,
+        logText = logText,
+    )
+
+    companion object {
+        const val MAX_UPDATE_LOG_CHARS: Int = 500_000
+        const val MAX_PERSISTED_UPDATE_LOGS: Int = 100
+    }
 }

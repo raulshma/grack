@@ -627,7 +627,7 @@ fun OverviewScreen(
         )
     }
 
-    // Phase 3B Updates card: list sheet plus the gated apply dialogs.
+    // Updates card: enhanced sheet (pending, per-node config, batch actions/schedules, live/complete logs).
     if (updatesState.showSheet) {
         UpdatesSheet(
             state = updatesState,
@@ -651,6 +651,19 @@ fun OverviewScreen(
                 )
             },
             onPullContainer = updatesViewModel::requestPull,
+            onSelectTab = updatesViewModel::setActiveTab,
+            onToggleNodeParticipating = updatesViewModel::setNodeParticipating,
+            onSetAllNodesParticipating = updatesViewModel::setAllNodesParticipating,
+            onSaveNodeConfig = updatesViewModel::saveNodeUpdateConfig,
+            onSaveBatchAction = updatesViewModel::saveBatchAction,
+            onDeleteBatchAction = updatesViewModel::deleteBatchAction,
+            onToggleBatchEnabled = updatesViewModel::toggleBatchActionEnabled,
+            onRunBatchAction = updatesViewModel::requestRunBatchAction,
+            onOpenLogsForServer = updatesViewModel::openLogsForServer,
+            onSelectLogFilterKind = updatesViewModel::setLogFilterKind,
+            onSelectLogFilterServer = updatesViewModel::setLogFilterServerId,
+            onSelectLog = updatesViewModel::selectLog,
+            onClearCompletedLogs = updatesViewModel::clearCompletedLogs,
         )
     }
 

@@ -3,10 +3,12 @@ package com.raulshma.grack.core.ssh
 import co.touchlab.kermit.Logger
 import com.raulshma.grack.core.database.GlassrackRepository
 import com.raulshma.grack.core.model.AuditCategory
+import com.raulshma.grack.core.model.BatchUpdateRunSummary
 import com.raulshma.grack.core.model.ContainerInfo
 import com.raulshma.grack.core.model.ContainerRuntime
 import com.raulshma.grack.core.model.ContainerUpdateStatus
 import com.raulshma.grack.core.model.MAX_CONSECUTIVE_SCHEDULE_FAILURES
+import com.raulshma.grack.core.model.NodeUpdateConfig
 import com.raulshma.grack.core.model.SCHEDULE_STATUS_BLOCKED_CONFIRMATION
 import com.raulshma.grack.core.model.SCHEDULE_STATUS_SKIPPED_OFFLINE
 import com.raulshma.grack.core.model.SCHEDULE_STATUS_SUCCEEDED
@@ -14,9 +16,13 @@ import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.model.ServerHealth
 import com.raulshma.grack.core.model.Snippet
 import com.raulshma.grack.core.model.TriggerSource
+import com.raulshma.grack.core.model.UpdateBatchAction
+import com.raulshma.grack.core.model.UpdateLogKind
+import com.raulshma.grack.core.model.UpdateLogStatus
 import com.raulshma.grack.core.model.UpdatePolicy
 import com.raulshma.grack.core.model.UserPreferences
 import com.raulshma.grack.core.model.currentTimeEpochMs
+import com.raulshma.grack.core.model.nodeUpdateConfig
 import com.raulshma.grack.core.model.parseScheduleSpec
 import com.raulshma.grack.core.model.scheduleFailureStatus
 import com.raulshma.grack.core.model.scheduleFailureStreak
@@ -193,10 +199,13 @@ class ScheduledRunCoordinator(
             ?: return AutoUpdateOutcome.NotApplicable
         if (server.updatePolicy != UpdatePolicy.AUTO) return AutoUpdateOutcome.NotApplicable
 
+        val prefs = runCatching { repository.preferences.first() }.getOrDefault(UserPreferences())
+        val nodeConfig = prefs.nodeUpdateConfig(serverId)
+        if (!nodeConfig.enabled) return AutoUpdateOutcome.NotApplicable
+
         if (controller.runtimeStates.value[serverId]?.health == ServerHealth.OFFLINE) {
             return AutoUpdateOutcome.SkippedOffline
         }
-        val prefs = runCatching { repository.preferences.first() }.getOrDefault(UserPreferences())
         if (prefs.safeReadOnlyMode) {
             controller.recordBlockedAction(
                 server = server,
@@ -211,7 +220,7 @@ class ScheduledRunCoordinator(
 
         val summary = withTimeoutOrNull(AUTO_RUN_BUDGET_MS) {
             try {
-                executeAutoUpdateCycle(server)
+                executeAutoUpdateCycle(server, nodeConfig)
             } catch (failure: Throwable) {
                 // Cancellation (outer worker cancel or this cycle's budget expiry) must
                 // propagate so withTimeoutOrNull can translate its own timeout into null;
@@ -236,7 +245,10 @@ class ScheduledRunCoordinator(
         }
     }
 
-    private suspend fun executeAutoUpdateCycle(server: Server): AutoUpdateRunSummary {
+    private suspend fun executeAutoUpdateCycle(
+        server: Server,
+        nodeConfig: NodeUpdateConfig,
+    ): AutoUpdateRunSummary {
         val report = controller.scanNodeUpdates(server, vault, TriggerSource.SCHEDULED)
 
         var osApplyAttempted = false
@@ -249,21 +261,39 @@ class ScheduledRunCoordinator(
         val containersPulled = mutableListOf<String>()
         val containersFailed = mutableListOf<String>()
 
-        if (server.updateOs && report.osUpdateCount > 0) {
-            val os = controller.applyOsUpdates(server, vault, TriggerSource.SCHEDULED)
+        val pendingOs = report.os?.packages.orEmpty()
+        val eligibleOs = nodeConfig.eligibleOsPackages(pendingOs)
+        if (server.updateOs && nodeConfig.includeOsUpdates && eligibleOs.isNotEmpty()) {
+            val os = controller.applyOsUpdatesOperation(
+                server = server,
+                vault = vault,
+                triggerSource = TriggerSource.SCHEDULED,
+                excludedPackages = nodeConfig.excludedOsPackages,
+                pendingPackages = pendingOs,
+            )
             osApplyAttempted = true
-            osApplyExitCode = os.exec.exitCode
-            if (os.exec.exitCode != 0) {
+            osApplyExitCode = os.receipt.exec.exitCode
+            if (os.receipt.exec.exitCode != 0) {
                 runFailed = true
-                failureMessage = "OS updates exited ${os.exec.exitCode}"
+                failureMessage = "OS updates exited ${os.receipt.exec.exitCode}"
             }
             rebootRecommended = os.rebootRecommended
         }
 
-        if (server.updateContainers && report.containerUpdateCount > 0) {
-            val updatable = report.containers.filter { it.status == ContainerUpdateStatus.UPDATE_AVAILABLE }
-            val stackEntries = updatable.filter { it.composeProject != null }.distinctBy { it.composeProject }
-            val standalone = updatable.filter { it.composeProject == null }
+        var anyContainerApplied = false
+        if (server.updateContainers && nodeConfig.includeContainerUpdates && report.containerUpdateCount > 0) {
+            val updatable = nodeConfig.eligibleContainers(report.containers)
+                .filter { it.status == ContainerUpdateStatus.UPDATE_AVAILABLE }
+            val stackEntries = if (nodeConfig.includeComposeStacks) {
+                updatable.filter { !it.composeProject.isNullOrBlank() }.distinctBy { it.composeProject }
+            } else {
+                emptyList()
+            }
+            val standalone = if (nodeConfig.includeStandaloneContainers) {
+                updatable.filter { it.composeProject.isNullOrBlank() }
+            } else {
+                emptyList()
+            }
             // applyOsUpdates / applyStackUpdate / applyContainerPull each take the per-server
             // apply mutex internally, so applies here never interleave with a manual apply —
             // and must NOT be wrapped in another withUpdateApplyLock (that mutex is not
@@ -278,6 +308,7 @@ class ScheduledRunCoordinator(
                     triggerSource = TriggerSource.SCHEDULED,
                 )
                 if (result.exitCode == 0) {
+                    anyContainerApplied = true
                     stacksUpdated += project
                 } else {
                     stacksFailed += "$project (exit ${result.exitCode})"
@@ -298,11 +329,19 @@ class ScheduledRunCoordinator(
                     triggerSource = TriggerSource.SCHEDULED,
                 )
                 if (result.exitCode == 0) {
+                    anyContainerApplied = true
                     containersPulled += entry.containerName
                 } else {
                     containersFailed += "${entry.containerName} (exit ${result.exitCode})"
                     runFailed = true
                     failureMessage = failureMessage ?: "Container ${entry.containerName} pull exited ${result.exitCode}"
+                }
+            }
+            if (nodeConfig.pruneImagesAfterUpdate && anyContainerApplied && stacksFailed.isEmpty() && containersFailed.isEmpty()) {
+                val prune = controller.performDanglingImagePruneOperation(server, TriggerSource.SCHEDULED)
+                if (prune.exitCode != 0) {
+                    runFailed = true
+                    failureMessage = failureMessage ?: "Image prune exited ${prune.exitCode}"
                 }
             }
         }
@@ -314,8 +353,9 @@ class ScheduledRunCoordinator(
         return AutoUpdateRunSummary(
             serverId = server.id,
             serverName = server.name,
-            osUpdateCount = report.osUpdateCount,
-            containerUpdateCount = report.containerUpdateCount,
+            osUpdateCount = eligibleOs.size,
+            containerUpdateCount = nodeConfig.eligibleContainers(report.containers)
+                .count { it.status == ContainerUpdateStatus.UPDATE_AVAILABLE },
             osApplyAttempted = osApplyAttempted,
             osApplyExitCode = osApplyExitCode,
             stacksUpdated = stacksUpdated,
@@ -326,6 +366,63 @@ class ScheduledRunCoordinator(
             runFailed = runFailed,
             failureMessage = failureMessage,
         )
+    }
+
+    // ------------------------------------------------------------------
+    // UPDATE_BATCH
+    // ------------------------------------------------------------------
+
+    /**
+     * Runs one configured scheduled [UpdateBatchAction] under [AUTO_RUN_BUDGET_MS],
+     * audited with [TriggerSource.SCHEDULED] and persisted into `update_logs`.
+     */
+    suspend fun runScheduledBatchUpdate(batchId: String): BatchUpdateOutcome {
+        val prefs = runCatching { repository.preferences.first() }.getOrDefault(UserPreferences())
+        val action = prefs.updateBatchActions.firstOrNull { it.id == batchId }
+            ?: return BatchUpdateOutcome.NotApplicable
+        if (!action.enabled || action.schedule == null) {
+            return BatchUpdateOutcome.NotApplicable
+        }
+        val summary = withTimeoutOrNull(AUTO_RUN_BUDGET_MS) {
+            try {
+                controller.runUpdateBatchAction(action, vault, TriggerSource.SCHEDULED)
+            } catch (failure: Throwable) {
+                if (failure is CancellationException) throw failure
+                Logger.w(failure) { "Scheduled batch update failed for '${action.name}'" }
+                null
+            }
+        }
+        if (summary == null) {
+            val timeoutLogId = repository.startUpdateLog(
+                kind = UpdateLogKind.BATCH_RUN,
+                triggerSource = TriggerSource.SCHEDULED,
+                serverId = null,
+                serverName = "Batch",
+                title = "Batch: ${action.name}",
+                batchId = action.id,
+                initialText = "=== Scheduled Batch: ${action.name} ===\nExceeded ${AUTO_RUN_BUDGET_MS / 60_000} minute worker budget or failed.\n",
+            )
+            val msg = "${action.name}: exceeded ${AUTO_RUN_BUDGET_MS / 60_000} minute budget or failed"
+            repository.finishUpdateLog(timeoutLogId, UpdateLogStatus.TIMEOUT, msg, -1, AUTO_RUN_BUDGET_MS)
+            repository.recordBatchRunResult(action.id, nowEpochMs(), UpdateLogStatus.TIMEOUT.name, msg)
+            return BatchUpdateOutcome.Ran(
+                BatchUpdateRunSummary(
+                    batchId = action.id,
+                    batchName = action.name,
+                    logId = timeoutLogId,
+                    targetCount = 0,
+                    succeededCount = 0,
+                    failedCount = 1,
+                    skippedCount = 0,
+                    blockedCount = 0,
+                    failureMessage = msg,
+                ),
+            )
+        }
+        if (summary.blockedCount > 0 && summary.succeededCount == 0 && summary.failedCount == 0) {
+            return BatchUpdateOutcome.BlockedSafeReadOnly(summary)
+        }
+        return BatchUpdateOutcome.Ran(summary)
     }
 
     companion object {
@@ -374,6 +471,13 @@ sealed interface AutoUpdateOutcome {
 
     /** The cycle ran; [summary] drives the notification. */
     data class Ran(val summary: AutoUpdateRunSummary) : AutoUpdateOutcome
+}
+
+/** Outcome of one scheduled update batch run. */
+sealed interface BatchUpdateOutcome {
+    data object NotApplicable : BatchUpdateOutcome
+    data class BlockedSafeReadOnly(val summary: BatchUpdateRunSummary) : BatchUpdateOutcome
+    data class Ran(val summary: BatchUpdateRunSummary) : BatchUpdateOutcome
 }
 
 /**

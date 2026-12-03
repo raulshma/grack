@@ -1,5 +1,13 @@
 package com.raulshma.grack.core.model
 
+import kotlinx.datetime.DateTimeUnit
+import kotlinx.datetime.LocalDateTime
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.plus
+import kotlinx.datetime.toInstant
+import kotlinx.datetime.toLocalDateTime
+import kotlin.time.Instant
+
 /**
  * Phase 4 scheduling model — the single place where the `snippets.scheduleSpec` string
  * format is defined, parsed and serialized, where the consecutive-failure streak is encoded
@@ -20,13 +28,19 @@ const val MIN_SCHEDULE_INTERVAL_MIN: Int = 15
 /** Maximum accepted periodic interval in minutes (12 h). */
 const val MAX_SCHEDULE_INTERVAL_MIN: Int = 12 * 60
 
-/** A parsed [Snippet.scheduleSpec]. */
+/** A parsed [Snippet.scheduleSpec] or batch update schedule. */
 sealed interface ScheduleSpec {
     /** Periodic run every [minutes] minutes, [MIN_SCHEDULE_INTERVAL_MIN]..[MAX_SCHEDULE_INTERVAL_MIN]. */
     data class Interval(val minutes: Int) : ScheduleSpec
 
-    /** One-time run re-armed after each completion. */
+    /** One-time run re-armed after each completion (24 h). */
     data object Daily : ScheduleSpec
+
+    /** One-time daily run aligned near [hourOfDay]:[minuteOfHour] local time. */
+    data class AlignedDaily(val hourOfDay: Int, val minuteOfHour: Int) : ScheduleSpec
+
+    /** One-time weekly run aligned near [weekdayIso] (1=Mon..7=Sun) at [hourOfDay]:[minuteOfHour] local time. */
+    data class Weekly(val weekdayIso: Int, val hourOfDay: Int, val minuteOfHour: Int) : ScheduleSpec
 }
 
 /** Parses a stored `scheduleSpec` string; null means "no (valid) schedule". */
@@ -48,10 +62,66 @@ fun parseScheduleSpec(raw: String?): ScheduleSpec? {
     return ScheduleSpec.Interval(minutes)
 }
 
-/** Serializes a spec back to its canonical string form (round-trips through [parseScheduleSpec]). */
+/** Serializes a spec back to its canonical string form (round-trips through [parseScheduleSpec] for snippet specs). */
 fun serializeScheduleSpec(spec: ScheduleSpec): String = when (spec) {
     is ScheduleSpec.Interval -> "every:${spec.minutes}m"
     ScheduleSpec.Daily -> "daily"
+    is ScheduleSpec.AlignedDaily -> "daily:${spec.hourOfDay.coerceIn(0, 23).toString().padStart(2, '0')}:${spec.minuteOfHour.coerceIn(0, 59).toString().padStart(2, '0')}"
+    is ScheduleSpec.Weekly -> "weekly:${spec.weekdayIso.coerceIn(1, 7)}:${spec.hourOfDay.coerceIn(0, 23).toString().padStart(2, '0')}:${spec.minuteOfHour.coerceIn(0, 59).toString().padStart(2, '0')}"
+}
+
+/** Converts an [UpdateBatchSchedule] into a [ScheduleSpec] for the WorkManager reconciler. */
+fun UpdateBatchSchedule.toScheduleSpec(): ScheduleSpec = when (cadence) {
+    UpdateBatchScheduleCadence.INTERVAL ->
+        ScheduleSpec.Interval(intervalMinutes.coerceIn(MIN_SCHEDULE_INTERVAL_MIN, MAX_SCHEDULE_INTERVAL_MIN))
+    UpdateBatchScheduleCadence.DAILY ->
+        ScheduleSpec.AlignedDaily(hourOfDay.coerceIn(0, 23), minuteOfHour.coerceIn(0, 59))
+    UpdateBatchScheduleCadence.WEEKLY ->
+        ScheduleSpec.Weekly(weekdayIso.coerceIn(1, 7), hourOfDay.coerceIn(0, 23), minuteOfHour.coerceIn(0, 59))
+}
+
+/**
+ * Computes the delay in milliseconds from [nowEpochMs] until the next wall-clock occurrence
+ * of [spec] in [timeZone] (strictly at least [minLeadMs] in the future, avoiding tight
+ * re-arm loops when the worker finishes during the target minute).
+ */
+fun nextAlignedRunDelayMs(
+    spec: ScheduleSpec,
+    nowEpochMs: Long,
+    timeZone: TimeZone = TimeZone.currentSystemDefault(),
+    minLeadMs: Long = 60_000L,
+): Long {
+    val nowInstant = Instant.fromEpochMilliseconds(nowEpochMs)
+    val localNow = nowInstant.toLocalDateTime(timeZone)
+    return when (spec) {
+        is ScheduleSpec.Interval -> 0L
+        ScheduleSpec.Daily -> 24L * 60L * 60L * 1000L
+        is ScheduleSpec.AlignedDaily -> {
+            val h = spec.hourOfDay.coerceIn(0, 23)
+            val m = spec.minuteOfHour.coerceIn(0, 59)
+            var date = localNow.date
+            var candidate = LocalDateTime(date.year, date.month, date.day, h, m, 0, 0).toInstant(timeZone)
+            if (candidate.toEpochMilliseconds() - nowEpochMs < minLeadMs) {
+                date = date.plus(1, DateTimeUnit.DAY)
+                candidate = LocalDateTime(date.year, date.month, date.day, h, m, 0, 0).toInstant(timeZone)
+            }
+            (candidate.toEpochMilliseconds() - nowEpochMs).coerceAtLeast(minLeadMs)
+        }
+        is ScheduleSpec.Weekly -> {
+            val targetIso = spec.weekdayIso.coerceIn(1, 7)
+            val h = spec.hourOfDay.coerceIn(0, 23)
+            val m = spec.minuteOfHour.coerceIn(0, 59)
+            val currentIso = localNow.dayOfWeek.ordinal + 1 // MONDAY=0 -> 1 .. SUNDAY=6 -> 7
+            var daysAhead = (targetIso - currentIso + 7) % 7
+            var date = localNow.date.plus(daysAhead, DateTimeUnit.DAY)
+            var candidate = LocalDateTime(date.year, date.month, date.day, h, m, 0, 0).toInstant(timeZone)
+            if (candidate.toEpochMilliseconds() - nowEpochMs < minLeadMs) {
+                date = date.plus(7, DateTimeUnit.DAY)
+                candidate = LocalDateTime(date.year, date.month, date.day, h, m, 0, 0).toInstant(timeZone)
+            }
+            (candidate.toEpochMilliseconds() - nowEpochMs).coerceAtLeast(minLeadMs)
+        }
+    }
 }
 
 private val EVERY_REGEX = Regex("every:(\\d+)([mh])")
@@ -112,6 +182,9 @@ enum class ScheduledWorkKind {
 
     /** Runs the Phase-3B scan + unattended apply for one node; unique per node. */
     AUTO_UPDATE,
+
+    /** Runs a configured update batch action; unique per batch action. */
+    UPDATE_BATCH,
 }
 
 /**
@@ -135,7 +208,11 @@ data class DesiredSchedule(
  *   AUTO (the enabled categories themselves — [Server.updateOs]/[Server.updateContainers]
  *   — are consulted at run time, not here, so toggles apply without reconciling).
  */
-fun desiredSchedules(snippets: List<Snippet>, servers: List<Server>): List<DesiredSchedule> {
+fun desiredSchedules(
+    snippets: List<Snippet>,
+    servers: List<Server>,
+    preferences: UserPreferences = UserPreferences(),
+): List<DesiredSchedule> {
     val fromSnippets = snippets.mapNotNull { snippet ->
         val spec = parseScheduleSpec(snippet.scheduleSpec) ?: return@mapNotNull null
         if (snippet.requiresConfirmation) return@mapNotNull null
@@ -147,15 +224,27 @@ fun desiredSchedules(snippets: List<Snippet>, servers: List<Server>): List<Desir
             spec = spec,
         )
     }
-    val fromServers = servers.filter { it.updatePolicy == UpdatePolicy.AUTO }.map { server ->
-        DesiredSchedule(
-            workName = scheduledAutoUpdateWorkName(server.id),
-            kind = ScheduledWorkKind.AUTO_UPDATE,
-            refId = server.id,
-            spec = ScheduleSpec.Daily,
-        )
-    }
-    return fromSnippets + fromServers
+    val fromServers = servers
+        .filter { it.updatePolicy == UpdatePolicy.AUTO && preferences.nodeUpdateConfig(it.id).enabled }
+        .map { server ->
+            DesiredSchedule(
+                workName = scheduledAutoUpdateWorkName(server.id),
+                kind = ScheduledWorkKind.AUTO_UPDATE,
+                refId = server.id,
+                spec = ScheduleSpec.Daily,
+            )
+        }
+    val fromBatches = preferences.updateBatchActions
+        .filter { it.enabled && it.schedule != null }
+        .map { batch ->
+            DesiredSchedule(
+                workName = scheduledBatchUpdateWorkName(batch.id),
+                kind = ScheduledWorkKind.UPDATE_BATCH,
+                refId = batch.id,
+                spec = batch.schedule!!.toScheduleSpec(),
+            )
+        }
+    return fromSnippets + fromServers + fromBatches
 }
 
 /** Unique WorkManager name for a snippet's schedule. */
@@ -163,6 +252,9 @@ fun scheduledSnippetWorkName(snippetId: String): String = "sched-snippet-$snippe
 
 /** Unique WorkManager name for a node's AUTO update schedule. */
 fun scheduledAutoUpdateWorkName(serverId: String): String = "sched-auto-$serverId"
+
+/** Unique WorkManager name for a batch update action's schedule. */
+fun scheduledBatchUpdateWorkName(batchId: String): String = "sched-batch-update-$batchId"
 
 // ---------------------------------------------------------------------------
 // Reconciliation diff (pure)

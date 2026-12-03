@@ -10,14 +10,20 @@ import com.raulshma.grack.core.database.GlassrackRepository
 import com.raulshma.grack.core.model.DesiredSchedule
 import com.raulshma.grack.core.model.ScheduledWorkKind
 import com.raulshma.grack.core.model.ScheduleSpec
+import com.raulshma.grack.core.model.currentTimeEpochMs
+import com.raulshma.grack.core.model.nextAlignedRunDelayMs
 import com.raulshma.grack.core.model.parseScheduleSpec
 import com.raulshma.grack.core.model.scheduledAutoUpdateWorkName
+import com.raulshma.grack.core.model.scheduledBatchUpdateWorkName
 import com.raulshma.grack.core.model.scheduledSnippetWorkName
+import com.raulshma.grack.core.model.toScheduleSpec
 import com.raulshma.grack.core.ssh.AutoUpdateOutcome
+import com.raulshma.grack.core.ssh.BatchUpdateOutcome
 import com.raulshma.grack.core.ssh.ScheduledRunCoordinator
 import com.raulshma.grack.notify.AutoUpdateNotifier
 import com.raulshma.grack.notify.ScheduledRunNotifier
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 
@@ -43,6 +49,7 @@ class ScheduledRunWorker(
         return when (kind) {
             ScheduledWorks.KIND_SNIPPET -> runSnippet(refId)
             ScheduledWorks.KIND_AUTO_UPDATE -> runAutoUpdate(refId)
+            ScheduledWorks.KIND_UPDATE_BATCH -> runBatchUpdate(refId)
             else -> Result.failure()
         }
     }
@@ -101,28 +108,72 @@ class ScheduledRunWorker(
         return Result.success()
     }
 
+    private suspend fun runBatchUpdate(batchId: String): Result {
+        publishWorkName(scheduledBatchUpdateWorkName(batchId))
+        val outcome = try {
+            coordinator.runScheduledBatchUpdate(batchId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            Logger.w(failure) { "Scheduled batch update run crashed" }
+            null
+        } ?: return retryOrFail(ScheduledWorks.KIND_UPDATE_BATCH, batchId)
+
+        when (outcome) {
+            BatchUpdateOutcome.NotApplicable -> {
+                ScheduledWorks.cancelSelf(applicationContext, scheduledBatchUpdateWorkName(batchId))
+                return Result.success()
+            }
+            is BatchUpdateOutcome.Ran ->
+                AutoUpdateNotifier.postBatchIfNeeded(applicationContext, outcome.summary)
+            is BatchUpdateOutcome.BlockedSafeReadOnly -> Unit
+        }
+        reArmDaily(batchId, ScheduledWorkKind.UPDATE_BATCH)
+        return Result.success()
+    }
+
     /**
-     * "Daily" schedules are one-time requests re-armed after each run, 24 h later. The
-     * snippet row is re-read so a schedule cleared mid-run is not resurrected. Periodic
-     * schedules re-arm themselves.
+     * "Daily" / aligned schedules are one-time requests re-armed after each run. The row is
+     * re-read so a schedule cleared mid-run is not resurrected. Periodic schedules re-arm
+     * themselves.
      */
     private suspend fun reArmDaily(refId: String, kind: ScheduledWorkKind) {
         try {
             val spec = when (kind) {
                 ScheduledWorkKind.SNIPPET -> parseScheduleSpec(repository.getSnippetById(refId)?.scheduleSpec)
                 ScheduledWorkKind.AUTO_UPDATE -> ScheduleSpec.Daily
+                ScheduledWorkKind.UPDATE_BATCH -> repository.preferences.first()
+                    .updateBatchActions
+                    .firstOrNull { it.id == refId && it.enabled }
+                    ?.schedule
+                    ?.toScheduleSpec()
             }
-            if (spec == ScheduleSpec.Daily) {
-                ScheduledWorks.enqueue(
+            when (spec) {
+                ScheduleSpec.Daily -> ScheduledWorks.enqueue(
                     WorkManager.getInstance(applicationContext),
                     DesiredSchedule(
                         workName = ScheduledWorks.workNameFor(kind, refId),
                         kind = kind,
                         refId = refId,
-                        spec = ScheduleSpec.Daily,
+                        spec = spec,
                     ),
                     initialDelayMs = ScheduledWorks.DAILY_REARM_DELAY_MS,
                 )
+                is ScheduleSpec.AlignedDaily,
+                is ScheduleSpec.Weekly,
+                -> ScheduledWorks.enqueue(
+                    WorkManager.getInstance(applicationContext),
+                    DesiredSchedule(
+                        workName = ScheduledWorks.workNameFor(kind, refId),
+                        kind = kind,
+                        refId = refId,
+                        spec = spec,
+                    ),
+                    initialDelayMs = nextAlignedRunDelayMs(spec, currentTimeEpochMs()),
+                )
+                is ScheduleSpec.Interval,
+                null,
+                -> Unit
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -147,6 +198,8 @@ class ScheduledRunWorker(
         val label = when (kind) {
             ScheduledWorks.KIND_SNIPPET -> repository.getSnippetById(refId)?.name ?: refId
             ScheduledWorks.KIND_AUTO_UPDATE -> repository.getServerById(refId)?.name ?: refId
+            ScheduledWorks.KIND_UPDATE_BATCH -> repository.preferences.first()
+                .updateBatchActions.firstOrNull { it.id == refId }?.name ?: refId
             else -> refId
         }
         ScheduledRunNotifier.postWorkerExhausted(applicationContext, kind, refId, label)

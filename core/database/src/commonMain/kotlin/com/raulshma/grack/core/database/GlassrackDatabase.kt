@@ -22,8 +22,9 @@ import kotlinx.coroutines.IO
         SnippetEntity::class,
         AlertRuleEntity::class,
         TunnelEntity::class,
+        UpdateLogEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 @ConstructedBy(GlassrackDatabaseConstructor::class)
@@ -36,6 +37,7 @@ abstract class GlassrackDatabase : RoomDatabase() {
     abstract fun snippetDao(): SnippetDao
     abstract fun alertRuleDao(): AlertRuleDao
     abstract fun tunnelDao(): TunnelDao
+    abstract fun updateLogDao(): UpdateLogDao
 }
 
 /**
@@ -58,6 +60,37 @@ val MIGRATION_1_2 = object : Migration(1, 2) {
     }
 }
 
+/**
+ * Schema v3: adds `update_logs` for complete, persistent scan/update/batch logs.
+ */
+val MIGRATION_2_3 = object : Migration(2, 3) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `update_logs` (
+                `id` TEXT NOT NULL,
+                `kind` TEXT NOT NULL,
+                `status` TEXT NOT NULL,
+                `triggerSource` TEXT NOT NULL,
+                `serverId` TEXT,
+                `serverName` TEXT NOT NULL,
+                `title` TEXT NOT NULL,
+                `summary` TEXT NOT NULL,
+                `batchId` TEXT,
+                `startedEpochMs` INTEGER NOT NULL,
+                `finishedEpochMs` INTEGER,
+                `durationMs` INTEGER NOT NULL,
+                `exitCode` INTEGER,
+                `logText` TEXT NOT NULL,
+                PRIMARY KEY(`id`)
+            )
+            """.trimIndent(),
+        )
+        connection.execSQL("CREATE INDEX IF NOT EXISTS `index_update_logs_startedEpochMs` ON `update_logs` (`startedEpochMs`)")
+        connection.execSQL("CREATE INDEX IF NOT EXISTS `index_update_logs_serverId` ON `update_logs` (`serverId`)")
+    }
+}
+
 @Suppress("NO_ACTUAL_FOR_EXPECT")
 expect object GlassrackDatabaseConstructor : RoomDatabaseConstructor<GlassrackDatabase>
 
@@ -71,6 +104,6 @@ fun buildGlassrackDatabase(platformContext: DatabasePlatformContext): GlassrackD
         .setQueryCoroutineContext(Dispatchers.IO)
         // Destructive migration was removed deliberately: an upgrade must never wipe the
         // nodes, snippets or the audit chain. Every version change ships a real migration.
-        .addMigrations(MIGRATION_1_2)
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
         .build()
 }

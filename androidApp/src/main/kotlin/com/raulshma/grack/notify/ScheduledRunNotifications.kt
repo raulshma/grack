@@ -6,6 +6,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.raulshma.grack.GlassrackApplication
 import com.raulshma.grack.MainActivity
+import com.raulshma.grack.core.model.BatchUpdateRunSummary
 import com.raulshma.grack.core.ssh.AutoUpdateRunSummary
 
 /**
@@ -28,6 +29,26 @@ object AutoUpdateNotifier {
     fun postIfNeeded(context: Context, summary: AutoUpdateRunSummary) {
         if (!summary.appliedAnything && !summary.failedAnything) return
         post(context, summary)
+    }
+
+    fun postBatchIfNeeded(context: Context, summary: BatchUpdateRunSummary) {
+        if (!canPost(context)) return
+        val title = if (summary.hasFailures) {
+            "GRack batch updates issues · ${summary.batchName}"
+        } else {
+            "GRack batch updates · ${summary.batchName}"
+        }
+        val text = summary.toHeadline()
+        val builder = NotificationCompat.Builder(context, GlassrackApplication.CHANNEL_SCHEDULED)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setAutoCancel(true)
+            .setContentIntent(deepLinkToAudit(context, summary.batchId, summary.batchName))
+        runCatching {
+            NotificationManagerCompat.from(context).notify(notificationId("batch-${summary.batchId}"), builder.build())
+        }
     }
 
     private fun canPost(context: Context): Boolean = SurfaceNotifications.canPost(context)

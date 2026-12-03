@@ -17,6 +17,7 @@ import com.raulshma.grack.core.model.MAX_SAVED_INVENTORY_VIEWS
 import com.raulshma.grack.core.model.SavedInventoryView
 import com.raulshma.grack.core.model.NetworkInterfaceInfo
 import com.raulshma.grack.core.model.NetworkPortInfo
+import com.raulshma.grack.core.model.NodeUpdateConfig
 import com.raulshma.grack.core.model.OsCapabilities
 import com.raulshma.grack.core.model.PortForwardTunnel
 import com.raulshma.grack.core.model.Server
@@ -26,6 +27,9 @@ import com.raulshma.grack.core.model.SudoAuth
 import com.raulshma.grack.core.model.TriggerSource
 import com.raulshma.grack.core.model.UserPreferences
 import com.raulshma.grack.core.model.currentTimeEpochMs
+import com.raulshma.grack.core.model.eligibleContainerUpdateCount
+import com.raulshma.grack.core.model.eligibleOsCount
+import com.raulshma.grack.core.model.nodeUpdateConfig
 import com.raulshma.grack.core.model.sudoSecretVaultId
 import com.raulshma.grack.core.security.BiometricGate
 import com.raulshma.grack.core.security.SecureVault
@@ -395,6 +399,7 @@ class ServersViewModel(
         draft: Server,
         secrets: ServerSecretEdits = ServerSecretEdits(),
         onResult: (Result<Unit>) -> Unit = {},
+        nodeUpdateConfig: NodeUpdateConfig? = null,
     ) {
         viewModelScope.launch {
             try {
@@ -430,6 +435,9 @@ class ServersViewModel(
                         vault.deleteSecret(sudoVaultId)
                 }
                 repository.upsertServer(updated)
+                if (nodeUpdateConfig != null) {
+                    repository.updateNodeUpdateConfig(updated.id, nodeUpdateConfig)
+                }
                 // The node was edited: a previously blocked host-key challenge is relevant again.
                 _dismissedHostKeyServerIds.update { it - draft.id }
                 setServerMessage(draft.id, "Saved ${draft.name.ifBlank { draft.primaryHost }}")
@@ -690,8 +698,13 @@ class ServersViewModel(
                             if (result.isSuccess) "Wake dispatched" else "Wake failed: ${result.exceptionOrNull()?.message}"
                         }
                         BulkNodeAction.CHECK_UPDATES -> {
-                            val report = controller.scanNodeUpdates(server, vault)
-                            "Scan complete · ${report.osUpdateCount} OS / ${report.containerUpdateCount} container update(s)"
+                            val cfg = repository.preferences.first().nodeUpdateConfig(server.id)
+                            if (!cfg.enabled) {
+                                "Skipped: excluded from updates"
+                            } else {
+                                val report = controller.scanNodeUpdates(server, vault)
+                                "Scan complete · ${report.eligibleOsCount(cfg)} OS / ${report.eligibleContainerUpdateCount(cfg)} container update(s)"
+                            }
                         }
                     }
                 }.getOrElse { "Failed: ${it.message ?: "unknown error"}" }

@@ -205,3 +205,24 @@ interface TunnelDao {
     @Query("DELETE FROM tunnels WHERE serverId = :serverId")
     suspend fun deleteForServer(serverId: String)
 }
+
+@Dao
+interface UpdateLogDao {
+    @Query("SELECT * FROM update_logs ORDER BY startedEpochMs DESC LIMIT :limit")
+    fun observeRecent(limit: Int = 100): Flow<List<UpdateLogEntity>>
+
+    @Query("SELECT * FROM update_logs ORDER BY startedEpochMs DESC LIMIT :limit")
+    suspend fun getRecentOnce(limit: Int = 100): List<UpdateLogEntity>
+
+    @Query("SELECT * FROM update_logs WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): UpdateLogEntity?
+
+    @Upsert
+    suspend fun upsert(entity: UpdateLogEntity)
+
+    @Query("DELETE FROM update_logs WHERE id NOT IN (SELECT id FROM update_logs ORDER BY startedEpochMs DESC LIMIT :keep)")
+    suspend fun trimToLatest(keep: Int = 100)
+
+    @Query("DELETE FROM update_logs")
+    suspend fun deleteAll()
+}

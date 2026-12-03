@@ -133,7 +133,15 @@ data class UserPreferences(
     /** Inventory sort choice, stored as an enum name so core:model stays free of feature types. */
     val inventorySortOption: String = "CUSTOM",
     val inventorySortDirection: String = "NATURAL",
+    /** Per-node update preferences (participation, wanted update types, exclusions), keyed by server id. */
+    val nodeUpdateConfigs: Map<String, NodeUpdateConfig> = emptyMap(),
+    /** Configured batch update actions and their optional schedules. */
+    val updateBatchActions: List<UpdateBatchAction> = emptyList(),
 )
+
+/** Returns the persisted [NodeUpdateConfig] for [serverId], or default (participating, all types enabled). */
+fun UserPreferences.nodeUpdateConfig(serverId: String): NodeUpdateConfig =
+    nodeUpdateConfigs[serverId] ?: NodeUpdateConfig()
 
 /**
  * Pure preference decision: choosing the OLED theme also switches to dark so the choice takes

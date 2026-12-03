@@ -141,3 +141,11 @@ pass, so the device/node-facing edges below stay open.
 - [ ] Android device + node: canonical-path refusals for delete/rename/move reach the UI as "Skipped N invalid path(s)" without an audit entry; bulk Retry leaves declined/cancelled receipts alone
 - [ ] Android device: runbook Execute becomes enabled as variables are typed, Cancel remaining settles the sheet, and the terminal snippet/parameter dialog never sends an unresolved `{{placeholder}}`
 - [ ] Android device: a tab disconnecting while a broadcast confirmation is open reports the skipped target, and a 2→1→2 pinch changes font size once without a zoom spike
+
+## Enhanced Updates pass (2026-12-03)
+
+Hermetic tests pin per-node update configuration, node participation toggles, batch action targeting/concurrency, batch WorkManager scheduling, and live + persisted scan/update log streaming. The items below stay open until confirmed on a physical Android device and real nodes.
+
+- [ ] Real Debian / RHEL / Arch / Alpine nodes: package-excluded OS apply commands (`apt-get ... install --only-upgrade <pkgs>` on Debian, `dnf -y upgrade --exclude=<pkgs>` on RHEL, `pacman -Syu --noconfirm --ignore <pkgs>` on Arch, `apk add --upgrade <pkgs>` on Alpine) are SYNTHETIC until confirmed on hardware against real package exclusions
+- [ ] Android device + nodes: Updates sheet tabs (`Pending`, `Nodes`, `Batch`, `Logs`), per-node exclusion/participation toggles, and live log streaming (`Follow live`, search, FileKit `.log` export) end to end
+- [ ] Android device + nodes: scheduled `UPDATE_BATCH` WorkManager runs (Interval, Daily, Weekly) execute unattended, post `AutoUpdateNotifier` batch notifications, and persist complete logs to `update_logs` (schema v2 -> v3 migration)

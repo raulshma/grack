@@ -111,26 +111,69 @@ object UpdateProbes {
         DistroFamily.RHEL, DistroFamily.ARCH, DistroFamily.UNSUPPORTED -> ""
     }
 
+    private val SAFE_PACKAGE_NAME_REGEX = Regex("^[A-Za-z0-9.+_:-]+$")
+
     /**
      * The OS update apply command for [family]. NEVER contains a reboot/shutdown verb
      * (asserted in tests); the UI surfaces a separate "reboot recommended" probe instead.
      *
-     * - Debian: non-interactive, waits up to 10 minutes for the dpkg lock instead of
-     *   failing while unattended-upgrades holds it, and keeps existing config files on
-     *   conffile conflicts.
-     * - RHEL: `dnf -y upgrade`. Arch: `pacman -Syu --noconfirm`. Alpine: `apk upgrade`.
+     * When [excludedPackages] is non-empty:
+     * - Debian: installs only non-excluded [pendingPackages] via `install --only-upgrade`
+     *   (empty string if no eligible packages remain or no package list is known).
+     * - RHEL / Arch: forwards `--exclude` / `--ignore` flags (empty string if [pendingPackages]
+     *   is non-empty and all packages are excluded).
+     * - Alpine: upgrades only non-excluded [pendingPackages] via `apk add --upgrade`.
      */
-    fun osUpdateApplyCommand(family: DistroFamily): String = when (family) {
-        DistroFamily.DEBIAN ->
-            "DEBIAN_FRONTEND=noninteractive apt-get -y " +
-                "-o DPkg::Lock::Timeout=600 " +
-                "-o Dpkg::Options::=\"--force-confdef\" " +
-                "-o Dpkg::Options::=\"--force-confold\" " +
-                "upgrade"
-        DistroFamily.RHEL -> "dnf -y upgrade"
-        DistroFamily.ARCH -> "pacman -Syu --noconfirm"
-        DistroFamily.ALPINE -> "apk upgrade"
-        DistroFamily.UNSUPPORTED -> ""
+    fun osUpdateApplyCommand(
+        family: DistroFamily,
+        excludedPackages: Set<String> = emptySet(),
+        pendingPackages: List<OsPackageUpdate> = emptyList(),
+    ): String {
+        if (excludedPackages.isEmpty()) {
+            return when (family) {
+                DistroFamily.DEBIAN ->
+                    "DEBIAN_FRONTEND=noninteractive apt-get -y " +
+                        "-o DPkg::Lock::Timeout=600 " +
+                        "-o Dpkg::Options::=\"--force-confdef\" " +
+                        "-o Dpkg::Options::=\"--force-confold\" " +
+                        "upgrade"
+                DistroFamily.RHEL -> "dnf -y upgrade"
+                DistroFamily.ARCH -> "pacman -Syu --noconfirm"
+                DistroFamily.ALPINE -> "apk upgrade"
+                DistroFamily.UNSUPPORTED -> ""
+            }
+        }
+        val excludedSafe = excludedPackages.filter { SAFE_PACKAGE_NAME_REGEX.matches(it) }.sorted()
+        val includedSafe = pendingPackages
+            .map { it.packageName }
+            .filter { it !in excludedPackages && SAFE_PACKAGE_NAME_REGEX.matches(it) }
+            .distinct()
+        if (pendingPackages.isNotEmpty() && includedSafe.isEmpty()) return ""
+        return when (family) {
+            DistroFamily.DEBIAN -> {
+                if (includedSafe.isEmpty()) return ""
+                "DEBIAN_FRONTEND=noninteractive apt-get -y " +
+                    "-o DPkg::Lock::Timeout=600 " +
+                    "-o Dpkg::Options::=\"--force-confdef\" " +
+                    "-o Dpkg::Options::=\"--force-confold\" " +
+                    "install --only-upgrade ${includedSafe.joinToString(" ") { shellQuote(it) }}"
+            }
+            DistroFamily.RHEL -> if (excludedSafe.isEmpty()) {
+                "dnf -y upgrade"
+            } else {
+                "dnf -y upgrade --exclude=${excludedSafe.joinToString(",") { shellQuote(it) }}"
+            }
+            DistroFamily.ARCH -> if (excludedSafe.isEmpty()) {
+                "pacman -Syu --noconfirm"
+            } else {
+                "pacman -Syu --noconfirm --ignore ${excludedSafe.joinToString(",") { shellQuote(it) }}"
+            }
+            DistroFamily.ALPINE -> {
+                if (includedSafe.isEmpty()) return ""
+                "apk add --upgrade ${includedSafe.joinToString(" ") { shellQuote(it) }}"
+            }
+            DistroFamily.UNSUPPORTED -> ""
+        }
     }
 
     /**

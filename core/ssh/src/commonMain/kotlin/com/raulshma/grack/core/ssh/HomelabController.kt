@@ -7,6 +7,8 @@ import com.raulshma.grack.core.model.AlertRule
 import com.raulshma.grack.core.model.AppAlert
 import com.raulshma.grack.core.model.AuditCategory
 import com.raulshma.grack.core.model.AuditOutcome
+import com.raulshma.grack.core.model.BatchNodeOutcome
+import com.raulshma.grack.core.model.BatchUpdateRunSummary
 import com.raulshma.grack.core.model.ContainerAction
 import com.raulshma.grack.core.model.ContainerImageInfo
 import com.raulshma.grack.core.model.ContainerInfo
@@ -21,7 +23,9 @@ import com.raulshma.grack.core.model.MaintenanceReceipt
 import com.raulshma.grack.core.model.MetricSnapshot
 import com.raulshma.grack.core.model.NetworkInterfaceInfo
 import com.raulshma.grack.core.model.NetworkPortInfo
+import com.raulshma.grack.core.model.NodeUpdateConfig
 import com.raulshma.grack.core.model.NodeUpdateReport
+import com.raulshma.grack.core.model.OsPackageUpdate
 import com.raulshma.grack.core.model.OsScanStatus
 import com.raulshma.grack.core.model.OsUpdateSection
 import com.raulshma.grack.core.model.ProcessInfo
@@ -33,9 +37,15 @@ import com.raulshma.grack.core.model.ServerRuntimeState
 import com.raulshma.grack.core.model.SudoAuth
 import com.raulshma.grack.core.model.SystemdUnit
 import com.raulshma.grack.core.model.TriggerSource
+import com.raulshma.grack.core.model.UpdateBatchAction
+import com.raulshma.grack.core.model.UpdateLogKind
+import com.raulshma.grack.core.model.UpdateLogStatus
 import com.raulshma.grack.core.model.currentTimeEpochMs
 import com.raulshma.grack.core.model.distroFamilyForDistroId
+import com.raulshma.grack.core.model.nodeUpdateConfig
+import com.raulshma.grack.core.model.resolveBatchTargets
 import com.raulshma.grack.core.model.sudoSecretVaultId
+import com.raulshma.grack.core.security.CommandSanitizer
 import com.raulshma.grack.core.security.SecureVault
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.CancellationException
@@ -47,6 +57,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -59,7 +71,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -740,6 +754,7 @@ class HomelabController(
         triggerSource: TriggerSource = TriggerSource.UI,
         timeoutMs: Long = DEFAULT_ACTION_TIMEOUT_MS,
         streaming: Boolean = false,
+        onStreamChunk: (suspend (String) -> Unit)? = null,
     ): OperationReceipt {
         val resolved = resolvePrivilegedCommand(server, command, vault)
         return executeAuditedOperation(
@@ -751,6 +766,7 @@ class HomelabController(
             streaming = streaming,
             timeoutMs = timeoutMs,
             stdinText = resolved.stdinText,
+            onStreamChunk = onStreamChunk,
             privilegeMode = resolved.mode,
         )
     }
@@ -868,6 +884,7 @@ class HomelabController(
         container: ContainerInfo,
         action: ContainerAction,
         triggerSource: TriggerSource = TriggerSource.UI,
+        onStreamChunk: (suspend (String) -> Unit)? = null,
     ): OperationReceipt {
         val resolved = CommandResolver.resolve(server, OperationIntent.Container(container, action))
         val receipt = executeAuditedOperation(
@@ -878,6 +895,7 @@ class HomelabController(
             triggerSource = triggerSource,
             streaming = true,
             timeoutMs = CONTAINER_ACTION_TIMEOUT_MS,
+            onStreamChunk = onStreamChunk,
         )
         pollServerOnce(server)
         return receipt
@@ -916,6 +934,7 @@ class HomelabController(
         triggerSource: TriggerSource = TriggerSource.UI,
         timeoutMs: Long? = null,
         configFiles: String? = null,
+        onStreamChunk: (suspend (String) -> Unit)? = null,
     ): OperationReceipt {
         val resolved = CommandResolver.resolve(
             server,
@@ -933,6 +952,7 @@ class HomelabController(
             triggerSource = triggerSource,
             streaming = true,
             timeoutMs = timeoutMs ?: if (isStackUpdate) COMPOSE_UPDATE_TIMEOUT_MS else COMPOSE_ACTION_TIMEOUT_MS,
+            onStreamChunk = onStreamChunk,
         )
         pollServerOnce(server)
         return receipt
@@ -1012,6 +1032,30 @@ class HomelabController(
         var privilegeMode: PrivilegeMode = PrivilegeMode.NOT_RESOLVED
         /** Whether the container registry pass ran, for the audit snippet. */
         var hadDocker = false
+        /** Optional live log id + parent batch sink for complete scan logs. */
+        var logId: String? = null
+        var logSink: ((String) -> Unit)? = null
+
+        fun logLine(repository: GlassrackRepository, line: String) {
+            val text = if (line.endsWith('\n')) line else "$line\n"
+            logId?.let { repository.appendUpdateLog(it, text) }
+            logSink?.invoke(text)
+        }
+
+        fun logExecOutput(repository: GlassrackRepository, res: SshExecResult) {
+            val out = buildString {
+                if (res.stdout.isNotBlank()) appendLine(res.stdout.trimEnd())
+                if (res.stderr.isNotBlank()) {
+                    appendLine("[stderr]")
+                    appendLine(res.stderr.trimEnd())
+                }
+                appendLine("-> exit ${res.exitCode} (${res.durationMs} ms)")
+            }
+            if (out.isNotEmpty()) {
+                logId?.let { repository.appendUpdateLog(it, out) }
+                logSink?.invoke(out)
+            }
+        }
     }
 
     /**
@@ -1026,8 +1070,24 @@ class HomelabController(
      * caller propagates. Fills [run]; not audited here — it is one half of [scanNodeUpdates],
      * which writes the scan's single entry.
      */
-    private suspend fun runOsScan(server: Server, vault: SecureVault, run: OsScanRun) {
+    private suspend fun runOsScan(
+        server: Server,
+        vault: SecureVault,
+        run: OsScanRun,
+        nodeConfig: NodeUpdateConfig,
+    ) {
+        if (!nodeConfig.includeOsUpdates) {
+            run.section = OsUpdateSection(
+                family = run.family,
+                status = OsScanStatus.DISABLED,
+                detail = "OS updates disabled in node configuration",
+            )
+            run.logLine(repository, "[OS] Disabled in node configuration — skipped.")
+            return
+        }
+        run.logLine(repository, "[OS] Refreshing package index...")
         run.refresh = refreshPackageIndex(server, run.family, vault, run)
+        run.logLine(repository, "[OS] Listing upgradable packages...")
         run.section = listUpgradable(server, run.family, run)
         if (run.section.status == OsScanStatus.OK && !run.refresh.refreshed) {
             val listed = run.section.packages.size
@@ -1040,6 +1100,12 @@ class HomelabController(
                         "The $listed listed come from the old index: a lower bound, not the full count"
                     },
             )
+        }
+        val excludedCount = run.section.packages.count { it.packageName in nodeConfig.excludedOsPackages }
+        if (excludedCount > 0) {
+            run.logLine(repository, "[OS] Found ${run.section.packages.size} package(s) ($excludedCount excluded by node config).")
+        } else {
+            run.logLine(repository, "[OS] Status: ${run.section.status.name} (${run.section.packages.size} pending).")
         }
     }
 
@@ -1061,9 +1127,13 @@ class HomelabController(
         run: OsScanRun,
     ): IndexRefreshResult {
         val command = UpdateProbes.indexRefreshCommand(family)
-        if (command.isBlank()) return IndexRefreshResult(refreshed = true)
+        if (command.isBlank()) {
+            run.logLine(repository, "[OS] No separate privileged refresh needed for $family.")
+            return IndexRefreshResult(refreshed = true)
+        }
         if (repository.preferences.first().safeReadOnlyMode) {
             // The refresh rewrites the node's package index; read-only mode keeps scans strictly read-only.
+            run.logLine(repository, "[OS] Refresh blocked: Safe Read-Only Mode is active.")
             return IndexRefreshResult(
                 refreshed = false,
                 reason = "Safe Read-Only Mode blocks the index refresh",
@@ -1073,12 +1143,16 @@ class HomelabController(
         val resolved = resolvePrivilegedCommand(server, command, vault)
         run.privilegeMode = resolved.mode
         if (resolved.mode == PrivilegeMode.UNPRIVILEGED_FALLBACK) {
-            return IndexRefreshResult(refreshed = false, reason = noPrivilegePathReason(server))
+            val reason = noPrivilegePathReason(server)
+            run.logLine(repository, "[OS] Refresh skipped: $reason")
+            return IndexRefreshResult(refreshed = false, reason = reason)
         }
         run.commands += resolved.command
         run.calls += OperationCall(resolved.command, INDEX_REFRESH_TIMEOUT_MS, credentialSurfaceOf(resolved.stdinText))
+        run.logLine(repository, "$ ${resolved.command}")
         return try {
             val res = sshClient.execute(server, latestServers, resolved.command, INDEX_REFRESH_TIMEOUT_MS, resolved.stdinText)
+            run.logExecOutput(repository, res)
             if (res.exitCode == 0) {
                 val gap = UpdateParsers.indexRefreshGap(res.stdout, res.stderr)
                 IndexRefreshResult(
@@ -1098,20 +1172,25 @@ class HomelabController(
             }
         } catch (timeout: TimeoutCancellationException) {
             run.timedOut = true
+            run.logLine(repository, "[OS] Index refresh timed out after ${INDEX_REFRESH_TIMEOUT_MS / 1000}s.")
             IndexRefreshResult(refreshed = false, command = resolved.command, reason = "the refresh timed out")
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (t: Throwable) {
             Logger.w(t) { "Package index refresh failed for ${server.name}" }
+            run.logLine(repository, "[OS] Index refresh error: ${t.message ?: "refresh failed"}")
             IndexRefreshResult(refreshed = false, command = resolved.command, reason = t.message ?: "refresh failed")
         }
     }
 
     private suspend fun listUpgradable(server: Server, family: DistroFamily, run: OsScanRun): OsUpdateSection {
+        val listScript = UpdateProbes.updateListScript(server.capabilities)
         run.commands += UpdateProbes.indexListSummary(family)
-        run.calls += OperationCall(UpdateProbes.updateListScript(server.capabilities), OS_UPDATE_SCAN_TIMEOUT_MS, CredentialSurface.NONE)
+        run.calls += OperationCall(listScript, OS_UPDATE_SCAN_TIMEOUT_MS, CredentialSurface.NONE)
+        run.logLine(repository, "$ ${UpdateProbes.indexListSummary(family)}")
         return try {
-            val res = sshClient.execute(server, latestServers, UpdateProbes.updateListScript(server.capabilities), OS_UPDATE_SCAN_TIMEOUT_MS)
+            val res = sshClient.execute(server, latestServers, listScript, OS_UPDATE_SCAN_TIMEOUT_MS)
+            run.logExecOutput(repository, res)
             if (res.exitCode != 0 || !res.stdout.contains("===OSUPD===")) {
                 OsUpdateSection(family, OsScanStatus.FAILED, detail = res.stderr.ifBlank { "exit ${res.exitCode}" }.take(200))
             } else {
@@ -1119,11 +1198,13 @@ class HomelabController(
             }
         } catch (timeout: TimeoutCancellationException) {
             run.timedOut = true
+            run.logLine(repository, "[OS] Listing timed out after ${OS_UPDATE_SCAN_TIMEOUT_MS / 1000}s.")
             OsUpdateSection(family, OsScanStatus.FAILED, detail = "Listing timed out after ${OS_UPDATE_SCAN_TIMEOUT_MS / 1000}s")
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (t: Throwable) {
             Logger.w(t) { "OS update scan failed for ${server.name}" }
+            run.logLine(repository, "[OS] Listing error: ${t.message ?: "Scan failed"}")
             OsUpdateSection(family, OsScanStatus.FAILED, detail = t.message ?: "Scan failed")
         }
     }
@@ -1172,23 +1253,66 @@ class HomelabController(
         vault: SecureVault,
         triggerSource: TriggerSource = TriggerSource.UI,
         onOsScanned: (suspend (NodeUpdateReport) -> Unit)? = null,
+        batchId: String? = null,
+        logSink: ((String) -> Unit)? = null,
     ): NodeUpdateOperationResult {
         val started = currentTimeEpochMs()
-        val run = OsScanRun(distroFamilyForDistroId(server.capabilities.distroId))
+        val nodeConfig = runCatching { repository.preferences.first().nodeUpdateConfig(server.id) }
+            .getOrDefault(NodeUpdateConfig())
+        val logId = repository.startUpdateLog(
+            kind = UpdateLogKind.SCAN,
+            triggerSource = triggerSource,
+            serverId = server.id,
+            serverName = server.name,
+            title = "Update scan: ${server.name}",
+            batchId = batchId,
+            startedEpochMs = started,
+            initialText = "=== Update Scan: ${server.name} (${server.primaryHost}) ===\n",
+        )
+        val run = OsScanRun(distroFamilyForDistroId(server.capabilities.distroId)).apply {
+            this.logId = logId
+            this.logSink = logSink
+        }
         val report = try {
-            scanBothHalves(server, vault, run, onOsScanned)
+            scanBothHalves(server, vault, run, nodeConfig, onOsScanned)
         } catch (cancelled: CancellationException) {
-            // Leaving the screen cancels an in-flight scan; the ledger still gets its entry.
+            // Leaving the screen cancels an in-flight scan; the ledger and log still get their entries.
+            val elapsed = currentTimeEpochMs() - started
             withContext(NonCancellable) {
-                recordScanAudit(server, run, triggerSource, null, currentTimeEpochMs() - started)
+                run.logLine(repository, "[SCAN] Cancelled after ${elapsed} ms.")
+                recordScanAudit(server, run, triggerSource, null, elapsed)
+                repository.finishUpdateLog(
+                    logId = logId,
+                    status = UpdateLogStatus.CANCELLED,
+                    summary = scanAuditSnippet(run, null),
+                    exitCode = -1,
+                    durationMs = elapsed,
+                )
             }
             throw cancelled
         }
         val durationMs = currentTimeEpochMs() - started
-        val auditId = withContext(NonCancellable) {
-            recordScanAudit(server, run, triggerSource, report, durationMs)
-        }
         val outcome = scanOutcome(run, report)
+        val snippet = scanAuditSnippet(run, report)
+        run.logLine(repository, "=== Scan finished (${outcome.name}, ${durationMs} ms): $snippet ===")
+        val auditId = withContext(NonCancellable) {
+            val id = recordScanAudit(server, run, triggerSource, report, durationMs)
+            val logStatus = when (outcome) {
+                AuditOutcome.SUCCESS -> UpdateLogStatus.SUCCEEDED
+                AuditOutcome.BLOCKED -> UpdateLogStatus.BLOCKED
+                AuditOutcome.TIMEOUT -> UpdateLogStatus.TIMEOUT
+                AuditOutcome.CANCELLED -> UpdateLogStatus.CANCELLED
+                AuditOutcome.FAILED -> UpdateLogStatus.FAILED
+            }
+            repository.finishUpdateLog(
+                logId = logId,
+                status = logStatus,
+                summary = snippet,
+                exitCode = if (outcome == AuditOutcome.SUCCESS) 0 else -1,
+                durationMs = durationMs,
+            )
+            id
+        }
         return NodeUpdateOperationResult(
             report = report,
             receipt = OperationReceipt(
@@ -1213,23 +1337,37 @@ class HomelabController(
         server: Server,
         vault: SecureVault,
         run: OsScanRun,
+        nodeConfig: NodeUpdateConfig,
         onOsScanned: (suspend (NodeUpdateReport) -> Unit)?,
     ): NodeUpdateReport {
-        runOsScan(server, vault, run)
+        runOsScan(server, vault, run, nodeConfig)
 
         val previous = NodeUpdateReport.fromJson(server.updateReportJson)
         val partial = NodeUpdateReport(
             scannedAtEpochMs = currentTimeEpochMs(),
             os = run.section,
             // Container verdicts and the reboot flag carry over until this scan's own registry pass replaces them.
-            containers = previous?.containers.orEmpty(),
+            containers = if (nodeConfig.includeContainerUpdates) previous?.containers.orEmpty() else emptyList(),
             rebootRecommended = previous?.rebootRecommended ?: false,
         )
         persistUpdateReport(server.id, partial)
         onOsScanned?.invoke(partial)
 
         run.hadDocker = server.capabilities.hasDocker
-        val containerScan = if (run.hadDocker) containerPass(server, partial, run, run.calls) else null
+        val containerScan = when {
+            !nodeConfig.includeContainerUpdates -> {
+                run.logLine(repository, "[Containers] Disabled in node configuration — skipped.")
+                null
+            }
+            run.hadDocker -> {
+                run.logLine(repository, "[Containers] Checking containers and registry digests...")
+                containerPass(server, partial, run, run.calls)
+            }
+            else -> {
+                run.logLine(repository, "[Containers] Docker not detected on this node — skipped.")
+                null
+            }
+        }
         val report = partial.copy(
             containers = containerScan?.entries.orEmpty(),
             containerScanDetail = containerScan?.let { containerScanDetail(it, partial.containers.isNotEmpty()) }.orEmpty(),
@@ -1260,15 +1398,17 @@ class HomelabController(
         collectCalls: MutableList<OperationCall>,
     ): ContainerUpdateScanResult {
         val result = try {
-            scanContainerUpdatesImpl(server, collectCalls)
+            scanContainerUpdatesImpl(server, collectCalls) { msg -> run.logLine(repository, msg) }
         } catch (timeout: TimeoutCancellationException) {
             // The container listing itself ran out of its budget.
             run.timedOut = true
+            run.logLine(repository, "[Containers] Container check timed out.")
             ContainerUpdateScanResult(partial.containers, emptyList(), detail = "the container check timed out", keptPreviousVerdicts = true)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (t: Throwable) {
             Logger.w(t) { "Container update scan failed for ${server.name}" }
+            run.logLine(repository, "[Containers] Container check failed: ${t.message ?: "no error detail"}")
             ContainerUpdateScanResult(
                 partial.containers,
                 emptyList(),
@@ -1346,6 +1486,7 @@ class HomelabController(
             OsScanStatus.STALE -> "${managerLabel(os.family)}: $count pending from a STALE index — ${run.refresh.reason}"
             OsScanStatus.UNSUPPORTED -> "${managerLabel(os.family)}: unsupported (${os.detail})"
             OsScanStatus.FAILED -> "${managerLabel(os.family)}: scan failed (${os.detail})"
+            OsScanStatus.DISABLED -> "${managerLabel(os.family)}: disabled in node configuration"
         }
         val containerLine = if (!run.hadDocker) {
             "containers: none (no docker on this node)"
@@ -1422,12 +1563,15 @@ class HomelabController(
     private suspend fun scanContainerUpdatesImpl(
         server: Server,
         collectCalls: MutableList<OperationCall>?,
+        logLine: ((String) -> Unit)? = null,
     ): ContainerUpdateScanResult {
         val containers = fetchContainersImpl(server, collectCalls)
+        logLine?.invoke("[Containers] Discovered ${containers.size} container(s).")
         if (containers.isEmpty()) return ContainerUpdateScanResult(emptyList(), containers)
         if (containerRuntimeFor(server) == ContainerRuntime.PODMAN) {
             // Podman: registry digest comparison is not stable (per-arch manifests, no index
             // digest exposure); UNKNOWN until dedicated support lands (backlog).
+            logLine?.invoke("[Containers] $PODMAN_UNSUPPORTED_DETAIL")
             return ContainerUpdateScanResult(
                 containers.map { it.toUnknownUpdateEntry() },
                 containers,
@@ -1436,8 +1580,12 @@ class HomelabController(
         }
         val bin = ContainerRuntime.DOCKER.binaryName
         val images = runCatching { fetchImagesForUpdateScan(server, collectCalls) }
-            .onFailure { Logger.w(it) { "Image listing failed during update scan" } }
+            .onFailure {
+                Logger.w(it) { "Image listing failed during update scan" }
+                logLine?.invoke("[Containers] Image listing failed: ${it.message}")
+            }
             .getOrDefault(emptyList())
+        logLine?.invoke("[Containers] Loaded ${images.size} local image(s).")
         val imageByRef = images.associateBy { normalizedImageRef(it.repository, it.tag) }
 
         // Only images with a registry identity are probed, each distinct reference once: a
@@ -1456,17 +1604,20 @@ class HomelabController(
         fun batchFailed(reason: String, timedOut: Boolean) {
             batchFailure = batchFailure ?: reason
             registryTimedOut = registryTimedOut || timedOut
+            logLine?.invoke("[Containers] Registry batch failure: $reason")
         }
         val buildxOutput = if (refsToProbe.isEmpty()) {
+            logLine?.invoke("[Containers] No registry-tracked image references to probe.")
             null
         } else {
+            logLine?.invoke("[Containers] Probing ${refsToProbe.size} image reference(s) via buildx...")
             runRegistryBatch(
                 server,
                 UpdateProbes.containerDigestBatchScript(bin, refsToProbe),
                 registryBatchTimeoutMs(refsToProbe.size),
                 { reason, timedOut -> batchFailed(reason, timedOut) },
                 collectCalls,
-            )
+            )?.also { out -> if (out.isNotBlank()) logLine?.invoke(out.trimEnd()) }
         }
         val driver = UpdateParsers.parseStoreDriver(buildxOutput)
         val buildxAvailable = UpdateParsers.parseBuildxAvailable(buildxOutput)
@@ -1483,13 +1634,14 @@ class HomelabController(
         val fallbackOutput = if (fallbackRefs.isEmpty()) {
             null
         } else {
+            logLine?.invoke("[Containers] Probing ${fallbackRefs.size} fallback reference(s) via manifest inspect -v...")
             runRegistryBatch(
                 server,
                 UpdateProbes.containerManifestBatchScript(bin, fallbackRefs),
                 registryBatchTimeoutMs(fallbackRefs.size),
                 { reason, timedOut -> batchFailed(reason, timedOut) },
                 collectCalls,
-            )
+            )?.also { out -> if (out.isNotBlank()) logLine?.invoke(out.trimEnd()) }
         }
         val fallbackProbes = UpdateParsers.parseContainerManifestBatch(fallbackOutput, fallbackRefs, driver)
         val probes = buildxProbes.mapValues { (ref, probe) ->
@@ -1640,11 +1792,29 @@ class HomelabController(
         server: Server,
         vault: SecureVault,
         triggerSource: TriggerSource = TriggerSource.UI,
+        excludedPackages: Set<String> = emptySet(),
+        pendingPackages: List<OsPackageUpdate> = emptyList(),
+        batchId: String? = null,
+        logSink: ((String) -> Unit)? = null,
     ): OsApplyOperationResult {
         val family = distroFamilyForDistroId(server.capabilities.distroId)
-        val resolved = CommandResolver.resolve(server, OperationIntent.ApplyOsUpdates)
+        val intent = if (excludedPackages.isEmpty()) {
+            OperationIntent.ApplyOsUpdates
+        } else {
+            OperationIntent.ApplyFilteredOsUpdates(excludedPackages, pendingPackages)
+        }
+        val resolved = CommandResolver.resolve(server, intent)
+        val started = currentTimeEpochMs()
         if (resolved.command.isBlank()) {
-            val reason = "Unsupported distro '${server.capabilities.distroId}' for OS updates"
+            val reason = if (excludedPackages.isNotEmpty() && family != DistroFamily.UNSUPPORTED) {
+                if (pendingPackages.isNotEmpty() && pendingPackages.all { it.packageName in excludedPackages }) {
+                    "All pending OS packages are excluded for ${server.name}"
+                } else {
+                    "Filtered OS upgrade requires a fresh OS package list on ${server.name}"
+                }
+            } else {
+                "Unsupported distro '${server.capabilities.distroId}' for OS updates"
+            }
             val receipt = recordBlockedOperation(
                 server = server,
                 category = resolved.category,
@@ -1653,24 +1823,83 @@ class HomelabController(
                 reason = reason,
                 triggerSource = triggerSource,
             )
+            val blockedLogId = repository.startUpdateLog(
+                kind = UpdateLogKind.OS_APPLY,
+                triggerSource = triggerSource,
+                serverId = server.id,
+                serverName = server.name,
+                title = "OS updates: ${server.name}",
+                batchId = batchId,
+                startedEpochMs = started,
+                initialText = "=== OS Updates: ${server.name} ===\nBlocked: $reason\n",
+            )
+            repository.finishUpdateLog(blockedLogId, UpdateLogStatus.BLOCKED, reason, null, 0L)
+            logSink?.invoke("[OS] Blocked on ${server.name}: $reason\n")
             return OsApplyOperationResult(receipt, false, family)
         }
-        return withUpdateApplyLock(server.id) {
-            val receipt = executePrivilegedOperation(
-                server = server,
-                command = resolved.command,
-                category = resolved.category,
-                actionTitle = resolved.title,
-                vault = vault,
-                triggerSource = triggerSource,
-                timeoutMs = OS_APPLY_TIMEOUT_MS,
-                streaming = true,
-            )
-            val rebootRecommended = if (receipt.exitCode == 0) probeRebootRecommended(server) else false
-            if (rebootRecommended) {
-                runCatching { persistMaintenance(server, beginMaintenance(currentTimeEpochMs(), receipt.auditId)) }
+        val logId = repository.startUpdateLog(
+            kind = UpdateLogKind.OS_APPLY,
+            triggerSource = triggerSource,
+            serverId = server.id,
+            serverName = server.name,
+            title = "OS updates: ${server.name}",
+            batchId = batchId,
+            startedEpochMs = started,
+            initialText = "=== OS Updates: ${server.name} ===\n$ ${resolved.command}\n",
+        )
+        logSink?.invoke("=== OS Updates: ${server.name} ===\n$ ${resolved.command}\n")
+        return try {
+            withUpdateApplyLock(server.id) {
+                val receipt = executePrivilegedOperation(
+                    server = server,
+                    command = resolved.command,
+                    category = resolved.category,
+                    actionTitle = resolved.title,
+                    vault = vault,
+                    triggerSource = triggerSource,
+                    timeoutMs = OS_APPLY_TIMEOUT_MS,
+                    streaming = true,
+                    onStreamChunk = { chunk ->
+                        repository.appendUpdateLog(logId, chunk, currentTimeEpochMs() - started)
+                        logSink?.invoke(chunk)
+                    },
+                )
+                val rebootRecommended = if (receipt.exitCode == 0) probeRebootRecommended(server) else false
+                if (rebootRecommended) {
+                    runCatching { persistMaintenance(server, beginMaintenance(currentTimeEpochMs(), receipt.auditId)) }
+                }
+                val durationMs = currentTimeEpochMs() - started
+                val tailNote = buildString {
+                    appendLine()
+                    appendLine("-> exit ${receipt.exitCode} (${durationMs} ms)")
+                    if (rebootRecommended) appendLine("-> Reboot recommended")
+                }
+                repository.appendUpdateLog(logId, tailNote, durationMs)
+                logSink?.invoke(tailNote)
+                val logStatus = when (receipt.outcome) {
+                    AuditOutcome.SUCCESS -> UpdateLogStatus.SUCCEEDED
+                    AuditOutcome.TIMEOUT -> UpdateLogStatus.TIMEOUT
+                    AuditOutcome.CANCELLED -> UpdateLogStatus.CANCELLED
+                    AuditOutcome.BLOCKED -> UpdateLogStatus.BLOCKED
+                    AuditOutcome.FAILED -> UpdateLogStatus.FAILED
+                }
+                val summary = if (receipt.exitCode == 0) {
+                    if (rebootRecommended) "OS updates applied · reboot recommended" else "OS updates applied"
+                } else {
+                    UpdateParsers.explainPrivilegedFailure(receipt.exec, server.username)
+                }
+                withContext(NonCancellable) {
+                    repository.finishUpdateLog(logId, logStatus, summary, receipt.exitCode, durationMs)
+                }
+                OsApplyOperationResult(receipt, rebootRecommended, family)
             }
-            OsApplyOperationResult(receipt, rebootRecommended, family)
+        } catch (cancelled: CancellationException) {
+            val elapsed = currentTimeEpochMs() - started
+            withContext(NonCancellable) {
+                repository.appendUpdateLog(logId, "\nCancelled after ${elapsed} ms.\n", elapsed)
+                repository.finishUpdateLog(logId, UpdateLogStatus.CANCELLED, "Cancelled", -1, elapsed)
+            }
+            throw cancelled
         }
     }
 
@@ -1713,15 +1942,68 @@ class HomelabController(
         workingDir: String?,
         configFiles: String?,
         triggerSource: TriggerSource = TriggerSource.UI,
-    ): OperationReceipt = withUpdateApplyLock(server.id) {
-        performComposeStackActionOperation(
-            server = server,
-            projectName = projectName,
-            workingDir = workingDir,
-            verb = "update",
-            triggerSource = triggerSource,
-            configFiles = configFiles,
+        batchId: String? = null,
+        logSink: ((String) -> Unit)? = null,
+    ): OperationReceipt {
+        val started = currentTimeEpochMs()
+        val resolved = CommandResolver.resolve(
+            server,
+            OperationIntent.Compose(projectName, workingDir, configFiles, "update"),
         )
+        val logId = repository.startUpdateLog(
+            kind = UpdateLogKind.STACK_UPDATE,
+            triggerSource = triggerSource,
+            serverId = server.id,
+            serverName = server.name,
+            title = "Stack update: $projectName (${server.name})",
+            batchId = batchId,
+            startedEpochMs = started,
+            initialText = "=== Stack Update: $projectName on ${server.name} ===\n$ ${resolved.command}\n",
+        )
+        logSink?.invoke("=== Stack Update: $projectName on ${server.name} ===\n$ ${resolved.command}\n")
+        return try {
+            withUpdateApplyLock(server.id) {
+                val receipt = performComposeStackActionOperation(
+                    server = server,
+                    projectName = projectName,
+                    workingDir = workingDir,
+                    verb = "update",
+                    triggerSource = triggerSource,
+                    configFiles = configFiles,
+                    onStreamChunk = { chunk ->
+                        repository.appendUpdateLog(logId, chunk, currentTimeEpochMs() - started)
+                        logSink?.invoke(chunk)
+                    },
+                )
+                val durationMs = currentTimeEpochMs() - started
+                val footer = "\n-> exit ${receipt.exitCode} (${durationMs} ms)\n"
+                repository.appendUpdateLog(logId, footer, durationMs)
+                logSink?.invoke(footer)
+                val status = when (receipt.outcome) {
+                    AuditOutcome.SUCCESS -> UpdateLogStatus.SUCCEEDED
+                    AuditOutcome.TIMEOUT -> UpdateLogStatus.TIMEOUT
+                    AuditOutcome.CANCELLED -> UpdateLogStatus.CANCELLED
+                    AuditOutcome.BLOCKED -> UpdateLogStatus.BLOCKED
+                    AuditOutcome.FAILED -> UpdateLogStatus.FAILED
+                }
+                val summary = if (receipt.exitCode == 0) {
+                    "Stack $projectName updated"
+                } else {
+                    "Stack $projectName update failed (exit ${receipt.exitCode})"
+                }
+                withContext(NonCancellable) {
+                    repository.finishUpdateLog(logId, status, summary, receipt.exitCode, durationMs)
+                }
+                receipt
+            }
+        } catch (cancelled: CancellationException) {
+            val elapsed = currentTimeEpochMs() - started
+            withContext(NonCancellable) {
+                repository.appendUpdateLog(logId, "\nCancelled after ${elapsed} ms.\n", elapsed)
+                repository.finishUpdateLog(logId, UpdateLogStatus.CANCELLED, "Cancelled", -1, elapsed)
+            }
+            throw cancelled
+        }
     }
 
     /**
@@ -1740,8 +2022,417 @@ class HomelabController(
         server: Server,
         container: ContainerInfo,
         triggerSource: TriggerSource = TriggerSource.UI,
-    ): OperationReceipt = withUpdateApplyLock(server.id) {
-        performContainerActionOperation(server, container, ContainerAction.PULL_RECREATE, triggerSource)
+        batchId: String? = null,
+        logSink: ((String) -> Unit)? = null,
+    ): OperationReceipt {
+        val started = currentTimeEpochMs()
+        val resolved = CommandResolver.resolve(server, OperationIntent.Container(container, ContainerAction.PULL_RECREATE))
+        val logId = repository.startUpdateLog(
+            kind = UpdateLogKind.CONTAINER_PULL,
+            triggerSource = triggerSource,
+            serverId = server.id,
+            serverName = server.name,
+            title = "Container pull: ${container.name} (${server.name})",
+            batchId = batchId,
+            startedEpochMs = started,
+            initialText = "=== Container Pull: ${container.name} (${container.image}) on ${server.name} ===\n$ ${resolved.command}\n",
+        )
+        logSink?.invoke("=== Container Pull: ${container.name} on ${server.name} ===\n$ ${resolved.command}\n")
+        return try {
+            withUpdateApplyLock(server.id) {
+                val receipt = performContainerActionOperation(
+                    server = server,
+                    container = container,
+                    action = ContainerAction.PULL_RECREATE,
+                    triggerSource = triggerSource,
+                    onStreamChunk = { chunk ->
+                        repository.appendUpdateLog(logId, chunk, currentTimeEpochMs() - started)
+                        logSink?.invoke(chunk)
+                    },
+                )
+                val durationMs = currentTimeEpochMs() - started
+                val footer = "\n-> exit ${receipt.exitCode} (${durationMs} ms)\n"
+                repository.appendUpdateLog(logId, footer, durationMs)
+                logSink?.invoke(footer)
+                val status = when (receipt.outcome) {
+                    AuditOutcome.SUCCESS -> UpdateLogStatus.SUCCEEDED
+                    AuditOutcome.TIMEOUT -> UpdateLogStatus.TIMEOUT
+                    AuditOutcome.CANCELLED -> UpdateLogStatus.CANCELLED
+                    AuditOutcome.BLOCKED -> UpdateLogStatus.BLOCKED
+                    AuditOutcome.FAILED -> UpdateLogStatus.FAILED
+                }
+                val summary = if (receipt.exitCode == 0) {
+                    "Container ${container.name} pulled"
+                } else {
+                    "Container ${container.name} pull failed (exit ${receipt.exitCode})"
+                }
+                withContext(NonCancellable) {
+                    repository.finishUpdateLog(logId, status, summary, receipt.exitCode, durationMs)
+                }
+                receipt
+            }
+        } catch (cancelled: CancellationException) {
+            val elapsed = currentTimeEpochMs() - started
+            withContext(NonCancellable) {
+                repository.appendUpdateLog(logId, "\nCancelled after ${elapsed} ms.\n", elapsed)
+                repository.finishUpdateLog(logId, UpdateLogStatus.CANCELLED, "Cancelled", -1, elapsed)
+            }
+            throw cancelled
+        }
+    }
+
+    /**
+     * Executes a configured [UpdateBatchAction] across participating target nodes, recording a
+     * parent [UpdateLogKind.BATCH_RUN] log alongside per-node scan/apply logs and updating
+     * the batch action's last-run metadata.
+     */
+    suspend fun runUpdateBatchAction(
+        action: UpdateBatchAction,
+        vault: SecureVault,
+        triggerSource: TriggerSource = TriggerSource.UI,
+    ): BatchUpdateRunSummary {
+        val started = currentTimeEpochMs()
+        val servers = runCatching { repository.getServersOnce() }.getOrDefault(emptyList())
+        val prefs = runCatching { repository.preferences.first() }.getOrDefault(com.raulshma.grack.core.model.UserPreferences())
+        val targets = resolveBatchTargets(servers, prefs.nodeUpdateConfigs, action)
+        val excludedByConfig = servers.filter { !prefs.nodeUpdateConfig(it.id).enabled }
+
+        val logId = repository.startUpdateLog(
+            kind = UpdateLogKind.BATCH_RUN,
+            triggerSource = triggerSource,
+            serverId = null,
+            serverName = "${targets.size} target node(s)",
+            title = "Batch: ${action.name}",
+            batchId = action.id,
+            startedEpochMs = started,
+            initialText = buildString {
+                appendLine("=== Update Batch: ${action.name} ===")
+                appendLine("Steps: ${action.stepLabels().joinToString(" -> ").ifEmpty { "None" }}")
+                appendLine("Targets: ${targets.joinToString { it.name }.ifBlank { "(none)" }}")
+                if (excludedByConfig.isNotEmpty()) {
+                    appendLine("Excluded (participation off): ${excludedByConfig.joinToString { it.name }}")
+                }
+            },
+        )
+        fun appendBatchLog(msg: String) {
+            repository.appendUpdateLog(logId, msg, currentTimeEpochMs() - started)
+        }
+
+        if (targets.isEmpty()) {
+            val summary = BatchUpdateRunSummary(
+                batchId = action.id,
+                batchName = action.name,
+                logId = logId,
+                targetCount = 0,
+                succeededCount = 0,
+                failedCount = 0,
+                skippedCount = 0,
+                blockedCount = 0,
+            )
+            val elapsed = currentTimeEpochMs() - started
+            repository.finishUpdateLog(logId, UpdateLogStatus.SUCCEEDED, summary.toHeadline(), 0, elapsed)
+            repository.recordBatchRunResult(action.id, currentTimeEpochMs(), UpdateLogStatus.SUCCEEDED.name, summary.toHeadline())
+            return summary
+        }
+
+        if (action.hasMutatingSteps && prefs.safeReadOnlyMode) {
+            targets.forEach { server ->
+                recordBlockedAction(
+                    server = server,
+                    category = AuditCategory.SYSTEM,
+                    actionTitle = "Batch: ${action.name}",
+                    command = "",
+                    reason = "Safe Read-Only Mode is active",
+                    triggerSource = triggerSource,
+                )
+            }
+            val summary = BatchUpdateRunSummary(
+                batchId = action.id,
+                batchName = action.name,
+                logId = logId,
+                targetCount = targets.size,
+                succeededCount = 0,
+                failedCount = 0,
+                skippedCount = 0,
+                blockedCount = targets.size,
+                nodeOutcomes = targets.map {
+                    BatchNodeOutcome(it.id, it.name, succeeded = false, skippedReason = "Safe Read-Only Mode")
+                },
+                failureMessage = "Blocked by Safe Read-Only Mode",
+            )
+            val elapsed = currentTimeEpochMs() - started
+            appendBatchLog("\nBlocked: Safe Read-Only Mode is active.\n")
+            repository.finishUpdateLog(logId, UpdateLogStatus.BLOCKED, summary.toHeadline(), -1, elapsed)
+            repository.recordBatchRunResult(action.id, currentTimeEpochMs(), UpdateLogStatus.BLOCKED.name, summary.toHeadline())
+            return summary
+        }
+
+        val semaphore = Semaphore(action.maxConcurrency.coerceIn(1, 8))
+        val stopMutex = Mutex()
+        var stopRemaining = false
+
+        val outcomes = try {
+            coroutineScope {
+                targets.map { server ->
+                    async {
+                        semaphore.withPermit {
+                            val stopped = stopMutex.withLock { stopRemaining }
+                            if (stopped) {
+                                appendBatchLog("\n[${server.name}] Skipped: batch stopped after prior failure.\n")
+                                return@withPermit BatchNodeOutcome(
+                                    server.id,
+                                    server.name,
+                                    succeeded = false,
+                                    skippedReason = "Stopped after prior failure",
+                                )
+                            }
+                            val outcome = executeBatchForNode(
+                                server = server,
+                                nodeConfig = prefs.nodeUpdateConfig(server.id),
+                                action = action,
+                                vault = vault,
+                                triggerSource = triggerSource,
+                                batchId = action.id,
+                                logSink = ::appendBatchLog,
+                            )
+                            if (!outcome.succeeded && outcome.skippedReason == null && !action.continueOnError) {
+                                stopMutex.withLock { stopRemaining = true }
+                            }
+                            outcome
+                        }
+                    }
+                }.awaitAll()
+            }
+        } catch (cancelled: CancellationException) {
+            val elapsed = currentTimeEpochMs() - started
+            withContext(NonCancellable) {
+                appendBatchLog("\nBatch cancelled after ${elapsed} ms.\n")
+                repository.finishUpdateLog(logId, UpdateLogStatus.CANCELLED, "${action.name}: cancelled", -1, elapsed)
+                repository.recordBatchRunResult(action.id, currentTimeEpochMs(), UpdateLogStatus.CANCELLED.name, "${action.name}: cancelled")
+            }
+            throw cancelled
+        }
+
+        val skipped = outcomes.count { it.skippedReason != null }
+        val failed = outcomes.count { !it.succeeded && it.skippedReason == null }
+        val succeeded = outcomes.count { it.succeeded }
+        val summary = BatchUpdateRunSummary(
+            batchId = action.id,
+            batchName = action.name,
+            logId = logId,
+            targetCount = targets.size,
+            succeededCount = succeeded,
+            failedCount = failed,
+            skippedCount = skipped,
+            blockedCount = 0,
+            nodeOutcomes = outcomes,
+            failureMessage = outcomes.firstOrNull { !it.succeeded && it.skippedReason == null }?.detail,
+        )
+        val elapsed = currentTimeEpochMs() - started
+        val logStatus = when {
+            failed == 0 -> UpdateLogStatus.SUCCEEDED
+            succeeded > 0 -> UpdateLogStatus.PARTIAL
+            else -> UpdateLogStatus.FAILED
+        }
+        appendBatchLog("\n=== Batch Complete: ${summary.toHeadline()} (${elapsed} ms) ===\n")
+        withContext(NonCancellable) {
+            repository.finishUpdateLog(logId, logStatus, summary.toHeadline(), if (failed == 0) 0 else -1, elapsed)
+            repository.recordBatchRunResult(action.id, currentTimeEpochMs(), logStatus.name, summary.toHeadline())
+        }
+        return summary
+    }
+
+    private suspend fun executeBatchForNode(
+        server: Server,
+        nodeConfig: NodeUpdateConfig,
+        action: UpdateBatchAction,
+        vault: SecureVault,
+        triggerSource: TriggerSource,
+        batchId: String,
+        logSink: (String) -> Unit,
+    ): BatchNodeOutcome {
+        if (runtimeStates.value[server.id]?.health == ServerHealth.OFFLINE) {
+            logSink("\n[${server.name}] Skipped: node is OFFLINE.\n")
+            return BatchNodeOutcome(server.id, server.name, succeeded = false, skippedReason = "Offline")
+        }
+        return try {
+            var report = if (action.scanBeforeApply) {
+                scanNodeUpdatesOperation(
+                    server = server,
+                    vault = vault,
+                    triggerSource = triggerSource,
+                    batchId = batchId,
+                    logSink = logSink,
+                ).report
+            } else {
+                NodeUpdateReport.fromJson(server.updateReportJson) ?: scanNodeUpdatesOperation(
+                    server = server,
+                    vault = vault,
+                    triggerSource = triggerSource,
+                    batchId = batchId,
+                    logSink = logSink,
+                ).report
+            }
+
+            val errors = mutableListOf<String>()
+            val applied = mutableListOf<String>()
+            var anyApplyRan = false
+            var anyContainerApplied = false
+
+            if (action.applyOsUpdates) {
+                if (!nodeConfig.includeOsUpdates) {
+                    logSink("[${server.name}] OS updates skipped (disabled in node config).\n")
+                } else {
+                    val pendingPackages = report.os?.packages.orEmpty()
+                    val eligibleOs = nodeConfig.eligibleOsPackages(pendingPackages)
+                    if (eligibleOs.isNotEmpty()) {
+                        anyApplyRan = true
+                        val osRes = applyOsUpdatesOperation(
+                            server = server,
+                            vault = vault,
+                            triggerSource = triggerSource,
+                            excludedPackages = nodeConfig.excludedOsPackages,
+                            pendingPackages = pendingPackages,
+                            batchId = batchId,
+                            logSink = logSink,
+                        )
+                        if (osRes.receipt.exitCode == 0) {
+                            applied += "OS (${eligibleOs.size} pkg)"
+                        } else {
+                            errors += "OS apply exited ${osRes.receipt.exitCode}"
+                        }
+                    }
+                }
+            }
+
+            if (action.applyComposeStacks || action.applyStandaloneContainers) {
+                if (!nodeConfig.includeContainerUpdates) {
+                    logSink("[${server.name}] Container updates skipped (disabled in node config).\n")
+                } else {
+                    val updatable = nodeConfig.eligibleContainers(report.containers)
+                        .filter { it.status == ContainerUpdateStatus.UPDATE_AVAILABLE }
+                    if (action.applyComposeStacks) {
+                        val stacks = updatable.filter { !it.composeProject.isNullOrBlank() }.distinctBy { it.composeProject }
+                        stacks.forEach { entry ->
+                            val project = entry.composeProject ?: return@forEach
+                            anyApplyRan = true
+                            val res = applyStackUpdateOperation(
+                                server = server,
+                                projectName = project,
+                                workingDir = entry.composeWorkingDir,
+                                configFiles = entry.composeConfigFiles,
+                                triggerSource = triggerSource,
+                                batchId = batchId,
+                                logSink = logSink,
+                            )
+                            if (res.exitCode == 0) {
+                                anyContainerApplied = true
+                                applied += "stack:$project"
+                            } else {
+                                errors += "stack $project (exit ${res.exitCode})"
+                            }
+                        }
+                    }
+                    if (action.applyStandaloneContainers) {
+                        val standalone = updatable.filter { it.composeProject.isNullOrBlank() }
+                        standalone.forEach { entry ->
+                            anyApplyRan = true
+                            val res = applyContainerPullOperation(
+                                server = server,
+                                container = ContainerInfo(
+                                    id = entry.containerName,
+                                    shortId = entry.containerName,
+                                    name = entry.containerName,
+                                    image = entry.image,
+                                    runtime = containerRuntimeFor(server),
+                                ),
+                                triggerSource = triggerSource,
+                                batchId = batchId,
+                                logSink = logSink,
+                            )
+                            if (res.exitCode == 0) {
+                                anyContainerApplied = true
+                                applied += entry.containerName
+                            } else {
+                                errors += "${entry.containerName} (exit ${res.exitCode})"
+                            }
+                        }
+                    }
+                }
+            }
+
+            if ((action.pruneDanglingImages || nodeConfig.pruneImagesAfterUpdate) && anyContainerApplied && errors.isEmpty()) {
+                val pruneStart = currentTimeEpochMs()
+                val pruneLogId = repository.startUpdateLog(
+                    kind = UpdateLogKind.IMAGE_PRUNE,
+                    triggerSource = triggerSource,
+                    serverId = server.id,
+                    serverName = server.name,
+                    title = "Prune dangling images: ${server.name}",
+                    batchId = batchId,
+                    startedEpochMs = pruneStart,
+                    initialText = "=== Image Prune: ${server.name} ===\n",
+                )
+                val pruneRes = performDanglingImagePruneOperation(server, triggerSource)
+                val pruneDuration = currentTimeEpochMs() - pruneStart
+                val pruneOut = buildString {
+                    if (pruneRes.exec.stdout.isNotBlank()) appendLine(pruneRes.exec.stdout.trimEnd())
+                    if (pruneRes.exec.stderr.isNotBlank()) appendLine(pruneRes.exec.stderr.trimEnd())
+                    appendLine("-> exit ${pruneRes.exitCode} (${pruneDuration} ms)")
+                }
+                repository.appendUpdateLog(pruneLogId, pruneOut, pruneDuration)
+                logSink("[${server.name}] Image prune:\n$pruneOut")
+                repository.finishUpdateLog(
+                    logId = pruneLogId,
+                    status = if (pruneRes.exitCode == 0) UpdateLogStatus.SUCCEEDED else UpdateLogStatus.FAILED,
+                    summary = if (pruneRes.exitCode == 0) "Dangling images pruned" else "Image prune failed (exit ${pruneRes.exitCode})",
+                    exitCode = pruneRes.exitCode,
+                    durationMs = pruneDuration,
+                )
+                if (pruneRes.exitCode == 0) {
+                    applied += "pruned"
+                } else {
+                    errors += "prune (exit ${pruneRes.exitCode})"
+                }
+            }
+
+            if (action.rescanAfterApply && anyApplyRan) {
+                report = scanNodeUpdatesOperation(
+                    server = server,
+                    vault = vault,
+                    triggerSource = triggerSource,
+                    batchId = batchId,
+                    logSink = logSink,
+                ).report
+            }
+
+            if (errors.isEmpty()) {
+                BatchNodeOutcome(
+                    serverId = server.id,
+                    serverName = server.name,
+                    succeeded = true,
+                    detail = if (applied.isEmpty()) "Up to date" else "Updated: ${applied.joinToString()}",
+                )
+            } else {
+                BatchNodeOutcome(
+                    serverId = server.id,
+                    serverName = server.name,
+                    succeeded = false,
+                    detail = errors.joinToString("; "),
+                )
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (t: Throwable) {
+            Logger.w(t) { "Batch update failed on ${server.name}" }
+            logSink("[${server.name}] Error: ${t.message ?: "unexpected failure"}\n")
+            BatchNodeOutcome(
+                serverId = server.id,
+                serverName = server.name,
+                succeeded = false,
+                detail = t.message ?: "Batch update failed",
+            )
+        }
     }
 
     /**

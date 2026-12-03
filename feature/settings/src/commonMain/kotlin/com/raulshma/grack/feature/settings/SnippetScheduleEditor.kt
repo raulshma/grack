@@ -104,7 +104,9 @@ fun SnippetScheduleEditorDialog(
                         is ScheduleSpec.Interval ->
                             "Runs every ${spec.minutes} minutes per node while the phone has network " +
                                 "and battery is not low. Requires the GRack app to have run recently."
-                        ScheduleSpec.Daily ->
+                        ScheduleSpec.Daily,
+                        is ScheduleSpec.AlignedDaily,
+                        is ScheduleSpec.Weekly, ->
                             "Runs once a day per node, re-armed after each run. Requires the GRack " +
                                 "app to have run recently."
                     },

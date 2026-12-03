@@ -37,6 +37,7 @@ kotlin {
             implementation(libs.androidx.lifecycle.runtimeCompose)
             implementation(libs.koin.compose.viewmodel)
             implementation(libs.reorderable)
+            implementation(libs.filekit.dialogs.compose)
             implementation(libs.kermit)
         }
         getByName("androidHostTest").dependencies {

@@ -152,3 +152,24 @@ data class TunnelEntity(
     val remoteHost: String,
     val remotePort: Int,
 )
+
+@Entity(
+    tableName = "update_logs",
+    indices = [Index(value = ["startedEpochMs"]), Index(value = ["serverId"])],
+)
+data class UpdateLogEntity(
+    @PrimaryKey val id: String,
+    val kind: String,
+    val status: String,
+    val triggerSource: String,
+    val serverId: String?,
+    val serverName: String,
+    val title: String,
+    val summary: String,
+    val batchId: String?,
+    val startedEpochMs: Long,
+    val finishedEpochMs: Long?,
+    val durationMs: Long,
+    val exitCode: Int?,
+    val logText: String,
+)

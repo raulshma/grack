@@ -14,6 +14,7 @@ import com.raulshma.grack.core.model.SCHEDULE_STATUS_SUCCEEDED
 import com.raulshma.grack.core.model.ScheduleReconcile
 import com.raulshma.grack.core.model.ScheduleSpec
 import com.raulshma.grack.core.model.ScheduledWorkKind
+import com.raulshma.grack.core.model.UserPreferences
 import com.raulshma.grack.core.model.desiredSchedules
 import com.raulshma.grack.core.model.parseScheduleSpec
 import com.raulshma.grack.core.model.reconcileSchedules
@@ -101,8 +102,8 @@ class WorkScheduler(
         if (started) return
         started = true
         scope.launch {
-            combine(repository.snippets, repository.servers) { snippets, servers ->
-                desiredSchedules(snippets, servers)
+            combine(repository.snippets, repository.servers, repository.preferences) { snippets, servers, prefs ->
+                desiredSchedules(snippets, servers, prefs)
             }.collect { schedules ->
                 desired.value = schedules
                 runCatching { reconcile(schedules) }
@@ -118,8 +119,10 @@ class WorkScheduler(
                         WorkQuery.fromUniqueWorkNames(schedules.map { it.workName }),
                     )
                 }
-            }.combine(repository.snippets) { infos, snippets ->
-                deriveScheduleHealth(desired.value, infos, snippets, repository.getServersOnce())
+            }.combine(
+                combine(repository.snippets, repository.preferences) { snippets, prefs -> snippets to prefs },
+            ) { infos, (snippets, prefs) ->
+                deriveScheduleHealth(desired.value, infos, snippets, repository.getServersOnce(), prefs)
             }.collect { _scheduleHealth.value = it }
         }
         scope.launch {
@@ -155,8 +158,8 @@ class WorkScheduler(
         snippets.filter { scheduleIsStopped(it.lastRunStatus) && !it.requiresConfirmation }.forEach { snippet ->
             repository.updateSnippetLastRun(snippet.id, null, null)
         }
-        val schedules = combine(repository.snippets, repository.servers) { rows, servers ->
-            desiredSchedules(rows, servers)
+        val schedules = combine(repository.snippets, repository.servers, repository.preferences) { rows, servers, prefs ->
+            desiredSchedules(rows, servers, prefs)
         }.first()
         desired.value = schedules
         reconcile(schedules, force = true)
@@ -166,8 +169,8 @@ class WorkScheduler(
         val snippet = repository.getSnippetById(snippetId) ?: return false
         if (snippet.requiresConfirmation || !scheduleIsStopped(snippet.lastRunStatus)) return false
         repository.updateSnippetLastRun(snippet.id, null, null)
-        val schedules = combine(repository.snippets, repository.servers) { rows, servers ->
-            desiredSchedules(rows, servers)
+        val schedules = combine(repository.snippets, repository.servers, repository.preferences) { rows, servers, prefs ->
+            desiredSchedules(rows, servers, prefs)
         }.first()
         desired.value = schedules
         reconcile(schedules, force = true)
@@ -179,6 +182,7 @@ class WorkScheduler(
         infos: List<WorkInfo>,
         snippets: List<com.raulshma.grack.core.model.Snippet>,
         servers: List<com.raulshma.grack.core.model.Server>,
+        prefs: UserPreferences = UserPreferences(),
     ): AndroidScheduleHealth {
         val stopped = snippets.filter { parseScheduleSpec(it.scheduleSpec) != null }.mapNotNull { snippet ->
             when {
@@ -209,6 +213,7 @@ class WorkScheduler(
             val label = when (schedule.kind) {
                 ScheduledWorkKind.SNIPPET -> snippets.firstOrNull { it.id == schedule.refId }?.name ?: schedule.refId
                 ScheduledWorkKind.AUTO_UPDATE -> servers.firstOrNull { it.id == schedule.refId }?.name ?: schedule.refId
+                ScheduledWorkKind.UPDATE_BATCH -> prefs.updateBatchActions.firstOrNull { it.id == schedule.refId }?.name ?: schedule.refId
             }
             FailedSchedule(schedule.workName, schedule.kind, schedule.refId, label)
         }

@@ -94,16 +94,15 @@ class Migration1To2Test {
             )
         }
 
-        // 2. Open through Room with only MIGRATION_1_2 registered: Room runs the migration,
-        //    then validates the migrated schema against the compiled v2 entities (a mismatch
-        //    throws "Migration didn't correctly handle ..." and fails this test).
+        // 2. Open through Room with migrations to the current schema registered: Room runs
+        //    the migrations, then validates against the compiled entities.
         val db = Room.databaseBuilder(
             ApplicationProvider.getApplicationContext(),
             GlassrackDatabase::class.java,
             dbPath.toAbsolutePath().toString(),
         )
             .setQueryCoroutineContext(testContext(this))
-            .addMigrations(MIGRATION_1_2)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
             .build()
 
         // 3. Data survived; the new columns carry their documented defaults (via the mappers).

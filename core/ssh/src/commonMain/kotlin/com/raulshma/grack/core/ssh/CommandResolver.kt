@@ -4,6 +4,7 @@ import com.raulshma.grack.core.model.AuditCategory
 import com.raulshma.grack.core.model.ContainerAction
 import com.raulshma.grack.core.model.ContainerInfo
 import com.raulshma.grack.core.model.ContainerRuntime
+import com.raulshma.grack.core.model.OsPackageUpdate
 import com.raulshma.grack.core.model.Server
 import com.raulshma.grack.core.model.distroFamilyForDistroId
 
@@ -31,6 +32,10 @@ sealed interface OperationIntent {
         val verb: String,
     ) : OperationIntent
     data object ApplyOsUpdates : OperationIntent
+    data class ApplyFilteredOsUpdates(
+        val excludedPackages: Set<String>,
+        val pendingPackages: List<OsPackageUpdate>,
+    ) : OperationIntent
     data class PullImage(val container: ContainerInfo) : OperationIntent
 }
 
@@ -101,6 +106,16 @@ object CommandResolver {
 
         OperationIntent.ApplyOsUpdates -> ResolvedCommand(
             command = UpdateProbes.osUpdateApplyCommand(distroFamilyForDistroId(server.capabilities.distroId)),
+            title = "Apply OS updates",
+            category = AuditCategory.SYSTEM,
+        )
+
+        is OperationIntent.ApplyFilteredOsUpdates -> ResolvedCommand(
+            command = UpdateProbes.osUpdateApplyCommand(
+                distroFamilyForDistroId(server.capabilities.distroId),
+                excludedPackages = intent.excludedPackages,
+                pendingPackages = intent.pendingPackages,
+            ),
             title = "Apply OS updates",
             category = AuditCategory.SYSTEM,
         )
